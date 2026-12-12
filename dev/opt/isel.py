@@ -1,4 +1,5 @@
 from . import ir, mir
+from .facts import Facts
 from .ir import I1, I8, I16, I32, I64, PTR, INVERT, SWAP
 from .mir import (MFunction, Ins, Reg, Imm, Mem, Label, Sym, VReg, FLAGS, VEC, MASK, FLAG_WRITERS, ZERO_FLAG)
 
@@ -87,8 +88,11 @@ class ISel:
         self.clean32 = set()
         self.kview = {}
         self.kcache = {}
+        self.kgpr_here = {}
         self.const_here = {}
         self.zext_ok = set()
+        self.narrow_zext_ok = set()
+        self.facts = None
         self.pending_late = set()
         self.addr_here = {}
         self.cmp_ins, self.cmp_cc = {}, {}
@@ -129,12 +133,20 @@ class ISel:
                 self.emit('lea', Reg(r, 64), Mem(8, sym=op.attrs['name']), acc='w r')
             return r
         elif v in self.kview:
+            r = self.kgpr_here.get((v, self.block))
+            if r is not None:
+                return r
             r = self.new('gpr')
             k = self.kview[v]
             self.emit('kmov' + KSUFFIX[v.ty.bits], Reg(r, 64 if v.ty.bits > 32 else 32), Reg(k, v.ty.bits), acc='w r', kind='kmov')
             if v.ty.bits <= 32:
                 self.clean32.add(r)
                 self.zext_ok.add(r)
+            if self.fn_block is v.op.block:
+                self.vregs[v] = r
+            else:
+                self.kgpr_here[(v, self.block)] = r
+            return r
         elif op in self.skip and op.kind == 'load':
             r = self.select_load(op)
         elif op in self.addr_only:
@@ -203,7 +215,7 @@ class ISel:
         r = self.const_here.get((v, self.block))
         if r is not None:
             return r
-        pre = self.loop_entry(self.fn_block) if self.fn_block not in self.cold else None
+        pre = self.const_hoist_target(self.fn_block, c)
         if pre is not None:
             r = self.const_here.get((v, pre))
             if r is None:
@@ -224,12 +236,19 @@ class ISel:
         self.const_here[(v, self.block)] = r
         return r
 
-    def loop_entry(self, b):
+    def const_hoist_target(self, b, c):
+        if b in self.cold:
+            return None
+        is_64 = not (c < (1 << 32) or -(1 << 31) <= ir.signed(c, 64) < 0)
         loop = self.loops.of.get(b)
         pre = None
         while loop is not None:
             parent = self.dom.parent(loop.header)
             if parent is None:
+                break
+            latches = [p for p in self.preds.get(loop.header, ()) if p in loop.blocks]
+            always_exec = latches and all(self.dom.dominates(b, p) for p in latches)
+            if not is_64 and not always_exec:
                 break
             pre, loop = parent, self.loops.of.get(parent)
         return pre
@@ -257,6 +276,10 @@ class ISel:
 
     def analyze(self):
         fn = self.fn
+        self.facts = Facts(fn)
+        self.dom = ir.Dominators(fn)
+        self.loops = ir.find_loops(fn, self.dom)
+        self.cold = cold_blocks(fn)
         for b in fn.blocks:
             for i, op in enumerate(b.ops + [b.term]):
                 self.uses_at[op] = (b, i)
@@ -277,7 +300,8 @@ class ISel:
                           or u.kind == 'vop' and u.attrs.get('memory') and self.vop_address_index(u) is not None
                           and u.args[self.vop_address_index(u)] is op.result
                           or u in addr_only and u.kind != 'p2i'
-                          or u.kind == 'phi' and op.kind == 'ptradd')
+                          or u.kind == 'phi' and op.kind == 'ptradd'
+                          or u.kind == 'call' and op.kind == 'ptradd' and u.block is op.block and len(op.result.uses) == 1 and u.args[0] is not op.result)
                     if not ok:
                         addr_only.discard(op)
                         changed = True
@@ -328,10 +352,9 @@ class ISel:
                     self.skip.add(op)
         for b in fn.blocks:
             for op in b.ops:
-                if op.kind == 'icmp' and op.result.uses and all(
-                        u.kind in ('br', 'select') and self.uses_at[u][0] is b or u.kind == 'zext' and len(op.result.uses) == 1 and self.uses_at[u][0] is b
-                        for u in op.result.uses):
+                if op.kind == 'icmp' and op.result.uses and self.can_skip_icmp(op, b):
                     self.skip.add(op)
+        for b in fn.blocks:
             if b.term.kind == 'br':
                 self.logic_tree(b.term.args[0], b)
         for b in fn.blocks:
@@ -340,13 +363,18 @@ class ISel:
                     u = op.result.uses[0]
                     if u.kind in ('or', 'xor') and self.uses_at[u][0] is b and u.args[1] is op.result and u.args[0] is not op.result:
                         self.skip.add(op)
-                if op.kind == 'and' and op.ty.kind == 'i' and op.ty.bits >= 32 and len(op.result.uses) == 1:
-                    u = op.result.uses[0]
-                    if u.kind == 'icmp' and u in self.skip and self.uses_at[u][0] is b \
-                            and u.attrs['pred'] in ('eq', 'ne') and u.args[0] is op.result and u.args[1].const == 0 \
-                            and not (op.args[0].const is not None and op.args[1].const is not None) \
-                            and not any(a.op in self.skip and a.op.kind == 'load' for a in op.args):
-                        self.skip.add(op)
+                if op.kind == 'and' and op.ty.kind == 'i' and op.ty.bits >= 32:
+                    bm = self.bzhi_match(op)
+                    if bm is not None:
+                        self.skip.add(bm[2])
+                        self.skip.add(bm[3])
+                    elif len(op.result.uses) == 1:
+                        u = op.result.uses[0]
+                        if u.kind == 'icmp' and u in self.skip and self.uses_at[u][0] is b \
+                                and u.attrs['pred'] in ('eq', 'ne') and u.args[0] is op.result and u.args[1].const == 0 \
+                                and not (op.args[0].const is not None and op.args[1].const is not None) \
+                                and not any(a.op in self.skip and a.op.kind == 'load' for a in op.args):
+                            self.skip.add(op)
                 if op.kind == 'vop' and op.attrs['name'] in ('cmpistra', 'cmpistrc', 'cmpistrz', 'cmpflag', 'testz') and op.result.uses and all(
                         u.kind == 'icmp' and self.uses_at[u][0] is b and u.args[1].const is not None and u in self.skip for u in op.result.uses):
                     self.skip.add(op)
@@ -354,26 +382,101 @@ class ISel:
                         and all(u.kind == 'vop' and u.attrs['name'] == 'cmpflag' for u in op.result.uses):
                     self.skip.add(op)
 
-    def logic_tree(self, v, b):
-        if not self.logic_nodes(v, b, None):
+    def bzhi_match(self, op):
+        if not self.bmi or op.kind != 'and' or op.ty.kind != 'i' or op.ty.bits not in (32, 64):
+            return None
+        for m, mask_v in (op.args, op.args[::-1]):
+            mo = mask_v.op
+            if mo.kind != 'add' or len(mask_v.uses) != 1 or mo.block is not op.block or mo.args[1].const != op.ty.mask:
+                continue
+            sv = mo.args[0]
+            so = sv.op
+            if so.kind != 'shl' or len(sv.uses) != 1 or so.block is not op.block or so.args[0].const != 1:
+                continue
+            n = so.args[1]
+            if self.facts.range(n)[1] < op.ty.bits:
+                return m, n, mo, so
+        return None
+
+    def compute_narrow_zext_ok(self):
+        ok = set()
+        phis = []
+        for b in self.fn.blocks:
+            for op in b.ops:
+                if op.result is None or op.result.ty.kind != 'i' or op.result.ty.bits not in (8, 16):
+                    continue
+                if op.kind == 'load':
+                    ok.add(op.result)
+                elif op.kind == 'vop' and (op.attrs['name'] in MASK_CMP or op.attrs['name'].endswith('_masked')):
+                    ok.add(op.result)
+                elif op.kind == 'phi':
+                    phis.append(op)
+        changed = True
+        while changed:
+            changed = False
+            for phi in phis:
+                if phi.result in ok:
+                    continue
+                if all(a is phi.result or a.op.kind == 'undef' or a.const is not None or a in ok for a in phi.args):
+                    ok.add(phi.result)
+                    changed = True
+        self.narrow_zext_ok = ok
+
+    def icmp_remat_ok(self, op):
+        a, b = op.args
+        if any(x.op in self.skip and x.op.kind == 'load' for x in (a, b)):
             return False
-        self.logic_nodes(v, b, self.skip)
+        if a.op.kind == 'vop' and a.op.attrs['name'] in ('cmpistri', 'cmpistra', 'cmpistrc', 'cmpistrz', 'cmpflag', 'testz'):
+            return False
         return True
 
-    def logic_nodes(self, v, b, mark):
+    def can_skip_icmp(self, op, b, extra_ok=()):
+        if not op.result.uses:
+            return False
+        same_block = all(self.uses_at[u][0] is b for u in op.result.uses)
+        if same_block:
+            return all(u in extra_ok or u.kind in ('br', 'select')
+                       or u.kind == 'zext' and len(op.result.uses) == 1 for u in op.result.uses)
+        if not self.icmp_remat_ok(op):
+            return False
+        depth = self.loops.depth(b)
+        return all((u in extra_ok or u.kind in ('br', 'select')) and self.loops.depth(self.uses_at[u][0]) <= depth
+                   for u in op.result.uses)
+
+    def logic_tree(self, v, b):
+        nodes = set()
+        if not self.logic_nodes(v, b, nodes):
+            return False
+        self.skip.update(nodes)
+        return True
+
+    def logic_nodes(self, v, b, nodes):
         op = v.op
         alone = len(v.uses) == 1 and self.uses_at.get(op, (None,))[0] is b
         if op.kind in ('and', 'or') and v.ty is I1 and alone:
-            inner = all([self.logic_nodes(a, b, mark) for a in op.args])
-        elif op.kind == 'xor' and v.ty is I1 and op.args[1].const == 1 and alone:
-            inner = self.logic_nodes(op.args[0], b, mark)
-        elif op.kind == 'icmp' and alone:
-            inner = True
-        else:
-            return op.kind != 'icmp'
-        if inner and mark is not None:
-            mark.add(op)
-        return inner
+            inner = all([self.logic_nodes(a, b, nodes) for a in op.args])
+            if inner:
+                nodes.add(op)
+            return inner
+        if op.kind == 'xor' and v.ty is I1 and op.args[1].const == 1 and alone:
+            inner = self.logic_nodes(op.args[0], b, nodes)
+            if inner:
+                nodes.add(op)
+            return inner
+        if op.kind == 'icmp':
+            if alone or op in self.skip:
+                nodes.add(op)
+                return True
+            # Allow shared icmp if all its uses are this branch's logic tree or other br/select at <= loop depth.
+            ob = self.uses_at.get(op, (None,))[0]
+            if ob is not None and self.can_skip_icmp(op, ob, extra_ok={u for u in op.result.uses if self.uses_at[u][0] is b and u.kind in ('and', 'or', 'xor') and u.ty is I1}):
+                # Verify all in-block logic users belong to this tree (single chain into b.term).
+                others = [u for u in op.result.uses if u.kind in ('and', 'or', 'xor') and u.ty is I1]
+                if len(others) == 1:
+                    nodes.add(op)
+                    return True
+            return False
+        return True
 
     def can_fold_load(self, load, user):
         v = load.result
@@ -408,7 +511,8 @@ class ISel:
         if user.kind == 'vop' and user.attrs['name'] == 'splat8' and self.vex:
             return user.args[0] is v
         if ty.bits < 32 and user.kind not in ('zext', 'sext'):
-            return False
+            if not (ty.bits == 8 and user.kind == 'icmp'):
+                return False
         if user.kind in ('add', 'and', 'or', 'xor', 'mul'):
             if user.args[0] is v and user.args[1] is not v:
                 user.args.reverse()
@@ -537,7 +641,7 @@ class ISel:
         for b in order:
             self.block_of[b] = self.mf.block(b.name.replace('.', '_') + '_%d' % b.id, b)
         self.mf.entry = self.block_of[fn.entry]
-        loops = ir.find_loops(fn)
+        loops = self.loops
         for loop in loops.loops:
             self.block_of[loop.header].loop_header = True
         for b in order:
@@ -551,6 +655,7 @@ class ISel:
         for b in order:
             for phi in b.phis():
                 self.define(phi.result)
+        self.compute_narrow_zext_ok()
         self.select_params()
         self.place_constants()
         for b in order:
@@ -586,21 +691,54 @@ class ISel:
         name, args = u.attrs['name'], u.args
         if name in VOP2 or name in MASK_CMP or name in ('insert128', 'testz'):
             return args[1] is v and args[0] is not v
+        if name == 'broadcast128' and self.vex:
+            return args[0] is v
         if name.endswith('_masked') or name == 'ternary32':
             return args[2] is v and v not in args[:2]
         return False
 
+    def dom_lca(self, blocks):
+        dom = self.dom
+        it = iter(blocks)
+        a = next(it)
+        for b in it:
+            while a is not b:
+                if dom.pre[a] > dom.pre[b]:
+                    a = dom.parent(a)
+                else:
+                    b = dom.parent(b)
+        return a
+
+    def all_paths_hit(self, start, targets):
+        # True iff no path from start reaches a ret/call/trap without hitting targets (ignoring cold exits).
+        seen = set()
+        todo = [start]
+        while todo:
+            b = todo.pop()
+            if b in targets:
+                continue
+            if any(op.kind == 'call' for op in b.ops):
+                return False
+            if b.term.kind in ('ret', 'unreachable'):
+                return False
+            for s in b.succs:
+                if s not in seen:
+                    seen.add(s)
+                    todo.append(s)
+        return True
+
     def place_constants(self):
         fn = self.fn
-        dom = self.dom = ir.Dominators(fn)
-        loops = self.loops = ir.find_loops(fn, dom)
-        self.cold = cold_blocks(fn)
+        dom = self.dom
+        loops = self.loops
         self.const_at = {}
         self.const_targets = {}
         for v in list(fn.consts.values()):
             if v.op.kind != 'const' or not v.ty.is_vec or not v.uses:
                 continue
-            idiom = v.const == bytes(v.ty.size) or v.const == b'\xff' * v.ty.size
+            is_zero = v.const == bytes(v.ty.size)
+            idiom = is_zero or v.const == b'\xff' * v.ty.size
+            places = []
             for u in v.uses:
                 blocks = [p for p, a in zip(u.preds, u.args) if a is v] if u.kind == 'phi' else [u.block] if u.block is not None else []
                 for ub in blocks:
@@ -614,9 +752,16 @@ class ISel:
                         if loop is None or dom.parent(loop.header) is None:
                             break
                         t = dom.parent(loop.header)
-                    at = self.const_at.setdefault(t, [])
-                    if v not in at:
-                        at.append(v)
+                    if t not in places:
+                        places.append(t)
+            if not places:
+                continue
+            # Drop places already dominated by another placement of the same constant.
+            places = [b for b in places if not any(o is not b and dom.dominates(o, b) for o in places)]
+            for t in places:
+                at = self.const_at.setdefault(t, [])
+                if v not in at:
+                    at.append(v)
 
     def find_stack_escapes(self):
         derive = ('ptradd', 'i2p', 'p2i', 'add', 'sub', 'and', 'or', 'phi', 'select')
@@ -782,7 +927,17 @@ class ISel:
                 return cc if want == 1 else INVERT_CC[cc]
             return INVERT_CC[cc] if want == 1 else cc
         if op.kind == 'icmp' and op in self.skip:
-            return self.compare(op)
+            if op in self.cmp_ins:
+                ins = self.cmp_ins[op]
+                for later in reversed(self.block.ins):
+                    if later is ins:
+                        return self.cmp_cc[op]
+                    if later.op in FLAG_WRITERS or FLAGS in later.imp_def or later.kind in ('call', 'cmp'):
+                        break
+            cc = self.compare(op)
+            if self.block.ins and self.block.ins[-1].kind == 'cmp':
+                self.cmp_ins[op], self.cmp_cc[op] = self.block.ins[-1], cc
+            return cc
         if op.kind == 'icmp' and op.block is self.fn_block and op in self.cmp_ins:
             ins = self.cmp_ins[op]
             for later in reversed(self.block.ins):
@@ -859,7 +1014,8 @@ class ISel:
         if self.imm_ok(b):
             if bits == 64 and 0 <= b.const < (1 << 31) and a in self.vregs and self.vregs[a] in self.clean32 and pred in ('eq', 'ne', 'ult', 'ule', 'ugt', 'uge'):
                 bits = 32
-            self.emit('cmp', self.operand(a, bits, allow_imm=False), self.imm(b) if bits == 64 else Imm(b.const, 32), acc='r r', kind='cmp')
+            imm = self.imm(b) if bits != 32 else Imm(b.const, 32)
+            self.emit('cmp', self.operand(a, bits, allow_imm=False), imm, acc='r r', kind='cmp')
         else:
             self.emit('cmp', self.operand(a, bits, allow_imm=False, allow_mem=False), self.operand(b, bits, allow_imm=False), acc='r r', kind='cmp')
         return CC_OF[pred]
@@ -984,9 +1140,11 @@ class ISel:
         if ty.bits == 8:
             self.emit('movzb', Reg(r, 32), mem, acc='w r')
             self.clean32.add(r)
+            self.zext_ok.add(r)
         elif ty.bits == 16:
             self.emit('movzw', Reg(r, 32), mem, acc='w r')
             self.clean32.add(r)
+            self.zext_ok.add(r)
         else:
             self.emit('mov', Reg(r, ty.bits), mem, acc='w r')
             if ty.bits == 32:
@@ -1111,6 +1269,14 @@ class ISel:
             if bits == 32:
                 self.clean32.add(dst.r)
             return
+        if k == 'and':
+            bm = self.bzhi_match(op)
+            if bm is not None:
+                m, n, _, _ = bm
+                self.emit('bzhi', dst, self.operand(m, bits, allow_imm=False), self.count(n, bits, 255), acc='w r r')
+                if bits == 32:
+                    self.clean32.add(dst.r)
+                return
         if k in ('or', 'xor') and bits == 64 and b.const is not None and is_pow2(b.const) and not self.imm_ok(b):
             self.emit('mov', dst, self.reg(a, bits), acc='w r', kind='copy')
             self.emit('bts' if k == 'or' else 'btc', dst, Imm(b.const.bit_length() - 1, 8), acc='rw r')
@@ -1294,7 +1460,7 @@ class ISel:
                 dst = Reg(self.define(op.result).r, 32)
                 self.emit('mov', dst, Reg(src, 32), acc='w r', kind='copy32')
             return
-        if src in self.zext_ok and a.op.kind not in ('trunc', 'phi'):
+        if (src in self.zext_ok and a.op.kind not in ('trunc', 'phi')) or a in self.narrow_zext_ok:
             self.vregs[op.result] = src
             if dst_bits == 32:
                 self.clean32.add(src)
@@ -1400,9 +1566,19 @@ class ISel:
                 gi += 1
         if gi > 6 or vi > 8:
             raise Unsupported('%s: too many arguments in a call' % self.fn.name)
+        def arg_param_regs(v):
+            regs = set()
+            p = self.param_reg.get(v)
+            if p is not None:
+                regs.add(p)
+            if v.op in self.addr_only and v not in self.vregs:
+                for x in v.op.args:
+                    regs.update(arg_param_regs(x))
+            return regs
+
         ordered, waiting = [], list(moves)
         while waiting:
-            step = [m for m in waiting if not any(self.param_reg.get(m2[1]) == m[0] and m2 is not m for m2 in waiting)] or waiting[:1]
+            step = [m for m in waiting if not any(m[0] in arg_param_regs(m2[1]) and m2 is not m for m2 in waiting)] or waiting[:1]
             for m in step:
                 waiting.remove(m)
             ordered.extend(step)
@@ -1412,6 +1588,8 @@ class ISel:
                 self.emit('vmovdqa' if self.vex else 'movdqa', Reg(preg, a.ty.bits), self.reg(a), acc='w r', kind='copy')
             elif self.imm_ok(a):
                 self.materialize_into(preg, a)
+            elif a.op in self.addr_only and a.op.kind == 'ptradd' and a not in self.vregs:
+                self.emit('lea', Reg(preg, 64), self.address_of_ptradd(a.op), acc='w r', kind='lea')
             else:
                 bits = 64 if a.ty.bits > 32 else 32
                 self.emit('mov', Reg(preg, bits), self.reg(a, bits), acc='w r', kind='copy')
@@ -1749,19 +1927,33 @@ class ISel:
                 ops.append(Imm(pred, 8))
                 acc += ' r'
             self.emit(mnemonic, *ops, acc=acc, mask=write_mask)
+        has_zero_test = any(
+            u.kind == 'icmp' and u.args[0] is op.result and u.args[1].const in (0, op.ty.mask)
+            and u.attrs['pred'] in ('eq', 'ne') and u in self.skip and u.block is op.block
+            for u in op.result.uses)
         gpr_uses = [u for u in op.result.uses if not (
-            u.kind == 'icmp' and u.args[1].const == 0 and u.attrs['pred'] in ('eq', 'ne') and u in self.skip
+            u.kind == 'icmp' and u.args[1].const in (0, op.ty.mask) and u.attrs['pred'] in ('eq', 'ne') and u in self.skip
             or u.kind == 'vop' and (u.attrs['name'].endswith('_masked') and u.args[0] is op.result
                                     or u.attrs['name'] in ('masked_load',) and u.args[0] is op.result
                                     or u.attrs['name'] == 'masked_store' and u.args[1] is op.result))]
         if gpr_uses:
-            r = self.new('gpr')
-            bits = op.ty.bits
-            self.emit('kmov' + KSUFFIX[bits], Reg(r, 64 if bits > 32 else 32), Reg(k, bits), acc='w r', kind='kmov')
-            if bits <= 32:
-                self.clean32.add(r)
-                self.zext_ok.add(r)
-            self.vregs[op.result] = r
+            gpr_blocks = set()
+            for u in gpr_uses:
+                if u.kind == 'phi':
+                    gpr_blocks.update(p for p, a in zip(u.preds, u.args) if a is op.result)
+                elif u.block is not None:
+                    gpr_blocks.add(u.block)
+            defer = (has_zero_test and op.block not in gpr_blocks and gpr_blocks
+                     and self.loops.depth(op.block) > 0
+                     and all(self.loops.depth(ub) < self.loops.depth(op.block) for ub in gpr_blocks))
+            if not defer:
+                r = self.new('gpr')
+                bits = op.ty.bits
+                self.emit('kmov' + KSUFFIX[bits], Reg(r, 64 if bits > 32 else 32), Reg(k, bits), acc='w r', kind='kmov')
+                if bits <= 32:
+                    self.clean32.add(r)
+                    self.zext_ok.add(r)
+                self.vregs[op.result] = r
 
 
 INVERT_CC = {'e': 'ne', 'ne': 'e', 'b': 'ae', 'ae': 'b', 'a': 'be', 'be': 'a', 'l': 'ge', 'ge': 'l', 'g': 'le', 'le': 'g'}

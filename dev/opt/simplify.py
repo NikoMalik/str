@@ -351,6 +351,8 @@ class Simplifier:
                 return self.new(op, 'sub', [pa.args[1], pb.args[1]], ty)
             if pb.kind == 'add' and pb.args[0] is a and pb.args[1].const is not None:
                 return self.fn.const(ty, -pb.args[1].const)
+            if pb.kind == 'and' and pb.args[0] is a and pb.args[1].const is not None:
+                return self.new(op, 'and', [a, self.fn.const(ty, ~pb.args[1].const & mask)], ty)
         if k == 'add':
             if b.op.kind == 'sub' and b.op.args[0].const == 0:
                 return self.new(op, 'sub', [a, b.op.args[1]], ty)

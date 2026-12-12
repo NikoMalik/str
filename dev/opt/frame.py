@@ -1,5 +1,5 @@
 from . import mir
-from .mir import Reg, Mem, Imm, Ins, VEC
+from .mir import Reg, Mem, Imm, Ins, Sym, VEC
 
 RED_ZONE = 128
 
@@ -93,7 +93,29 @@ def dirties(i):
     return False
 
 
-def vzeroupper(mf):
+def always_cleans_ymm(mf):
+    if mf.isa not in ('avx2', 'evex', 'evex512'):
+        return False
+    clean_in = {mf.entry}
+    todo = [mf.entry]
+    while todo:
+        b = todo.pop()
+        d = False
+        for i in b.ins:
+            if i.kind in ('call', 'ret', 'tail'):
+                return False
+            if dirties(i):
+                d = True
+                break
+        if not d:
+            for s in b.succs:
+                if s not in clean_in:
+                    clean_in.add(s)
+                    todo.append(s)
+    return True
+
+
+def vzeroupper(mf, clean_tails=()):
     if mf.isa not in ('avx2', 'evex', 'evex512'):
         return
     dirty_out = {b: False for b in mf.blocks}
@@ -120,7 +142,8 @@ def vzeroupper(mf):
         out = []
         for i in b.ins:
             if i.kind in ('call', 'ret', 'tail'):
-                if d:
+                skip = (i.kind == 'tail' and i.ops and isinstance(i.ops[0], Sym) and i.ops[0].name in clean_tails)
+                if d and not skip:
                     at = len(out)
                     while at and out[at - 1].kind in ('pop',) or at and out[at - 1].op == 'add' and out[at - 1].ops and isinstance(out[at - 1].ops[0], Reg) and out[at - 1].ops[0].r == 'rsp':
                         at -= 1

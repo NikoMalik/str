@@ -1,5 +1,5 @@
 from . import mir
-from .mir import Reg, Mem, Ins, VReg, GPR, VEC, MASK, FLAGS, FLAG_WRITERS, bank
+from .mir import Reg, Mem, Imm, Ins, VReg, GPR, VEC, MASK, FLAGS, FLAG_WRITERS, bank
 
 
 def liveness(mf):
@@ -97,6 +97,10 @@ class Allocator:
                     self.forbidden.setdefault(i.mask, set()).add('k0')
         for p in self.pool:
             adj.setdefault(p, set())
+        remat = remat_defs(mf)
+        for r in self.nodes:
+            if r in remat:
+                self.cost[r] = max(1, self.cost.get(r, 1) // 4)
         self.adj, self.moves = adj, moves
 
     def coalesce_and_color(self):
@@ -205,13 +209,85 @@ def spill_bits(mf, cls):
     return 64
 
 
+def is_remat_ins(i, v):
+    if i.mask is not None or i.imp_use or (i.imp_def - {FLAGS}):
+        return False
+    if i.op in ('mov', 'movabs') and len(i.ops) == 2 and isinstance(i.ops[0], Reg) and i.ops[0].r is v and isinstance(i.ops[1], Imm):
+        return True
+    if i.kind == 'zero' and i.op in ('xor', 'pxor', 'vpxor') and i.ops and isinstance(i.ops[0], Reg) and i.ops[0].r is v:
+        return True
+    if i.kind == 'ones' and i.op in ('pcmpeqd', 'vpcmpeqd') and i.ops and isinstance(i.ops[0], Reg) and i.ops[0].r is v:
+        return True
+    if i.op in ('lea', 'movdqa', 'movdqu', 'vmovdqa', 'vmovdqu', 'vmovdqa64', 'vmovdqu64') and len(i.ops) == 2 \
+            and isinstance(i.ops[0], Reg) and i.ops[0].r is v and isinstance(i.ops[1], Mem) \
+            and i.ops[1].sym is not None and i.ops[1].base is None and i.ops[1].index is None and i.ops[1].slot is None:
+        return True
+    return False
+
+
+def remat_defs(mf):
+    defs = {}
+    multi = set()
+    use_locs = {}
+    for b in mf.blocks:
+        for idx, i in enumerate(b.ins):
+            for r in i.defs():
+                if not is_vreg(r):
+                    continue
+                if r in defs:
+                    multi.add(r)
+                else:
+                    defs[r] = (b, idx, i)
+            for r in i.uses():
+                if is_vreg(r) and r not in i.defs():
+                    use_locs.setdefault(r, []).append((b, idx))
+    out = {}
+    for v, (db, didx, ins) in defs.items():
+        if v in multi or not is_remat_ins(ins, v):
+            continue
+        locs = use_locs.get(v, ())
+        if not locs:
+            continue
+        # Only rematerialize if live range spans beyond an immediately adjacent single use.
+        if len(locs) == 1 and locs[0][0] is db and locs[0][1] == didx + 1:
+            continue
+        out[v] = ins
+    return out
+
+
+def clone_remat(ins, t):
+    if ins.kind == 'zero' and ins.op == 'xor':
+        # Use mov $0 instead of xor so rematerialization never clobbers live FLAGS.
+        return Ins('mov', [Reg(t, 32), Imm(0, 32)], 'w r')
+    ops = []
+    for o in ins.ops:
+        if isinstance(o, Reg):
+            ops.append(Reg(t, o.bits))
+        elif isinstance(o, Mem):
+            ops.append(o.copy())
+        else:
+            ops.append(o)
+    return Ins(ins.op, ops, list(ins.acc), cc=ins.cc, kind=ins.kind)
+
+
 def spill(mf, vregs):
-    slots = {v: mf.slot(spill_bits(mf, v.cls) // 8, spill_bits(mf, v.cls) // 8) for v in vregs}
+    remat = remat_defs(mf)
+    remat_set = {v: remat[v] for v in vregs if v in remat}
+    drop = set(remat_set.values())
+    slots = {v: mf.slot(spill_bits(mf, v.cls) // 8, spill_bits(mf, v.cls) // 8) for v in vregs if v not in remat_set}
     for b in mf.blocks:
         out = []
         for i in b.ins:
+            if i in drop:
+                continue
             pre, post, renames = [], [], {}
             for r in dict.fromkeys(i.regs()):
+                if r in remat_set:
+                    t = mf.vreg(r.cls)
+                    renames[r] = t
+                    if r in i.uses():
+                        pre.append(clone_remat(remat_set[r], t))
+                    continue
                 if r not in slots:
                     continue
                 t = mf.vreg(r.cls)
@@ -304,6 +380,10 @@ def allocate(mf):
             raise ValueError('%s: register allocation of the %s class did not converge' % (mf.name, cls))
     mf.used = set()
     for b in mf.blocks:
-        b.ins = [i for i in b.ins if not (i.kind == 'copy' and isinstance(i.ops[0], Reg) and isinstance(i.ops[1], Reg) and i.ops[0].r == i.ops[1].r)]
+        b.ins = [i for i in b.ins if not (
+            i.kind == 'copy' and isinstance(i.ops[0], Reg) and isinstance(i.ops[1], Reg) and i.ops[0].r == i.ops[1].r
+            or i.op == 'lea' and len(i.ops) == 2 and isinstance(i.ops[0], Reg) and isinstance(i.ops[1], Mem)
+            and i.ops[0].bits == 64 and i.ops[1].base == i.ops[0].r and i.ops[1].index is None
+            and i.ops[1].disp == 0 and i.ops[1].sym is None and i.ops[1].slot is None)]
         for i in b.ins:
             mf.used.update(r for r in i.defs() if isinstance(r, str))

@@ -27,6 +27,11 @@ def fold_branches(fn):
             if c is not None:
                 to_jmp(fn, b, t.targets[0] if c else t.targets[1])
                 changed = True
+            elif t.targets[0] is not t.targets[1]:
+                s1, s2 = t.targets
+                if not s1.ops and not s2.ops and s1.term.kind == 'ret' and s2.term.kind == 'ret' and s1.term.args == s2.term.args:
+                    to_jmp(fn, b, s1)
+                    changed = True
     return changed
 
 

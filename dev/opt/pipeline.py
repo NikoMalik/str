@@ -64,8 +64,9 @@ def late(fn):
     if merge_tails(fn):
         check(fn, 'merge_tails')
         dead_code(fn)
-        simplify_cfg(fn)
+    if simplify_cfg(fn):
         check(fn, 'simplify_cfg')
+        dead_code(fn)
     if duplicate_tails(fn):
         check(fn, 'duplicate_tails')
         simplify(fn)

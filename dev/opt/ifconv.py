@@ -4,7 +4,7 @@ ARM_COST = 2
 
 
 def speculable(op):
-    return (not op.effects and op.kind not in ('load', 'phi', 'alloca', 'vop') and op.kind not in DIVISIONS
+    return (not op.effects and op.kind not in ('load', 'phi', 'alloca', 'vop', 'cttz', 'bsr') and op.kind not in DIVISIONS
             and op.ty.kind in ('i', 'p'))
 
 

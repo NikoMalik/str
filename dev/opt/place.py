@@ -46,6 +46,29 @@ def hoist(fn):
                 if not movable(op):
                     continue
                 if any(a.op.block is not None and a.op.block in inside for a in op.args):
+                    if op.kind in ('xor', 'add', 'and', 'or') and op.ty.kind == 'i' and len(op.args) == 2:
+                        a0, a1 = op.args
+                        in0 = a0.op.block is not None and a0.op.block in inside
+                        in1 = a1.op.block is not None and a1.op.block in inside
+                        if in0 != in1:
+                            var_v, inv_v = (a0, a1) if in0 else (a1, a0)
+                            inner = var_v.op
+                            if inner.kind == op.kind and len(var_v.uses) == 1 and inner.block in inside:
+                                i0, i1 = inner.args
+                                iin0 = i0.op.block is not None and i0.op.block in inside
+                                iin1 = i1.op.block is not None and i1.op.block in inside
+                                if iin0 != iin1:
+                                    x_v, c_v = (i0, i1) if iin0 else (i1, i0)
+                                    if pre is None:
+                                        pre = preheader(fn, loop, preds)
+                                        preds = fn.preds()
+                                    comb = fn.new(op.kind, [inv_v, c_v], op.ty)
+                                    pre.append(comb)
+                                    op.set_arg(0, x_v)
+                                    op.set_arg(1, comb.result)
+                                    inner.detach()
+                                    inner.block.remove(inner)
+                                    changed = True
                     continue
                 if pre is None:
                     pre = preheader(fn, loop, preds)

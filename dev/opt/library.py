@@ -3,12 +3,14 @@ import struct
 from pathlib import Path
 
 from . import mir
-from .codegen import compile_function
+from .codegen import compile_function, prepare_function, finish_function
 from .elfout import write_archive, write_object
+from .frame import always_cleans_ymm
 from .ir import Function
 from .module import Module
 from .objmodel import Object, Reloc, Section, Symbol
-from .pipeline import optimize
+from .pipeline import cleanup, optimize
+from .simplify import dead_code
 
 UNITS = [('sse2', 'sse2'), ('sse42', 'sse42'), ('avx2', 'avx2'), ('evex', 'evex'), ('evex512', 'evex512'), ('dispatch', 'sse2'), ('derived', 'sse2')]
 JCC = '_jcc'
@@ -17,8 +19,8 @@ HOT = ('memcpy', 'strlen', 'strcmp', 'memset', 'memcmp', 'strcpy', 'strcspn', 'm
 
 
 class Config:
-    def __init__(self, name, needs, slots):
-        self.name, self.needs, self.slots = name, needs, slots
+    def __init__(self, name, needs, slots, values=None):
+        self.name, self.needs, self.slots, self.values = name, needs, slots, values or {}
 
     def __repr__(self):
         return 'Config(%s)' % self.name
@@ -102,10 +104,14 @@ def read_configs(dispatch):
         name = data[r.addend:data.index(b'\0', r.addend)].decode()
         needs = int.from_bytes(section.data[base + 8:base + 12], 'little')
         slots = {}
+        values = {}
         for j, slot in enumerate(slot_names):
-            if base + table_offset + 8 * j in relocs:
-                slots[slot] = relocs[base + table_offset + 8 * j].symbol
-        out.append(Config(name, needs, slots))
+            at = base + table_offset + 8 * j
+            if at in relocs:
+                slots[slot] = relocs[at].symbol
+            else:
+                values[slot] = int.from_bytes(section.data[at:at + 8], 'little')
+        out.append(Config(name, needs, slots, values))
     initial = {}
     table = dispatch.data.sections['.data.str_table']
     for r in table.relocs:
@@ -187,6 +193,65 @@ def compile_library(source, archive, out=None, defines=None, phases=None, abi='s
         mir.use_abi('sysv')
 
 
+def devirtualize_table(fn, config, table_fields):
+    scalar_at = {}
+    uniform_arr_at = {}
+    for fname, fty, foff in table_fields:
+        cnt = fty.size // 8
+        if cnt == 1:
+            if fname in config.slots:
+                scalar_at[foff] = ('sym', slot_target(config, fname))
+            elif fname in config.values:
+                scalar_at[foff] = ('const', config.values[fname])
+        else:
+            targets = [slot_target(config, '%s[%d]' % (fname, i)) for i in range(cnt) if '%s[%d]' % (fname, i) in config.slots]
+            if targets and len(set(targets)) == 1:
+                uniform_arr_at[foff] = targets[0]
+
+    def table_offset(v):
+        op = v.op
+        if op.kind == 'sym' and op.attrs['name'] == 'str_table':
+            return 0, False
+        if op.kind == 'ptradd':
+            p, off = op.args
+            if p.op.kind == 'sym' and p.op.attrs['name'] == 'str_table':
+                if off.const is not None:
+                    return off.const, False
+                if off.op.kind == 'add' and off.op.args[1].const is not None:
+                    return off.op.args[1].const, True
+            if p.op.kind == 'ptradd' and p.op.args[0].op.kind == 'sym' and p.op.args[0].op.attrs['name'] == 'str_table' \
+                    and p.op.args[1].const is not None:
+                return p.op.args[1].const, True
+        return None, False
+
+    changed = False
+    for b in fn.blocks:
+        for op in list(b.ops):
+            if op.kind != 'load' or op.attrs.get('volatile'):
+                continue
+            off, indexed = table_offset(op.args[0])
+            if off is None:
+                continue
+            repl = None
+            if not indexed and off in scalar_at:
+                kind, target = scalar_at[off]
+                if kind == 'sym' and op.ty.kind == 'p':
+                    repl = fn.sym(target)
+                elif kind == 'const' and op.ty.kind == 'i':
+                    repl = fn.const(op.ty, target)
+            elif indexed and off in uniform_arr_at and op.ty.kind == 'p':
+                repl = fn.sym(uniform_arr_at[off])
+            if repl is not None:
+                fn.replace_all_uses(op.result, repl)
+                op.detach()
+                b.remove(op)
+                changed = True
+    if changed:
+        cleanup(fn)
+        dead_code(fn)
+    return changed
+
+
 def build_library(source, archive, out, defines, phases, abi):
     units = UNITS
     if abi == 'wasm2o':
@@ -208,6 +273,8 @@ def build_library(source, archive, out, defines, phases, abi):
         for name in m.functions:
             owner.setdefault(name, unit)
     configs, initial, slot_names = read_configs(modules['dispatch'])
+    table_fields = modules['dispatch'].ast.records['str_table'].fields
+    devirt = not (defines and 'STR_TEST' in defines)
     entries = {'str_' + s: s for s in PUBLIC}
     retarget_tables(modules['dispatch'], configs, initial, slot_names)
     report = []
@@ -232,6 +299,8 @@ def build_library(source, archive, out, defines, phases, abi):
                     copied.add(mine)
                     todo.append((unit, mine, False))
             copy = copy_function(fn, '%s.%s' % (config.name, name), {**rename, **local})
+            if devirt:
+                devirtualize_table(copy, config, table_fields)
             item = (unit, isa_of[unit], copy, phases.get('%s.%s' % (config.name, unpadded(name)), 0), jcc, group if entry else None)
             (hot if entry else cold).append(item)
         report.append('%s: %d entries, %d of them padded for the JCC erratum, %d functions of theirs' % (
@@ -337,7 +406,10 @@ def build_object(modules, functions, api, abi='sysv'):
     pools, pool_offsets, pool_symbols = {}, {}, []
     strings = {}
     regions = []
-    compiled = [(unit, isa, fn, group, *compile_function(fn, isa, phase=phase, jcc_align=jcc)) for unit, isa, fn, phase, jcc, group in functions]
+    prepared = [(unit, isa, fn, phase, jcc, group, prepare_function(fn, isa)) for unit, isa, fn, phase, jcc, group in functions]
+    clean_tails = {fn.name for _, _, fn, _, _, _, mf in prepared if always_cleans_ymm(mf)}
+    compiled = [(unit, isa, fn, group, *finish_function(mf, phase=phase, jcc_align=jcc, clean_tails=clean_tails))
+                for unit, isa, fn, phase, jcc, group, mf in prepared]
     sizes = {}
     for _, _, _, group, _, code, _ in compiled:
         if group is not None:

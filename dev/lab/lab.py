@@ -191,8 +191,9 @@ def run(args):
 
 def parse(path):
     """The output is a line a measurement, the kind first and key=value after."""
+    import objective
     lines = []
-    for line in Path(path).read_text().splitlines():
+    for line in objective.read_text(path).splitlines():
         parts = line.split(' ')
 
         if not parts or len(parts[0]) != 1:
@@ -248,33 +249,33 @@ def report(args):
     return 0
 
 
-def configs_of_inc():
-    """The tables configs.sk holds, as {config: {slot: value}}: the scalars, the
-    classes of the six arrays, and the thresholds."""
+def shipped_for_host(host, lines, path=''):
+    """Evaluate the induced if-tree solver for the host described in bench output lines."""
     dev_dir = str(ROOT / 'dev')
     if dev_dir not in sys.path:
         sys.path.insert(0, dev_dir)
+    import objective
     import rules
-    text = rules.make(ROOT)
-    start = text.index('const str_configs: []str_config = {')
-    body = text[start:text.index('\n@internal\nconst str_kinds:', start)]
-    out = {}
-    for block in re.finditer(r'\{"(\w+)", ([^,]+), \{(.*?)\n    \}\}', body, re.S):
-        name, fields = block.group(1), {}
-        inner = block.group(3)
-
-        for array in re.finditer(r'\.(copy_no|copy_of|copy_ob|fill|cmp|chr) = \{(.*?)\}', inner, re.S):
-            items = [x.strip() for x in array.group(2).replace('\n', ' ').split(',')]
-
-            for index, item in enumerate(items):
-                if item and item not in ('0', 'null'):
-                    fields['%s.%d' % (array.group(1), index)] = item
-        flat = re.sub(r'\.(copy_no|copy_of|copy_ob|fill|cmp|chr) = \{.*?\}', '', inner, flags=re.S)
-
-        for field in re.finditer(r'\.(\w+) = ([\w()-]+)', flat):
-            fields[field.group(1)] = field.group(2)
-        out[name] = fields
-    return out
+    src, _, _, model, _, _ = rules.decide(ROOT)
+    raw_bits = int(host.get('facts', '0'), 0)
+    meta = {x['key']: x['value'] for x in lines if x['kind'] == 'F' and 'key' in x and 'value' in x}
+    stem = Path(path).name
+    for ext in ('.xz', '.gz', '.txt'):
+        if stem.endswith(ext):
+            stem = stem[:-len(ext)]
+    fb = objective.LEGACY_HOST_META.get(objective.machine_of(stem), {})
+    bits = {name for name, val in src.bits.items() if raw_bits & val}
+    if int(meta.get('fsrm', fb.get('fsrm', 0)) or 0):
+        bits.add('FSRM')
+    if int(meta.get('fsrs', fb.get('fsrs', 0)) or 0):
+        bits.add('FSRS')
+    h = {
+        'bits': frozenset(bits),
+        'l1_log2': objective.log2_kb_bytes(int(meta.get('l1d_kb', fb.get('l1d_kb', 0)) or 0), 15),
+        'l2_log2': objective.log2_kb_bytes(int(meta.get('l2_kb', fb.get('l2_kb', 0)) or 0), 18),
+        'l3_log2': objective.log2_kb_bytes(int(meta.get('l3_kb', fb.get('l3_kb', 0)) or 0), 24),
+    }
+    return rules.predict_host(src, model, h)
 
 
 def solve(args):
@@ -285,7 +286,7 @@ def solve(args):
 
     if not host:
         raise SystemExit('%s has no host line' % args.out)
-    shipped = configs_of_inc().get(host['config'], {})
+    shipped = shipped_for_host(host, lines, args.out)
     skipped = {x['slot']: x for x in lines if x['kind'] == 'S'}
     groups = {'agree': [], 'differ': [], 'undecided': [], 'undecided-differ': [], 'forced': [], 'dead': [], 'left': []}
 

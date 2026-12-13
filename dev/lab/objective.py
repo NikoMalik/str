@@ -17,6 +17,26 @@ RES_BAND = 0.004
 HYSTERESIS = 0.25
 NEVER = (1 << 64) - 1
 
+# Cache/REP metadata fallback for legacy fleet logs captured before bench.c logged
+# l1d_kb/l2_kb/fsrm/fsrs directly from CPUID. New runs always override from F lines.
+LEGACY_HOST_META = {
+    'intel-xeon-e5-2696-v4-lab1': {'l1d_kb': 32, 'l2_kb': 256, 'l3_kb': 56320, 'fsrm': 0, 'fsrs': 0},
+    'intel-xeon-gold-6148-lab2': {'l1d_kb': 32, 'l2_kb': 1024, 'l3_kb': 28160, 'fsrm': 0, 'fsrs': 0},
+    'amd-ryzen-ai-9-hx-370-local': {'l1d_kb': 48, 'l2_kb': 1024, 'l3_kb': 16384, 'fsrm': 1, 'fsrs': 0},
+}
+
+
+def log2_kb_bytes(kb, fallback):
+    """Nearest power-of-two log2(kb * 1024); matches log2_kb_bytes() in dispatch.sk."""
+    if not kb or kb <= 0:
+        return fallback
+    b = int(kb) << 10
+    return (b + (b >> 1)).bit_length() - 1
+
+
+def strip_jcc(name):
+    return name[:-4] if name.endswith('_jcc') else name
+
 
 def norm_cand(name):
     """Normalize ELF JCC symbol names (jcc.foo -> foo_jcc) to C identifiers."""
@@ -53,6 +73,7 @@ class Run:
         self.facts = 0
         self.config = ''
         self.started = 0
+        self.meta = {}
         self.cands = {}       # slot -> [cand, ...]
         self.winners = {}     # slot -> winner
         self.where = {}       # slot -> where
@@ -70,11 +91,13 @@ class Run:
             if kind == 'H':
                 self.facts = int(kv.get('facts', '0'), 0)
                 self.config = kv.get('config', '')
-            elif kind == 'F' and kv.get('key') == 'started':
-                try:
-                    self.started = int(kv.get('value', '0'))
-                except ValueError:
-                    self.started = 0
+            elif kind == 'F' and 'key' in kv and 'value' in kv:
+                self.meta[kv['key']] = kv['value']
+                if kv['key'] == 'started':
+                    try:
+                        self.started = int(kv['value'])
+                    except ValueError:
+                        self.started = 0
             elif kind == 'C':
                 slot = kv.get('slot', '')
                 cstr = kv.get('cands', '')
@@ -264,3 +287,95 @@ class Solver:
         pick = min(close, key=lambda n: rank(n, self.facts, order))
         self.pooled[slot] = (best, {n: (dist[n][0] * 100.0, dist[n][1] * 100.0) for n in close if n in dist}, nrows, nruns, pick)
         return pick
+
+
+def machine_wls(runs, bit_map, res=RES_BAND, z=2.0):
+    """Pool runs per physical machine via 1/SE^2 WLS, stripping orthogonal _jcc suffixes.
+
+    Returns (hosts, wls):
+      hosts[m] = {'bits': frozenset[str], 'l1_log2': int, 'l2_log2': int, 'l3_log2': int,
+                  'l1d_kb': int, 'l2_kb': int, 'l3_kb': int, 'nruns': int}
+      wls[m][slot][cand] = (delta, se, lcb_regret)
+    """
+    by_machine = collections.defaultdict(list)
+    for r in runs:
+        by_machine[r.machine].append(r)
+
+    floor = math.log1p(res)
+    hosts = {}
+    wls = {}
+    for m, mruns in sorted(by_machine.items()):
+        mruns = sorted(mruns, key=lambda r: (r.started, r.name))
+        fb = LEGACY_HOST_META.get(m, {})
+        meta = {}
+        raw_bits = 0
+        for r in mruns:
+            raw_bits |= r.facts
+            meta.update(r.meta)
+        bits = {name for name, val in bit_map.items() if raw_bits & val}
+        l1d_kb = int(meta.get('l1d_kb', fb.get('l1d_kb', 0)) or 0)
+        l2_kb = int(meta.get('l2_kb', fb.get('l2_kb', 0)) or 0)
+        l3_kb = int(meta.get('l3_kb', fb.get('l3_kb', 0)) or 0)
+        if int(meta.get('fsrm', fb.get('fsrm', 0)) or 0):
+            bits.add('FSRM')
+        if int(meta.get('fsrs', fb.get('fsrs', 0)) or 0):
+            bits.add('FSRS')
+        hosts[m] = {
+            'bits': frozenset(bits),
+            'l1d_kb': l1d_kb,
+            'l2_kb': l2_kb,
+            'l3_kb': l3_kb,
+            'l1_log2': log2_kb_bytes(l1d_kb, 15),
+            'l2_log2': log2_kb_bytes(l2_kb, 18),
+            'l3_log2': log2_kb_bytes(l3_kb, 24),
+            'nruns': len(mruns),
+        }
+
+        wls[m] = {}
+        slots = sorted({s for r in mruns for s in r.pairs})
+        for slot in slots:
+            rows = []
+            for r in mruns:
+                for ref, ch, d, se, *_ in r.pairs.get(slot, ()):
+                    rb, cb = strip_jcc(ref), strip_jcc(ch)
+                    if rb != cb:
+                        rows.append((rb, cb, d, se))
+            if not rows:
+                continue
+            names = sorted({x for r in rows for x in r[:2]})
+            adj = collections.defaultdict(set)
+            for a, b, _, _ in rows:
+                adj[a].add(b)
+                adj[b].add(a)
+            # Pick largest connected component
+            best_comp = []
+            seen = set()
+            for start in names:
+                if start in seen:
+                    continue
+                comp = [start]
+                seen.add(start)
+                for n in comp:
+                    for nxt in sorted(adj[n]):
+                        if nxt not in seen:
+                            seen.add(nxt)
+                            comp.append(nxt)
+                if len(comp) > len(best_comp):
+                    best_comp = comp
+            if len(best_comp) < 2:
+                continue
+            cset = set(best_comp)
+            got = solve_wls(best_comp, [r for r in rows if r[0] in cset and r[1] in cset])
+            if not got:
+                continue
+            cost, var = got
+            best = min(cost, key=cost.get)
+            wls[m][slot] = {
+                c: (
+                    max(0.0, cost[c] - cost[best]),
+                    math.sqrt(max(0.0, var(c, best))),
+                    max(0.0, (cost[c] - cost[best]) - max(floor, z * math.sqrt(max(0.0, var(c, best))))),
+                )
+                for c in best_comp
+            }
+    return hosts, wls

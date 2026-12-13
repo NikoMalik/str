@@ -6,6 +6,8 @@ enum {
     STR_ERMS = 16,
     STR_AMD = 32,
     STR_JCC = 64,
+    STR_FSRM = 128,
+    STR_FSRS = 256,
 }
 
 struct str_cpuid {
@@ -16,20 +18,55 @@ struct str_cpuid {
     eax1: u32,
     ecx1: u32,
     ebx7: u32,
+    edx7: u32,
+    eax7_1: u32,
     ecx81: u32,
     xcr0: u32,
     translated: u32,
+    l1d_kb: u32,
+    l2_kb: u32,
+    l3_kb: u32,
+}
+
+struct str_facts {
+    bits: u32,
+    l1_log2: u32,
+    l2_log2: u32,
+    l3_log2: u32,
+}
+
+struct str_bundle {
+    name: *const i8,
+    needs: u32,
+    memcpy: fn(*void, *const void, usize) -> *void,
+    memmove: fn(*void, *const void, usize) -> *void,
+    memset: fn(*void, i32, usize) -> *void,
+    memcmp: fn(*const void, *const void, usize) -> i32,
+    strlen: fn(*const u8) -> usize,
+    strcpy: fn(*u8, *const u8) -> *u8,
+    strcat: fn(*u8, *const u8) -> *u8,
+    strcmp: fn(*const u8, *const u8) -> i32,
+    strspn: fn(*const u8, *const u8) -> usize,
+    strcspn: fn(*const u8, *const u8) -> usize,
+    memchr: fn(*const void, i32, usize) -> *void,
+    strnlen: fn(*const u8, usize) -> usize,
+    strlen_tail: fn(a: *const u8, s: *const u8) -> usize,
+    strcmp_tail: fn(a: *const u8, b: *const u8) -> i32,
+    strcpy_long: fn(d: *u8, s: *const u8, a: *const u8) -> *void,
+    strnlen_large: fn(s: *const u8, from: *const u8, n: usize) -> usize,
+    strspn_1: fn(from: *const u8, s: *const u8, c: u8) -> usize,
+    strspn_2: fn(from: *const u8, s: *const u8, c0: u8, c1: u8) -> usize,
+    strcspn_1: fn(from: *const u8, s: *const u8, c: u8) -> usize,
+    strcspn_2: fn(from: *const u8, s: *const u8, c0: u8, c1: u8) -> usize,
+    scan_tables: usize,
+    fill_probe: usize,
+    copy_probe: usize,
 }
 
 struct str_config {
     name: *const i8,
     needs: u32,
     table: str_table,
-}
-
-struct str_kind {
-    facts: u32,
-    config: u32,
 }
 
 struct str_kernel {
@@ -44,9 +81,42 @@ struct str_kernel {
     chr: fn(s: *const u8, c: u8, n: usize) -> *void,
 }
 
+type copy_fn = fn(d: *u8, s: *const u8, n: usize) -> *void
+type fill_fn = fn(d: *u8, c: i32, n: usize) -> *void
+type cmp_fn = fn(a: *const u8, b: *const u8, n: usize) -> i32
+type chr_fn = fn(s: *const u8, c: u8, n: usize) -> *void
+
 @inline
 fn bit(word: u32, i: u32) -> bool {
     return (word >> i) & 1
+}
+
+fn read_caches(c: *str_cpuid, leaf: u32) {
+    var r: [4]u32
+
+    for var sub: u32 = 0; sub < 16; sub += 1 {
+        cpuid(leaf, sub, r)
+        let ctype = r[0] & 0x1fu32
+
+        if !ctype {
+            break
+        }
+
+        let level = (r[0] >> 5) & 7u32
+        let line = u64((r[1] & 0xfffu32) + 1)
+        let parts = u64(((r[1] >> 12) & 0x3ffu32) + 1)
+        let ways = u64(((r[1] >> 22) & 0x3ffu32) + 1)
+        let sets = u64(r[2]) + 1
+        let kb = u32((line * parts * ways * sets) >> 10)
+
+        if level == 1 && (ctype == 1 || ctype == 3) {
+            c.l1d_kb = kb
+        } else if level == 2 {
+            c.l2_kb = kb
+        } else if level == 3 {
+            c.l3_kb = kb
+        }
+    }
 }
 
 @internal
@@ -60,11 +130,27 @@ fn str_cpuid_read(c: *str_cpuid) {
     cpuid(1, 0, r)
     c.eax1 = r[0]
     c.ecx1 = r[2]
-    cpuid(7, 0, r)
-    c.ebx7 = r[1]
+    c.ebx7 = 0
+    c.edx7 = 0
+    c.eax7_1 = 0
+
+    if c.max_leaf >= 7 {
+        cpuid(7, 0, r)
+        c.ebx7 = r[1]
+        c.edx7 = r[3]
+
+        if r[0] >= 1 {
+            cpuid(7, 1, r)
+            c.eax7_1 = r[0]
+        }
+    }
+
     cpuid(0x8000_0001u32, 0, r)
     c.ecx81 = r[2]
     c.xcr0 = 0
+    c.l1d_kb = 0
+    c.l2_kb = 0
+    c.l3_kb = 0
     var ext: [4]u32
     var brand: [4]u32
     cpuid(0x8000_0000u32, 0, ext)
@@ -74,6 +160,12 @@ fn str_cpuid_read(c: *str_cpuid) {
 
     if bit(c.ecx1, 27) {
         c.xcr0 = xgetbv(0)
+    }
+
+    if is_amd(c) && ext[0] >= 0x8000_001du32 && bit(c.ecx81, 22) {
+        read_caches(c, 0x8000_001du32)
+    } else if c.max_leaf >= 4 {
+        read_caches(c, 4u32)
     }
 }
 
@@ -116,6 +208,14 @@ fn str_host_of(c: *const str_cpuid) -> u32 {
 
     if bit(ebx7, 9) {
         have |= u32(STR_ERMS)
+    }
+
+    if bit(c.edx7, 4) {
+        have |= u32(STR_FSRM)
+    }
+
+    if bit(c.eax7_1, 10) {
+        have |= u32(STR_FSRS)
     }
 
     if intel {
@@ -164,56 +264,51 @@ when STR_TEST {
     }
 }
 
-@internal
-fn str_choose_for(host: u32) -> *const str_config {
-    let facts = u32(STR_SSE42 | STR_AVX2 | STR_AVX512 | STR_ZMM | STR_ERMS | STR_AMD | STR_JCC)
-    var best = &str_kinds[0]
-    var most: u32 = 0
-
-    for var i: u32 = 0; i < str_nkinds; i += 1 {
-        var shared: u32 = 0
-        var same = ~(str_kinds[i].facts ^ host) & facts
-
-        while same {
-            shared += 1
-            same &= same - 1
-        }
-
-        if !(str_configs[str_kinds[i].config].needs & ~host) && shared >= most {
-            best = &str_kinds[i]
-            most = shared
-        }
+fn log2_kb_bytes(kb: u32, fallback: u32) -> u32 {
+    if !kb {
+        return fallback
     }
 
-    return &str_configs[best.config]
+    let b = u64(kb) << 10
+    return 63u32 - clz(b + (b >> 1))
 }
 
 @internal
-fn str_select(c: *const str_cpuid) -> *const str_config {
-    var host = str_host_of(c)
+fn str_facts_of(c: *const str_cpuid, f: *str_facts) {
+    var bits = str_host_of(c)
 
     if c.translated {
-        host &= ~u32(STR_SSE42)
+        bits &= ~u32(STR_SSE42 | STR_AVX2 | STR_AVX512 | STR_ZMM)
     }
 
-    return str_choose_for(host)
+    f.bits = bits
+    f.l1_log2 = log2_kb_bytes(c.l1d_kb, 15u32)
+    f.l2_log2 = log2_kb_bytes(c.l2_kb, 18u32)
+    f.l3_log2 = log2_kb_bytes(c.l3_kb, 24u32)
 }
 
-var chosen: *const str_config
+var chosen_cfg: str_config
+var chosen_ready: u32
 
 pub fn str_dispatch() {
     var c: str_cpuid
     str_cpuid_read(&c)
-    chosen = str_select(&c)
-    str_table = chosen.table
+    var f: str_facts
+    str_facts_of(&c, &f)
+    let b = &str_bundles[str_pick_bundle(&f)]
+    chosen_cfg.name = b.name
+    chosen_cfg.needs = b.needs
+    str_build_table(&chosen_cfg.table, &f, b)
+    str_table = chosen_cfg.table
+    chosen_ready = 1
 }
 
 pub fn str_choose() -> *const str_config {
-    if !chosen {
+    if !chosen_ready {
         str_dispatch()
     }
 
-    return chosen
+    return &chosen_cfg
 }
 
 @ctor

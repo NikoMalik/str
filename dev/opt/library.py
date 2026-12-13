@@ -97,10 +97,10 @@ def read_configs(dispatch):
         count = f[1].size // 8
         slot_names += [f[0]] if count == 1 else ['%s[%d]' % (f[0], i) for i in range(count)]
     assert 8 * len(slot_names) == record.size, 'str_table is not pointers alone'
-    config_record = dispatch.ast.records['str_config']
-    table_offset = config_record.member('table')[2]
-    size = config_record.size
-    section = dispatch.data.sections.get('.data.rel.ro.str_configs') or dispatch.data.sections['.rodata.str_configs']
+    bundle_record = dispatch.ast.records['str_bundle']
+    size = bundle_record.size
+    bundle_fields = [(fname, foff) for fname, _, foff in bundle_record.fields if fname not in ('name', 'needs')]
+    section = dispatch.data.sections.get('.data.rel.ro.str_bundles') or dispatch.data.sections['.rodata.str_bundles']
     relocs = {r.offset: r for r in section.relocs}
     strings = dispatch.data.sections.get('.rodata.str1.1')
     out = []
@@ -112,12 +112,12 @@ def read_configs(dispatch):
         needs = int.from_bytes(section.data[base + 8:base + 12], 'little')
         slots = {}
         values = {}
-        for j, slot in enumerate(slot_names):
-            at = base + table_offset + 8 * j
+        for fname, foff in bundle_fields:
+            at = base + foff
             if at in relocs:
-                slots[slot] = relocs[at].symbol
+                slots[fname] = relocs[at].symbol
             else:
-                values[slot] = int.from_bytes(section.data[at:at + 8], 'little')
+                values[fname] = int.from_bytes(section.data[at:at + 8], 'little')
         out.append(Config(name, needs, slots, values))
     initial = {}
     table = dispatch.data.sections['.data.str_table']
@@ -134,20 +134,23 @@ def slot_target(config, slot):
 
 
 def retarget_tables(dispatch, configs, initial, slot_names):
-    record = dispatch.ast.records['str_config']
-    size, table_offset = record.size, record.member('table')[2]
-    section = dispatch.data.sections.get('.data.rel.ro.str_configs') or dispatch.data.sections['.rodata.str_configs']
+    bundle_record = dispatch.ast.records['str_bundle']
+    size = bundle_record.size
+    bundle_fields = {fname: foff for fname, _, foff in bundle_record.fields if fname not in ('name', 'needs')}
+    section = dispatch.data.sections.get('.data.rel.ro.str_bundles') or dispatch.data.sections['.rodata.str_bundles']
     relocs = {r.offset: r for r in section.relocs}
     for ci, config in enumerate(configs):
-        for j, slot in enumerate(slot_names):
-            if slot not in config.slots:
+        for fname, foff in bundle_fields.items():
+            if fname not in config.slots:
                 continue
-            r = relocs[ci * size + table_offset + 8 * j]
-            r.symbol, r.symbol_is_section = slot_target(config, slot), False
-    matching = next((c for c in configs if c.slots == initial), None)
+            r = relocs[ci * size + foff]
+            r.symbol, r.symbol_is_section = slot_target(config, fname), False
+    matching = next((c for c in configs if all(c.slots.get(s) == initial.get(s) for s in PUBLIC)), None)
     if matching is not None:
         for r in dispatch.data.sections['.data.str_table'].relocs:
-            r.symbol, r.symbol_is_section = slot_target(matching, slot_names[r.offset // 8]), False
+            sname = slot_names[r.offset // 8]
+            if sname in matching.slots:
+                r.symbol, r.symbol_is_section = slot_target(matching, sname), False
 
 
 def statics_of(modules, unit, fn):
@@ -360,6 +363,21 @@ def build_library(source, archive, out, defines, phases, abi, variants=None, inc
             config.name, len(names), sum(name.endswith(JCC) for name in names), len(copied) - len(names)))
     taken = {config.slots[s] for config in configs for s in kernels if s in config.slots}
     wanted = {unpadded(name) for name in taken if name.endswith(JCC)}
+    for fn in modules['dispatch'].functions.values():
+        new_consts = {}
+        for ckey, v in fn.consts.items():
+            if len(ckey) >= 2 and ckey[1] == 'sym' and v.uses:
+                sname = v.op.attrs['name']
+                if sname.endswith(JCC) and unpadded(sname) in owner:
+                    base = unpadded(sname)
+                    wanted.add(base)
+                    jname = 'jcc.' + base
+                    v.op.attrs['name'] = jname
+                    ckey = (ckey[0], 'sym', jname)
+                elif sname in owner and owner[sname] not in ('dispatch', 'derived'):
+                    taken.add(sname)
+            new_consts[ckey] = v
+        fn.consts = new_consts
     for m in modules.values():
         for section in m.data.sections.values():
             for r in section.relocs:

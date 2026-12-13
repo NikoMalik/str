@@ -251,9 +251,9 @@ proof_replay = command(
     outputs=["$(B)/proof/replay.txt"],
     cmd=[
         "sh", "-c",
-        'python3 "$0" --elf "$1" --oracle "$2" --func sse42_avx2_erms.strlen_avx2,sse42_avx2_avx512_zmm_erms_amd.strlen_evex512 --spec strlen --n 200 > "$3" && '
-        'python3 "$0" --elf "$1" --oracle "$2" --func sse42_avx2_avx512_zmm_erms_amd.memset_evex512 --spec memset --n 200 >> "$3" && '
-        'python3 "$0" --elf "$1" --oracle "$2" --func base.strspn_sse2,sse42_avx2_erms.strspn_avx2,sse42_avx2_avx512_zmm_erms_amd.strspn_avx2 --spec strspn --n 200 >> "$3"',
+        'python3 "$0" --elf "$1" --oracle "$2" --func avx2.strlen_avx2,evex512_amd.strlen_evex512 --spec strlen --n 200 > "$3" && '
+        'python3 "$0" --elf "$1" --oracle "$2" --func evex512_amd.memset_evex512 --spec memset --n 200 >> "$3" && '
+        'python3 "$0" --elf "$1" --oracle "$2" --func base.strspn_sse2,avx2.strspn_sse42,evex512_amd.strspn_sse42 --spec strspn --n 200 >> "$3"',
         "$(S)/dev/proof/replay.py", "$(B)/proof/libstr.elf", "$(B)/proof/oracle", "$(B)/proof/replay.txt",
     ],
     descr="PR",

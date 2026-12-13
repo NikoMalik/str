@@ -3738,14 +3738,21 @@ static const struct lib lib_ours = {
 
 static void report_host(void) {
     const struct str_config *config = str_choose();
+    struct str_cpuid cp;
+    str_cpuid_read(&cp);
+    unsigned hfacts = str_host_of(&cp);
     int nsmt = count_smt_cpus();
     int total_loaders = (phys_count - 1) + nsmt;
     out("H facts=0x%x config=%s cpu=%d phys=%d smt=%d loaders=%d parallel=%d calls=%zu iters=%d grid_bytes=%d blocks=%zu block_calls=%zu",
-        host_facts(), config->name, measured_cpu, phys_count, nsmt, total_loaders, use_parallel, wl.calls, TRACE_ITERS, GRID_BYTES, wl.nsegs,
+        hfacts, config->name, measured_cpu, phys_count, nsmt, total_loaders, use_parallel, wl.calls, TRACE_ITERS, GRID_BYTES, wl.nsegs,
         wl.records - wl.calls);
     char gov[64], mhz[64], cpu_list[1024];
     out("F key=started value=%lld", (long long)time(0));
-    out("F key=l3_kb value=%ld", l3_size_kb(measured_cpu));
+    out("F key=l1d_kb value=%u", cp.l1d_kb);
+    out("F key=l2_kb value=%u", cp.l2_kb);
+    out("F key=l3_kb value=%ld", cp.l3_kb ? (long)cp.l3_kb : l3_size_kb(measured_cpu));
+    out("F key=fsrm value=%u", (hfacts & STR_FSRM) ? 1u : 0u);
+    out("F key=fsrs value=%u", (hfacts & STR_FSRS) ? 1u : 0u);
     char path[128];
     snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_governor", measured_cpu);
 

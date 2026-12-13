@@ -25,11 +25,12 @@ def table_slots():
 
 
 def slot_implementations(img, k, nslots):
+    from opt.lang import parse_file
     word = lambda at, n: int.from_bytes(bytes(img.byte(at + i) for i in range(n)), 'little')
-    stride = 16 + img.object_sizes['str_table']
-    count = img.object_sizes['str_configs'] // stride
-    assert stride >= 16 + 8 * nslots
-    return [img.names.get(word(img.symbols['str_configs'] + stride * j + 16 + 8 * k, 8), '?') for j in range(count)]
+    stride = parse_file(HERE.parent.parent / 'dispatch.sk', isa='sse2').records['str_bundle'].size
+    count = img.object_sizes['str_bundles'] // stride
+    assert 16 + 8 * k < stride
+    return [img.names.get(word(img.symbols['str_bundles'] + stride * j + 16 + 8 * k, 8), '?') for j in range(count)]
 
 
 def entry_slot(img, addr):

@@ -123,13 +123,18 @@ PACKAGES = {
         'zstd-1.5.7-3-x86_64.pkg.tar.zst',
         'd4cf0049137124c8a025eedfad267a3e8a02310c9efb9d1ae4a61aa1d02789fc',
     ),
+    'z3': (
+        'extra',
+        'z3-4.16.0-1-x86_64.pkg.tar.zst',
+        'c0d7cca33ba0e94426679d8d26361c53e589f6b80b36ae6d0722d30e45a44221',
+    ),
 }
 
 SYSROOT_ORDER = ['glibc', 'linux-api-headers']
 CHROOT_ORDER = [
     'filesystem', 'glibc', 'libgcc', 'libstdc++', 'zlib', 'xz', 'lz4', 'zstd',
     'brotli', 'ncurses', 'readline', 'expat', 'icu', 'libxml2', 'bash',
-    'coreutils', 'findutils', 'sqlite',
+    'coreutils', 'findutils', 'sqlite', 'z3',
 ]
 
 SYSROOT_WANTS = (

@@ -112,7 +112,7 @@ pub fn str_strtok(s: *u8, sep: *const u8) -> *u8 {
     return str_strtok_r(s, sep, &strtok_last)
 }
 
-fn maximal_suffix(n: *const u8, l: usize, rev: bool, period: *usize) -> usize {
+fn maximal_suffix(n: *const u8, l: usize, rev: bool) -> (usize, usize) {
     var a: usize = 0
     var b: usize = 1
     var k: usize = 1
@@ -141,18 +141,15 @@ fn maximal_suffix(n: *const u8, l: usize, rev: bool, period: *usize) -> usize {
         }
     }
 
-    *period = p
-    return a
+    return (a, p)
 }
 
 fn two_way(hay: *const u8, end_in: *const u8, n: *const u8, l: usize, grow_in: bool) -> *const u8 {
     var h = hay
     var end = end_in
     var grow = grow_in
-    var p: usize
-    var p2: usize
-    var ms = maximal_suffix(n, l, false, &p)
-    let ms2 = maximal_suffix(n, l, true, &p2)
+    var (ms, p) = maximal_suffix(n, l, false)
+    let (ms2, p2) = maximal_suffix(n, l, true)
 
     if ms2 > ms {
         ms = ms2

@@ -8,6 +8,8 @@ UNLIKELY = (1, 2000)
 
 def ir_ty(t):
     t = t.decay() if t.kind in ('array', 'function') else t
+    if t.kind == 'mask':
+        return ir_ty(t.mask_repr)
     if t.kind == 'int':
         return int_ty(t.bits)
     if t.kind == 'ptr':
@@ -20,7 +22,7 @@ def ir_ty(t):
 
 
 def strip_casts(e):
-    while e.kind == 'cast' and e.type.kind in ('int', 'ptr') and e.args[0].type.decay().kind in ('int', 'ptr') \
+    while e.kind == 'cast' and e.type.kind in ('int', 'ptr', 'mask') and e.args[0].type.decay().kind in ('int', 'ptr', 'mask') \
             and (e.type.is_bool or e.type.kind == 'ptr' and e.args[0].type.decay().kind == 'ptr' or ir_ty(e.type).bits >= ir_ty(e.args[0].type.decay()).bits):
         e = e.args[0]
     return e
@@ -30,14 +32,42 @@ class Lower:
     def __init__(self, module, decl):
         self.module, self.decl = module, decl
         attrs = dict(decl.attrs)
+        req_exprs = attrs.pop('requires', None)
         attrs['static'] = 'static' in decl.storage
         attrs['inline'] = 'inline' in decl.storage or '__inline__' in decl.storage
-        self.fn = Function(decl.name, [ir_ty(p.type) for p in decl.params], ir_ty(decl.type.base), attrs)
+        ret_base = decl.type.base
+        self.tuple_ret = ret_base.kind == 'tuple'
+        param_ir_tys = [ir_ty(p.type) for p in decl.params]
+        if self.tuple_ret:
+            fn_ret_ty = ir_ty(ret_base.params[0])
+            param_ir_tys += [PTR] * (len(ret_base.params) - 1)
+        else:
+            fn_ret_ty = ir_ty(ret_base)
+        if 'kernel' in attrs:
+            fam, lo, hi = attrs['kernel']
+            if fam == 'copy_no':
+                attrs['disjoint'] = list(attrs.get('disjoint', ())) + [(0, 1)]
+        self.fn = Function(decl.name, param_ir_tys, fn_ret_ty, attrs)
+        self.tuple_outs = self.fn.params[len(decl.params):] if self.tuple_ret else []
         self.block = self.fn.entry
-        self.locals, self.labels, self.loops, self.saved = {}, {}, [], {}
+        self.locals, self.multi_locals, self.labels, self.loops, self.saved = {}, {}, {}, [], {}
         self.no_unroll = False
-        for p, v in zip(decl.params, self.fn.params):
+        self.separate_ivs = False
+        for idx, (p, v) in enumerate(zip(decl.params, self.fn.params)):
+            if p.attrs.get('noalias'):
+                v.op.attrs['noalias'] = True
+            if p.attrs.get('aligned', 1) > 1:
+                v.op.attrs['align'] = p.attrs['aligned']
             self.store(self.local(p), v, p.type)
+        if 'kernel' in attrs and len(self.fn.params) >= 3 and self.fn.params[2].ty.kind == 'i':
+            _, lo, hi = attrs['kernel']
+            lo_n = (1 << lo) + 1
+            hi_n = (1 << (hi + 1)) if hi < 63 else 0xffffffffffffffff
+            self.fn.params[2].op.attrs['range'] = (lo_n, hi_n)
+        if req_exprs:
+            for req in req_exprs:
+                c = self.cond_bit(req)
+                self.fn.entry.append(self.fn.new('assume', [c]))
 
 
     def emit(self, kind, args=(), ty=None, **attrs):
@@ -48,15 +78,26 @@ class Lower:
     def const(self, ty, value):
         return self.fn.const(ty, value)
 
+    def alloc_slot(self, size, align, name=''):
+        op = self.fn.new('alloca', (), PTR, {'size': size, 'align': align, 'name': name})
+        entry = self.fn.entry
+        at = next((i for i, o in enumerate(entry.ops) if o.kind != 'alloca'), len(entry.ops))
+        entry.insert(at, op)
+        return op.result
+
+    def multi_local(self, d):
+        slots = self.multi_locals.get(d)
+        if slots is None:
+            ty = d.type.plain
+            ftys = ty.params if ty.kind == 'tuple' else [ty.base] * ty.count
+            slots = [self.alloc_slot(fty.size, fty.alignment, '%s_%d' % (d.name, i)) for i, fty in enumerate(ftys)]
+            self.multi_locals[d] = slots
+        return slots
+
     def local(self, d):
         v = self.locals.get(d)
         if v is None:
-            op = self.fn.new('alloca', (), PTR, {'size': d.type.size, 'align': max(d.type.alignment, d.attrs.get('aligned', 1)),
-                                                 'name': d.name})
-            entry = self.fn.entry
-            at = next((i for i, o in enumerate(entry.ops) if o.kind != 'alloca'), len(entry.ops))
-            entry.insert(at, op)
-            v = self.locals[d] = op.result
+            v = self.locals[d] = self.alloc_slot(d.type.size, max(d.type.alignment, d.attrs.get('aligned', 1)), d.name)
         return v
 
     def jump(self, target):
@@ -92,6 +133,10 @@ class Lower:
 
     def convert(self, v, source, target):
         source, target = source.decay(), target.decay() if target.kind != 'void' else target
+        if source.kind == 'mask':
+            source = source.mask_repr
+        if target.kind == 'mask':
+            target = target.mask_repr
         if target.kind == 'void':
             return None
         a, b = ir_ty(source), ir_ty(target)
@@ -180,9 +225,68 @@ class Lower:
             return self.convert(v, inner.type, e.type) if e.type.kind != 'void' else None
         if k == 'assign':
             lhs = e.args[0]
+            if lhs.type.plain.kind in ('tuple', 'pack'):
+                vals = self.multi_values(e.args[1])
+                if lhs.kind != 'var':
+                    lhs.token.error('expected variable on LHS of multi-value assignment')
+                ty = lhs.type.plain
+                ftys = ty.params if ty.kind == 'tuple' else [ty.base] * ty.count
+                for slot, v, fty in zip(self.multi_local(lhs.value), vals, ftys):
+                    self.store(slot, v, fty)
+                return vals[0] if vals else None
             address, value = self.address(lhs), self.expr(e.args[1])
             self.store(address, value, lhs.type, 'volatile' in lhs.type.qualifiers)
             return value
+        if k == 'tuple_assign':
+            lhs_tup, rhs = e.args
+            vals = self.multi_values(rhs)
+            for item, val in zip(lhs_tup.args, vals):
+                addr = self.address(item)
+                self.store(addr, self.convert(val, item.type, item.type), item.type)
+            return vals[0] if vals else None
+        if k in ('tuple', 'pack_load', 'pack_splat', 'pack_op'):
+            vals = self.multi_values(e)
+            return vals[0] if vals else None
+        if k in ('tuple_get', 'pack_get'):
+            return self.multi_values(e.args[0])[e.value]
+        if k == 'pack_store':
+            dst_ptr = self.expr(e.args[0])
+            vals = self.multi_values(e.args[1])
+            vty = e.args[1].type.plain.base
+            w = vty.size
+            mode = e.value
+            for idx, val in enumerate(vals):
+                addr = self.offset(dst_ptr, idx * w)
+                if mode == 'stream':
+                    self.emit('vop', [addr, val], None, name='stream', memory='write', effects=True, width=w)
+                else:
+                    al = w if mode == 'aligned' else 1
+                    self.emit('store', [addr, val], align=al, explicit_align=al)
+            return None
+        if k == 'pack_reduce':
+            return self.lower_pack_reduce(self.multi_values(e.args[0]), e.value, ir_ty(e.type))
+        if k == 'pack_first':
+            nonzero, evex = e.value
+            return self.lower_pack_first(self.multi_values(e.args[0]), nonzero, evex)
+        if k == 'page_eq':
+            vty, evex = e.value
+            return self.lower_page_eq(e.args[0], e.args[1], vty, evex)
+        if k == 'store_prefix':
+            return self.lower_store_prefix(e.args[0], e.args[1], e.args[2], e.args[3], e.value)
+        if k in ('kmask', 'mask_val'):
+            return self.expr(e.args[0])
+        if k == 'bmask':
+            return self.convert(self.expr(e.args[0]), e.args[0].type, e.type.mask_repr)
+        if k == 'vmask':
+            v = self.expr(e.args[0])
+            m = self.emit('vop', [v], I32, name='movemask8')
+            if e.value:
+                return self.emit('xor', [m, self.const(I32, (1 << e.type.bits) - 1)], I32)
+            return m
+        if k == 'domain_aligned':
+            return self.expr(e.args[1])
+        if k == 'domain_disjoint':
+            return self.const(I32, 1)
         if k == 'compound_assign':
             lhs = e.args[0]
             address = self.address(lhs)
@@ -229,9 +333,9 @@ class Lower:
             self.block.append(op)
             return op.results[0]
         if k == 'memload':
-            return self.emit('load', [self.expr(e.args[0])], ir_ty(e.type), align=e.value)
+            return self.emit('load', [self.expr(e.args[0])], ir_ty(e.type), align=e.value, explicit_align=e.value)
         if k == 'memstore':
-            self.emit('store', [self.expr(e.args[0]), self.expr(e.args[1])], align=e.value)
+            self.emit('store', [self.expr(e.args[0]), self.expr(e.args[1])], align=e.value, explicit_align=e.value)
             return None
         if k == 'mach':
             return self.mach(e)
@@ -435,10 +539,194 @@ class Lower:
         self.branch(self.test(e0), yes, no, weights, unpredictable)
 
 
+    def multi_values(self, e):
+        k = e.kind
+        ty = e.type.plain
+        if k == 'tuple':
+            return [self.expr(x) for x in e.args]
+        if k == 'var':
+            ftys = ty.params if ty.kind == 'tuple' else [ty.base] * ty.count
+            return [self.load(slot, fty) for slot, fty in zip(self.multi_local(e.value), ftys)]
+        if k == 'call' and ty.kind == 'tuple':
+            return self.call_tuple(e)
+        if k == 'select':
+            vc = self.cond_bit(e.args[0])
+            va = self.multi_values(e.args[1])
+            vb = self.multi_values(e.args[2])
+            ftys = ty.params if ty.kind == 'tuple' else [ty.base] * ty.count
+            return [self.emit('select', [vc, x, y], ir_ty(fty)) for x, y, fty in zip(va, vb, ftys)]
+        if k == 'pack_load':
+            ptr = self.expr(e.args[0])
+            v_ir = ir_ty(ty.base)
+            w = ty.base.size
+            al = e.value
+            return [self.emit('load', [self.offset(ptr, i * w)], v_ir, align=al, explicit_align=al) for i in range(ty.count)]
+        if k == 'pack_splat':
+            v = self.expr(e.args[0])
+            return [v] * ty.count
+        if k == 'pack_op':
+            lhs_vals = self.multi_values(e.args[0])
+            rhs = e.args[1]
+            rhs_vals = self.multi_values(rhs) if rhs.type.plain.kind == 'pack' else [self.expr(rhs)] * ty.count
+            op_kind = {'&': 'and', '|': 'or', '^': 'xor'}[e.value]
+            v_ir = ir_ty(ty.base)
+            return [self.emit(op_kind, [x, y], v_ir) for x, y in zip(lhs_vals, rhs_vals)]
+        e.token.error('cannot unpack multi-value expression ' + k)
+
+    def lower_pack_reduce(self, vals, mode, v_ir):
+        cur = list(vals)
+        while len(cur) > 1:
+            nxt = []
+            for i in range(0, len(cur), 2):
+                if i + 1 < len(cur):
+                    if mode == 'min_reduce':
+                        nxt.append(self.emit('vop', [cur[i], cur[i + 1]], v_ir, name='min_epu8'))
+                    else:
+                        nxt.append(self.emit('or', [cur[i], cur[i + 1]], v_ir))
+                else:
+                    nxt.append(cur[i])
+            cur = nxt
+        return cur[0]
+
+    def _lane_mask(self, v, nonzero, evex):
+        lanes = v.ty.size
+        m_ty = int_ty(lanes) if evex else I32
+        if evex:
+            if nonzero:
+                return self.emit('vop', [v, v], m_ty, name='test_epi8_mask')
+            z = self.const(v.ty, bytes(lanes))
+            return self.emit('vop', [v, z], m_ty, name='cmpeq_epi8_mask')
+        z = self.const(v.ty, bytes(lanes))
+        eq_v = self.emit('vop', [v, z], v.ty, name='cmpeq_epi8')
+        mm = self.emit('vop', [eq_v], I32, name='movemask8')
+        if nonzero:
+            return self.emit('xor', [mm, self.const(I32, (1 << lanes) - 1)], I32)
+        return mm
+
+    def _ctz_usize(self, m):
+        tz = self.emit('cttz', [m], m.ty if m.ty.bits >= 32 else I32, zero_undef=True) if m.ty.bits >= 32 else \
+            self.emit('cttz', [self.emit('zext', [m], I32)], I32, zero_undef=True)
+        return tz if tz.ty is I64 else self.emit('zext', [tz], I64)
+
+    def lower_pack_first(self, vals, nonzero, evex):
+        w = vals[0].ty.size
+        done = self.new_block('pack.done')
+        phi = self.fn.phi(I64)
+        for idx, v in enumerate(vals[:-1]):
+            m = self._lane_mask(v, nonzero, evex)
+            hit = self.new_block('pack.hit')
+            nxt = self.new_block('pack.next')
+            cond = self.emit('icmp', [m, self.const(m.ty, 0)], I1, pred='ne')
+            self.branch(cond, hit, nxt)
+            self.block = hit
+            pos = self._ctz_usize(m)
+            if idx > 0:
+                pos = self.emit('add', [pos, self.const(I64, idx * w)], I64)
+            phi.add_incoming(self.block, pos)
+            self.jump(done)
+            self.block = nxt
+        last_m = self._lane_mask(vals[-1], nonzero, evex)
+        last_pos = self._ctz_usize(last_m)
+        if len(vals) > 1:
+            last_pos = self.emit('add', [last_pos, self.const(I64, (len(vals) - 1) * w)], I64)
+        phi.add_incoming(self.block, last_pos)
+        self.jump(done)
+        done.append(phi)
+        self.block = done
+        return phi.result
+
+    def lower_page_eq(self, ptr_e, target_e, vty, evex):
+        ptr = self.expr(ptr_e)
+        target = self.expr(target_e)
+        v_ir = ir_ty(vty)
+        w = vty.size
+        m_ty = int_ty(w) if evex else I32
+        pu = self.emit('p2i', [ptr], I64)
+        in_page = self.emit('icmp', [self.emit('and', [pu, self.const(I64, 4095)], I64), self.const(I64, 4096 - w)], I1, pred='ule')
+        fast, slow, done = self.new_block('page.fast'), self.new_block('page.slow'), self.new_block('page.end')
+        self.branch(in_page, fast, slow, weights=LIKELY)
+        phi = self.fn.phi(m_ty)
+
+        self.block = fast
+        vf = self.emit('load', [ptr], v_ir, align=1)
+        if evex:
+            mf = self.emit('vop', [vf, target], m_ty, name='cmpeq_epi8_mask')
+        else:
+            mf = self.emit('vop', [self.emit('vop', [vf, target], v_ir, name='cmpeq_epi8')], I32, name='movemask8')
+        phi.add_incoming(self.block, mf)
+        self.jump(done)
+
+        self.block = slow
+        aligned_p = self.emit('i2p', [self.emit('and', [pu, self.const(I64, ~(w - 1))], I64)], PTR)
+        vs = self.emit('load', [aligned_p], v_ir, align=w, explicit_align=w)
+        if evex:
+            ms0 = self.emit('vop', [vs, target], m_ty, name='cmpeq_epi8_mask')
+        else:
+            ms0 = self.emit('vop', [self.emit('vop', [vs, target], v_ir, name='cmpeq_epi8')], I32, name='movemask8')
+        off = self.emit('and', [pu, self.const(I64, w - 1)], I64)
+        sh = off if m_ty is I64 else self.emit('trunc', [off], m_ty)
+        ms = self.emit('lshr', [ms0, sh], m_ty)
+        phi.add_incoming(self.block, ms)
+        self.jump(done)
+
+        done.append(phi)
+        self.block = done
+        return phi.result
+
+    def lower_store_prefix(self, d_e, s_e, v_e, n_e, vty):
+        d = self.expr(d_e)
+        s = self.expr(s_e)
+        v = self.expr(v_e)
+        n = self.expr(n_e)
+        v_ir = ir_ty(vty)
+        w = vty.size
+        m_ty = int_ty(w)
+        bz_ty = I64 if w == 64 else I32
+        du = self.emit('p2i', [d], I64)
+        in_page = self.emit('icmp', [self.emit('and', [du, self.const(I64, 4095)], I64), self.const(I64, 4096 - w)], I1, pred='ule')
+        fast, slow, done = self.new_block('spfx.fast'), self.new_block('spfx.slow'), self.new_block('spfx.end')
+        self.branch(in_page, fast, slow, weights=LIKELY)
+
+        self.block = fast
+        n_bz = n if bz_ty is I64 else self.emit('trunc', [n], I32)
+        kf = self.emit('bzhi', [self.const(bz_ty, -1), n_bz], bz_ty)
+        if m_ty.bits < bz_ty.bits:
+            kf = self.emit('trunc', [kf], m_ty)
+        self.emit('vop', [d, kf, v], None, name='masked_store', memory='write', effects=True, width=w)
+        self.jump(done)
+
+        self.block = slow
+        rem = self.emit('sub', [self.const(I64, w), n], I64)
+        rem_bz = rem if bz_ty is I64 else self.emit('trunc', [rem], I32)
+        ks_inv = self.emit('bzhi', [self.const(bz_ty, -1), rem_bz], bz_ty)
+        if m_ty.bits < bz_ty.bits:
+            ks_inv = self.emit('trunc', [ks_inv], m_ty)
+        ks = self.emit('xor', [ks_inv, self.const(m_ty, -1)], m_ty)
+        back = self.emit('sub', [n, self.const(I64, w)], I64)
+        ds = self.ptradd(d, back)
+        ss = self.ptradd(s, back)
+        vs = self.emit('vop', [ks, ss], v_ir, name='masked_load', memory='read', width=w)
+        self.emit('vop', [ds, ks, vs], None, name='masked_store', memory='write', effects=True, width=w)
+        self.jump(done)
+
+        self.block = done
+        return None
+
+    def call_tuple(self, e):
+        callee = self.expr(e.args[0])
+        values = [self.expr(a) for a in e.args[1:]]
+        ftys = e.type.plain.params
+        out_slots = [self.alloc_slot(fty.size, fty.alignment, 'tup_out_%d' % i) for i, fty in enumerate(ftys[1:])]
+        v0 = self.emit('call', [callee, *values, *out_slots], ir_ty(ftys[0]))
+        rest = [self.load(slot, fty) for slot, fty in zip(out_slots, ftys[1:])]
+        return [v0, *rest]
+
     def call(self, e):
         builtin = e.value
         args = e.args[1:]
         if builtin is None:
+            if e.type.plain.kind == 'tuple':
+                return self.call_tuple(e)[0]
             callee = self.expr(e.args[0])
             values = [self.expr(a) for a in args]
             t = ir_ty(e.type)
@@ -537,15 +825,36 @@ class Lower:
             for d in s.value:
                 if 'typedef' in d.storage:
                     continue
+                if d.type.plain.kind in ('tuple', 'pack'):
+                    slots = self.multi_local(d)
+                    if d.init is not None and d.init.expr is not None:
+                        vals = self.multi_values(d.init.expr)
+                        ftys = d.type.plain.params if d.type.plain.kind == 'tuple' else [d.type.plain.base] * d.type.plain.count
+                        for slot, v, fty in zip(slots, vals, ftys):
+                            self.store(slot, v, fty)
+                    continue
                 address = self.local(d)
                 if d.init is not None:
                     self.initialize(address, d.type, d.init)
+        elif k == 'tuple_decl':
+            vals = self.multi_values(s.args[0])
+            for d, val in zip(s.value, vals):
+                if d is not None:
+                    self.store(self.local(d), val, d.type)
+        elif k == 'assume':
+            self.emit('assume', [self.cond_bit(s.args[0])])
         elif k == 'expr':
             self.expr(s.args[0])
         elif k == 'return':
-            v = self.expr(s.args[0])
-            op = self.fn.new('ret', [v] if v is not None else [])
-            self.block.set_term(op)
+            if self.tuple_ret and s.args[0] is not None:
+                vals = self.multi_values(s.args[0])
+                for out_ptr, val, fty in zip(self.tuple_outs, vals[1:], self.decl.type.base.params[1:]):
+                    self.store(out_ptr, val, fty)
+                self.block.set_term(self.fn.new('ret', [vals[0]]))
+            else:
+                v = self.expr(s.args[0])
+                op = self.fn.new('ret', [v] if v is not None else [])
+                self.block.set_term(op)
         elif k == 'if':
             c, a, b = s.args
             w = LIKELY if s.value == 'likely' else UNLIKELY if s.value == 'unlikely' else None
@@ -574,7 +883,10 @@ class Lower:
         elif k == 'asm':
             self.asm(s)
         elif k == 'pragma':
-            self.no_unroll = 'unroll' in s.value
+            if 'unroll' in s.value:
+                self.no_unroll = True
+            if 'separate_ivs' in s.value:
+                self.separate_ivs = True
         elif k != 'empty':
             s.token.error('unsupported statement ' + k)
 
@@ -586,6 +898,7 @@ class Lower:
     def loop(self, s):
         k = s.kind
         no_unroll, self.no_unroll = self.no_unroll, False
+        sep_ivs, self.separate_ivs = self.separate_ivs, False
         if k == 'for':
             init, c, step, body = s.args
             self.stmt(init)
@@ -600,6 +913,8 @@ class Lower:
         latch, done = self.new_block('loop.latch'), self.new_block('loop.end')
         if no_unroll:
             head.attrs['nounroll'] = True
+        if sep_ivs:
+            head.attrs['separate_ivs'] = True
         self.jump(head)
         if k != 'do':
             self.block = head

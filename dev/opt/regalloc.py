@@ -363,7 +363,7 @@ def widths(mf):
 
 def allocate(mf):
     dead_code(mf)
-    prefer = {}
+    prefer = dict(getattr(mf, 'prefer_gpr', {}))
     if mf.isa in ('evex', 'evex512'):
         for v, bits in widths(mf).items():
             if v.cls == 'vec':

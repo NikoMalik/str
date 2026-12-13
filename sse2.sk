@@ -1,4 +1,5 @@
 import common
+import simd
 
 @inline
 fn zero_mask64x4(a: *const u8) -> u64 {
@@ -48,92 +49,7 @@ pub fn strlen_sse2(s: *const u8) -> usize {
     return str_table.strlen_tail(next, s)
 }
 
-pub fn strcspn_1_sse2(from: *const u8, s: *const u8, c: u8) -> usize {
-    let needle = v16.splat(i8(c))
-    var a = align_down(from, 16)
-    var v = v16.loada(a)
-    var m = (eq_mask16(v, needle) | zero_mask16(v)) >> (from - a)
-
-    if m {
-        return usize(from - s) + usize(ctz(m))
-    }
-
-    loop {
-        a += 16
-        v = v16.loada(a)
-        m = eq_mask16(v, needle) | zero_mask16(v)
-
-        if m {
-            return usize(a - s) + usize(ctz(m))
-        }
-    }
-}
-
-pub fn strcspn_2_sse2(from: *const u8, s: *const u8, c0: u8, c1: u8) -> usize {
-    let n0 = v16.splat(i8(c0))
-    let n1 = v16.splat(i8(c1))
-    var a = align_down(from, 16)
-    var v = v16.loada(a)
-    var m = (eq_mask16(v, n0) | eq_mask16(v, n1) | zero_mask16(v)) >> (from - a)
-
-    if m {
-        return usize(from - s) + usize(ctz(m))
-    }
-
-    loop {
-        a += 16
-        v = v16.loada(a)
-        m = eq_mask16(v, n0) | eq_mask16(v, n1) | zero_mask16(v)
-
-        if m {
-            return usize(a - s) + usize(ctz(m))
-        }
-    }
-}
-
-pub fn strspn_1_sse2(from: *const u8, s: *const u8, c: u8) -> usize {
-    let needle = v16.splat(i8(c))
-    var a = align_down(from, 16)
-    var v = v16.loada(a)
-    var m = (eq_mask16(v, needle) ^ 0xffffu32) >> (from - a)
-
-    if m {
-        return usize(from - s) + usize(ctz(m))
-    }
-
-    loop {
-        a += 16
-        v = v16.loada(a)
-        m = eq_mask16(v, needle) ^ 0xffffu32
-
-        if m {
-            return usize(a - s) + usize(ctz(m))
-        }
-    }
-}
-
-pub fn strspn_2_sse2(from: *const u8, s: *const u8, c0: u8, c1: u8) -> usize {
-    let n0 = v16.splat(i8(c0))
-    let n1 = v16.splat(i8(c1))
-    var a = align_down(from, 16)
-    var v = v16.loada(a)
-    var m = ((eq_mask16(v, n0) | eq_mask16(v, n1)) ^ 0xffffu32) >> (from - a)
-
-    if m {
-        return usize(from - s) + usize(ctz(m))
-    }
-
-    loop {
-        a += 16
-        v = v16.loada(a)
-        m = (eq_mask16(v, n0) | eq_mask16(v, n1)) ^ 0xffffu32
-
-        if m {
-            return usize(a - s) + usize(ctz(m))
-        }
-    }
-}
-
+@returns(d)
 fn copy_forward(d: *u8, s: *const u8, n: usize) -> *void {
     let head = v16.load(s)
     let tail = v16.load(s + n - 16)
@@ -165,9 +81,10 @@ fn copy_forward(d: *u8, s: *const u8, n: usize) -> *void {
 
     store(d + n - 16, tail)
     store(d, head)
-    return pin(d)
+    return d
 }
 
+@returns(d)
 fn copy_backward(d: *u8, s: *const u8, n: usize) -> *void {
     let head = v16.load(s)
     let tail = v16.load(s + n - 16)
@@ -192,7 +109,7 @@ fn copy_backward(d: *u8, s: *const u8, n: usize) -> *void {
 
     store(d, head)
     store(d + n - 16, tail)
-    return pin(d)
+    return d
 }
 
 @inline
@@ -215,47 +132,65 @@ fn copy_128(d: *u8, s: *const u8, n: usize) {
     store(d + n - 16, y3)
 }
 
+@kernel(copy_no, 6..6)
+@returns(d)
 pub fn copy_no_128_sse2(d: *u8, s: *const u8, n: usize) -> *void {
     copy_128(d, s, n)
-    return pin(d)
+    return d
 }
 
+@kernel(copy_of, 6..6)
+@returns(d)
 pub fn copy_of_128_sse2(d: *u8, s: *const u8, n: usize) -> *void {
     copy_128(d, s, n)
-    return pin(d)
+    return d
 }
 
+@kernel(copy_ob, 6..6)
+@returns(d)
 pub fn copy_ob_128_sse2(d: *u8, s: *const u8, n: usize) -> *void {
     copy_128(d, s, n)
-    return pin(d)
+    return d
 }
 
+@kernel(copy_no, 7..63)
+@returns(d)
 pub fn copy_no_loop_sse2(d: *u8, s: *const u8, n: usize) -> *void {
     return copy_forward(d, s, n)
 }
 
+@kernel(copy_of, 7..63)
+@returns(d)
 pub fn copy_of_loop_sse2(d: *u8, s: *const u8, n: usize) -> *void {
     return copy_forward(d, s, n)
 }
 
+@kernel(copy_ob, 7..63)
+@returns(d)
 pub fn copy_ob_loop_sse2(d: *u8, s: *const u8, n: usize) -> *void {
     return copy_backward(d, s, n)
 }
 
+@kernel(copy_no, 7..63)
+@returns(d)
 pub fn copy_no_rep(d: *u8, s: *const u8, n: usize) -> *void {
     rep_movsb(d, s, n)
-    return pin(d)
+    return d
 }
 
+@kernel(copy_of, 7..63)
+@returns(d)
 pub fn copy_of_rep(d: *u8, s: *const u8, n: usize) -> *void {
     unlikely if usize(s - d) < 64 {
         return copy_of_loop_sse2(d, s, n)
     }
 
     rep_movsb(d, s, n)
-    return pin(d)
+    return d
 }
 
+@kernel(copy_no, 8..63)
+@returns(d)
 pub fn copy_no_nt_sse2(d: *u8, s: *const u8, n: usize) -> *void {
     let h0 = v16.load(s)
     let h1 = v16.load(s + 16)
@@ -293,9 +228,10 @@ pub fn copy_no_nt_sse2(d: *u8, s: *const u8, n: usize) -> *void {
     store(d + 16, h1)
     store(d + 32, h2)
     store(d + 48, h3)
-    return pin(d)
+    return d
 }
 
+@returns(dst)
 pub fn memcpy_sse2(dst: *void, src: *const void, n: usize) -> *void {
     let d: *u8 = dst
     let s: *const u8 = src
@@ -311,6 +247,7 @@ pub fn memcpy_sse2(dst: *void, src: *const void, n: usize) -> *void {
     return dst
 }
 
+@returns(dst)
 pub fn memmove_sse2(dst: *void, src: *const void, n: usize) -> *void {
     let d: *u8 = dst
     let s: *const u8 = src
@@ -353,18 +290,24 @@ fn fill_loop(d: *u8, v: v16, n: usize) -> *void {
     }
 
     store(d + n - 16, v)
-    return pin(d)
+    return d
 }
 
+@kernel(fill, 7..63)
+@returns(d)
 pub fn fill_loop_sse2(d: *u8, c: i32, n: usize) -> *void {
     return fill_loop(d, v16.splat(i8(c)), n)
 }
 
+@kernel(fill, 7..63)
+@returns(d)
 pub fn fill_rep(d: *u8, c: i32, n: usize) -> *void {
     rep_stosb(d, c, n)
-    return pin(d)
+    return d
 }
 
+@kernel(fill, 8..63)
+@returns(d)
 pub fn fill_nt_sse2(d: *u8, c: i32, n: usize) -> *void {
     let v = v16.splat(i8(c))
     let end = d + n - 64
@@ -388,9 +331,10 @@ pub fn fill_nt_sse2(d: *u8, c: i32, n: usize) -> *void {
     store(end + 16, v)
     store(end + 32, v)
     store(end + 48, v)
-    return pin(d)
+    return d
 }
 
+@returns(dst)
 pub fn memset_sse2(dst: *void, c: i32, n: usize) -> *void {
     let d: *u8 = dst
 
@@ -415,6 +359,7 @@ pub fn memset_sse2(dst: *void, c: i32, n: usize) -> *void {
     return dst
 }
 
+@kernel(cmp, 7..63)
 pub fn cmp_loop_sse2(a: *const u8, b: *const u8, n: usize) -> i32 {
     var i: usize = 0
 
@@ -518,10 +463,12 @@ pub fn strcmp_sse2(left: *const u8, right: *const u8) -> i32 {
     return str_table.strcmp_tail(a, b)
 }
 
+@returns(d)
 pub fn strcpy_long_sse2(d: *u8, s: *const u8, a: *const u8) -> *void {
     return strcpy_long16(d, s)
 }
 
+@returns(dst)
 pub fn strcpy_sse2(dst: *u8, src: *const u8) -> *u8 {
     let a = align_down(src, 16)
     let m = zero_mask16(v16.loada(a)) >> (usize(src) & 15)
@@ -534,11 +481,13 @@ pub fn strcpy_sse2(dst: *u8, src: *const u8) -> *u8 {
     return str_table.strcpy_long(dst, src, a + 16)
 }
 
+@returns(dst)
 pub fn strcat_sse2(dst: *u8, src: *const u8) -> *u8 {
     str_strcpy(dst + str_strlen(dst), src)
     return dst
 }
 
+@kernel(chr, 4..63)
 pub fn chr_loop_sse2(s: *const u8, c: u8, n_in: usize) -> *void {
     var n = n_in
 

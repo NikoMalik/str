@@ -8,6 +8,7 @@ DEFAULT = {
     'zero_lca': False,
     'merge_ret': True,
     'inc_dec': True,
+    'merge_ivs': True,
 }
 
 

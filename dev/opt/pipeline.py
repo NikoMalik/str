@@ -137,8 +137,11 @@ def optimize(module):
         if rotate_loops(fn):
             check(fn, 'rotate_loops')
             cleanup(fn)
+            from .library import copy_function
+            pre = copy_function(fn, fn.name, {})
             if merge_ivs(fn):
                 check(fn, 'merge_ivs')
                 cleanup(fn)
+                fn.attrs['pre_merge_ivs'] = pre
             dead_code(fn)
     return module

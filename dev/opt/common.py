@@ -283,8 +283,12 @@ def base_offset(v):
 
 
 def merge_ivs(fn):
+    if fn.attrs.get('no_merge_ivs'):
+        return False
     changed = False
     for b in fn.blocks:
+        if b.attrs.get('separate_ivs'):
+            continue
         phis = [p for p in b.phis() if p.ty.kind in ('i', 'p')]
         for p in phis:
             if p.block is None:

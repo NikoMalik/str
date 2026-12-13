@@ -85,6 +85,7 @@ def knob_portfolio(base_prof, is_jcc, is_evex):
     specs.append(('la32', {**b, 'loop_align': 32 if b['loop_align'] == 16 else 16}))
     specs.append(('mrg', {**b, 'merge_ret': not b['merge_ret']}))
     specs.append(('inc', {**b, 'inc_dec': not b['inc_dec']}))
+    specs.append(('ivs', {**b, 'merge_ivs': not b['merge_ivs']}))
     return [{'name': name, **p} for name, p in specs]
 
 

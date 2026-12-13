@@ -4,7 +4,7 @@ from pathlib import Path
 
 from . import mir
 from .codegen import compile_function, prepare_function, finish_function
-from .cvp import SIGNED, bound
+from .cvp import SIGNED, bound, learn_cond
 from .elfout import write_archive, write_object
 from .facts import Facts
 from .frame import always_cleans_ymm
@@ -35,6 +35,10 @@ def unpadded(name):
 
 def copy_function(fn, name, rename):
     new = Function(name, [p.ty for p in fn.params], fn.ret_ty, dict(fn.attrs))
+    for p, np in zip(fn.params, new.params):
+        np.op.attrs.update(p.op.attrs)
+    if 'pre_merge_ivs' in fn.attrs:
+        new.attrs['pre_merge_ivs'] = copy_function(fn.attrs['pre_merge_ivs'], name, rename)
     vm = dict(zip(fn.params, new.params))
     order = fn.rpo()
     bm = {fn.entry: new.entry}
@@ -241,11 +245,19 @@ def devirtualize_table(fn, config, table_fields):
     dom = Dominators(fn)
     preds = fn.preds()
     changed = False
-    stack = [(fn.entry, {})]
+    stack = [(fn.entry, {}, {})]
     while stack:
-        b, assume = stack.pop()
+        b, assume_in, bits_in = stack.pop()
+        assume = dict(assume_in)
+        bits = dict(bits_in)
         facts = None
         for op in list(b.ops):
+            if op.kind == 'assume':
+                if facts is None:
+                    facts = Facts(fn, assume, bits)
+                learn_cond(op.args[0], True, facts, assume, bits)
+                facts = Facts(fn, assume, bits)
+                continue
             if op.kind != 'load' or op.attrs.get('volatile'):
                 continue
             off, byte_idx = table_offset(op.args[0])
@@ -261,7 +273,7 @@ def devirtualize_table(fn, config, table_fields):
             elif byte_idx is not None and off in arr_at and op.ty.kind == 'p':
                 fname, cnt = arr_at[off]
                 if facts is None:
-                    facts = Facts(fn, assume)
+                    facts = Facts(fn, assume, bits)
                 lo_b, hi_b = facts.range(byte_idx)
                 lo_i, hi_i = max(0, lo_b // 8), min(cnt - 1, hi_b // 8)
                 targets = {slot_target(config, '%s[%d]' % (fname, i))
@@ -274,25 +286,14 @@ def devirtualize_table(fn, config, table_fields):
                 b.remove(op)
                 changed = True
         for child in dom.children[b]:
-            extra = assume
-            if preds[child] == [b] and b.term.kind == 'br' and b.term.args[0].op.kind == 'icmp':
-                cmp = b.term.args[0].op
-                x, c = cmp.args
-                if c.const is not None and x.ty.kind in ('i', 'p'):
-                    if facts is None:
-                        facts = Facts(fn, assume)
-                    pred = cmp.attrs['pred']
-                    if child is b.term.targets[1]:
-                        pred = INVERT[pred]
-                    if pred in SIGNED:
-                        _, hi = facts.range(x)
-                        pred = SIGNED[pred] if hi < 1 << (x.ty.bits - 1) and c.const < 1 << (x.ty.bits - 1) else None
-                    interval = bound(pred, c.const, x.ty.bits) if pred else None
-                    if interval is not None:
-                        extra = dict(assume)
-                        old = extra.get(x, (0, x.ty.mask))
-                        extra[x] = (max(old[0], interval[0]), min(old[1], interval[1]))
-            stack.append((child, extra))
+            extra_a, extra_b = dict(assume), dict(bits)
+            if preds[child] == [b] and b.term.kind == 'br':
+                if facts is None:
+                    facts = Facts(fn, assume, bits)
+                learn_cond(b.term.args[0], child is b.term.targets[0], facts, extra_a, extra_b)
+            stack.append((child, extra_a, extra_b))
+    if changed and 'pre_merge_ivs' in fn.attrs:
+        devirtualize_table(fn.attrs['pre_merge_ivs'], config, table_fields)
     if changed:
         cleanup(fn)
         dead_code(fn)

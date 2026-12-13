@@ -1,5 +1,5 @@
 from . import ir, mir
-from .facts import Facts
+from .facts import Facts, may_alias_write
 from .ir import I1, I8, I16, I32, I64, PTR, INVERT, SWAP
 from .mir import (MFunction, Ins, Reg, Imm, Mem, Label, Sym, VReg, FLAGS, VEC, MASK, FLAG_WRITERS, ZERO_FLAG)
 from .profile import normalize as normalize_profile
@@ -316,7 +316,7 @@ class ISel:
                     continue
                 user = op.result.uses[0]
                 ub, ui = self.uses_at.get(user, (None, None))
-                if ub is not b or any(x.writes_memory or x.kind in ('call', 'asm') for x in b.ops[i + 1:ui]):
+                if ub is not b or any(may_alias_write(fn, self.facts, op.args[0], x) for x in b.ops[i + 1:ui]):
                     continue
                 if self.can_fold_load(op, user):
                     self.skip.add(op)
@@ -821,6 +821,11 @@ class ISel:
                 else:
                     self.emit('mov', Reg(r.r, 64), Reg(mir.abi.args[gi], 64), acc='w r', kind='copy')
                 gi += 1
+        ret_idx = self.fn.attrs.get('returns_param')
+        if ret_idx is not None and 0 <= ret_idx < len(self.fn.params):
+            rv = self.vregs.get(self.fn.params[ret_idx])
+            if rv is not None and not self.fn.params[ret_idx].ty.is_vec:
+                self.mf.prefer_gpr = {rv: ['rax']}
 
     def phi_copies(self, b):
         moves = []
@@ -1269,12 +1274,18 @@ class ISel:
             self.emit('mov', dst, self.reg(a, bits), acc='w r', kind='copy')
             self.emit('not', dst, acc='rw')
             return
-        if k in ('xor', 'and') and self.bmi and bits >= 32 and b.op.kind == 'add' and b.op.args[1].const == op.ty.mask and b.op.args[0] is a \
-                and len(b.uses) == 1:
-            self.emit('blsmsk' if k == 'xor' else 'blsr', dst, self.reg(a, bits), acc='w r')
-            if bits == 32:
-                self.clean32.add(dst.r)
-            return
+        if k in ('xor', 'and') and self.bmi and bits >= 32:
+            for x, sub_v in ((a, b), (b, a)):
+                if sub_v.op.kind == 'add' and sub_v.op.args[1].const == op.ty.mask and sub_v.op.args[0] is x and len(sub_v.uses) == 1:
+                    self.emit('blsmsk' if k == 'xor' else 'blsr', dst, self.reg(x, bits), acc='w r')
+                    if bits == 32:
+                        self.clean32.add(dst.r)
+                    return
+                if k == 'and' and sub_v.op.kind == 'sub' and sub_v.op.args[0].const == 0 and sub_v.op.args[1] is x and len(sub_v.uses) == 1:
+                    self.emit('blsi', dst, self.reg(x, bits), acc='w r')
+                    if bits == 32:
+                        self.clean32.add(dst.r)
+                    return
         if k == 'and':
             bm = self.bzhi_match(op)
             if bm is not None:

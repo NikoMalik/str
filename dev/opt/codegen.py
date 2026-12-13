@@ -3,6 +3,7 @@ from .frame import frame, stack_changes, vzeroupper
 from .isel import select
 from .mir import GPR, VEC, Label, Reg, Imm, Mem, FLAGS, FLAG_WRITERS
 from .profile import normalize as normalize_profile
+from .simplify import dead_code as ir_dead_code
 from .regalloc import allocate, dead_code, liveness
 
 FLAG_READERS = {'cmov', 'set', 'adc', 'sbb', 'j'}
@@ -288,9 +289,23 @@ def merge_cold_returns(mf):
     mf.blocks = [b for b in mf.blocks if b not in remap]
 
 
+def strip_assumes(fn):
+    removed = False
+    for b in fn.blocks:
+        for op in list(b.ops):
+            if op.kind == 'assume':
+                op.detach()
+                b.remove(op)
+                removed = True
+    if removed:
+        ir_dead_code(fn)
+
+
 def prepare_function(fn, isa, profile=None):
     p = normalize_profile(profile)
-    mf = select(fn, isa, profile=p)
+    target_fn = fn.attrs['pre_merge_ivs'] if not p.get('merge_ivs', True) and 'pre_merge_ivs' in fn.attrs else fn
+    strip_assumes(target_fn)
+    mf = select(target_fn, isa, profile=p)
     allocate(mf)
     dead_code(mf)
     hoist_latch_copies(mf)

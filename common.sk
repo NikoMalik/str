@@ -41,13 +41,13 @@ struct str_table {
 
 extern var str_table: str_table
 
-extern fn str_memcpy(*void, *const void, usize) -> *void
-extern fn str_memmove(*void, *const void, usize) -> *void
-extern fn str_memset(*void, i32, usize) -> *void
+@returns(d) extern fn str_memcpy(d: *void, s: *const void, n: usize) -> *void
+@returns(d) extern fn str_memmove(d: *void, s: *const void, n: usize) -> *void
+@returns(d) extern fn str_memset(d: *void, c: i32, n: usize) -> *void
 extern fn str_memcmp(*const void, *const void, usize) -> i32
 extern fn str_strlen(*const u8) -> usize
-extern fn str_strcpy(*u8, *const u8) -> *u8
-extern fn str_strcat(*u8, *const u8) -> *u8
+@returns(d) extern fn str_strcpy(d: *u8, s: *const u8) -> *u8
+@returns(d) extern fn str_strcat(d: *u8, s: *const u8) -> *u8
 extern fn str_strcmp(*const u8, *const u8) -> i32
 extern fn str_strspn(*const u8, *const u8) -> usize
 extern fn str_strcspn(*const u8, *const u8) -> usize
@@ -59,7 +59,7 @@ extern fn str_bcopy(*const void, *void, usize)
 extern fn str_bzero(*void, usize)
 extern fn str_explicit_bzero(*void, usize)
 extern fn str_mempcpy(*void, *const void, usize) -> *void
-extern fn str_strncat(*u8, *const u8, usize) -> *u8
+@returns(d) extern fn str_strncat(d: *u8, s: *const u8, n: usize) -> *u8
 extern fn str_strlcpy(*u8, *const u8, usize) -> usize
 extern fn str_strlcat(*u8, *const u8, usize) -> usize
 extern fn str_strpbrk(*const u8, *const u8) -> *u8
@@ -69,157 +69,9 @@ extern fn str_strtok(*u8, *const u8) -> *u8
 extern fn str_memmem(*const void, usize, *const void, usize) -> *void
 extern fn str_strstr(*const u8, *const u8) -> *u8
 
-// sse2 candidates
-extern fn memcpy_sse2(*void, *const void, usize) -> *void
-extern fn memmove_sse2(*void, *const void, usize) -> *void
-extern fn memset_sse2(*void, i32, usize) -> *void
-extern fn memcmp_sse2(*const void, *const void, usize) -> i32
-extern fn strlen_sse2(*const u8) -> usize
-extern fn strcpy_sse2(*u8, *const u8) -> *u8
-extern fn strcat_sse2(*u8, *const u8) -> *u8
-extern fn strcmp_sse2(*const u8, *const u8) -> i32
-extern fn strspn_sse2(*const u8, *const u8) -> usize
-extern fn strcspn_sse2(*const u8, *const u8) -> usize
-extern fn memchr_sse2(*const void, i32, usize) -> *void
-extern fn strnlen_sse2(*const u8, usize) -> usize
-extern fn strnlen_large_sse2(s: *const u8, from: *const u8, n: usize) -> usize
-extern fn strlen_tail_sse2(a: *const u8, s: *const u8) -> usize
-extern fn strcmp_tail_sse2(a: *const u8, b: *const u8) -> i32
-extern fn strcpy_long_sse2(d: *u8, s: *const u8, a: *const u8) -> *void
+// Cross-unit fallback helpers used by sse42.sk
 extern fn strspn_table_sse2(s: *const u8, set: *const u8) -> usize
 extern fn strcspn_table_sse2(s: *const u8, set: *const u8) -> usize
-extern fn strspn_1_sse2(from: *const u8, s: *const u8, c: u8) -> usize
-extern fn strspn_2_sse2(from: *const u8, s: *const u8, c0: u8, c1: u8) -> usize
-extern fn strcspn_1_sse2(from: *const u8, s: *const u8, c: u8) -> usize
-extern fn strcspn_2_sse2(from: *const u8, s: *const u8, c0: u8, c1: u8) -> usize
-
-// sse42 candidates
-extern fn strspn_sse42(*const u8, *const u8) -> usize
-extern fn strcspn_sse42(*const u8, *const u8) -> usize
-extern fn strcspn_sse42_flags(*const u8, *const u8) -> usize
-
-// avx2 candidates
-extern fn memcpy_avx2(*void, *const void, usize) -> *void
-extern fn memmove_avx2(*void, *const void, usize) -> *void
-extern fn memset_avx2(*void, i32, usize) -> *void
-extern fn memcmp_avx2(*const void, *const void, usize) -> i32
-extern fn strlen_avx2(*const u8) -> usize
-extern fn strcpy_avx2(*u8, *const u8) -> *u8
-extern fn strcat_avx2(*u8, *const u8) -> *u8
-extern fn strcmp_avx2(*const u8, *const u8) -> i32
-extern fn strspn_avx2(*const u8, *const u8) -> usize
-extern fn strcspn_avx2(*const u8, *const u8) -> usize
-extern fn strcspn_avx2_flags(*const u8, *const u8) -> usize
-extern fn strspn_1_avx2(from: *const u8, s: *const u8, c: u8) -> usize
-extern fn strspn_2_avx2(from: *const u8, s: *const u8, c0: u8, c1: u8) -> usize
-extern fn strcspn_1_avx2(from: *const u8, s: *const u8, c: u8) -> usize
-extern fn strcspn_2_avx2(from: *const u8, s: *const u8, c0: u8, c1: u8) -> usize
-extern fn memchr_avx2(*const void, i32, usize) -> *void
-extern fn strnlen_avx2(*const u8, usize) -> usize
-extern fn strnlen_large_avx2(s: *const u8, from: *const u8, n: usize) -> usize
-extern fn strlen_tail_avx2(a: *const u8, s: *const u8) -> usize
-extern fn strcmp_tail_avx2(a: *const u8, b: *const u8) -> i32
-extern fn strcpy_long_avx2(d: *u8, s: *const u8, a: *const u8) -> *void
-
-// evex (256-bit) candidates
-extern fn memcpy_evex(*void, *const void, usize) -> *void
-extern fn memmove_evex(*void, *const void, usize) -> *void
-extern fn memset_evex(*void, i32, usize) -> *void
-extern fn memcmp_evex(*const void, *const void, usize) -> i32
-extern fn strlen_evex(*const u8) -> usize
-extern fn strlen_tail_evex(a: *const u8, s: *const u8) -> usize
-extern fn strnlen_evex(*const u8, usize) -> usize
-extern fn strnlen_large_evex(s: *const u8, from: *const u8, n: usize) -> usize
-extern fn strcpy_evex(*u8, *const u8) -> *u8
-extern fn strcat_evex(*u8, *const u8) -> *u8
-extern fn strcmp_evex(*const u8, *const u8) -> i32
-extern fn strcmp_tail_evex(a: *const u8, b: *const u8) -> i32
-extern fn memchr_evex(*const void, i32, usize) -> *void
-
-// evex512 candidates
-extern fn memcpy_evex512(*void, *const void, usize) -> *void
-extern fn memmove_evex512(*void, *const void, usize) -> *void
-extern fn memset_evex512(*void, i32, usize) -> *void
-extern fn memcmp_evex512(*const void, *const void, usize) -> i32
-extern fn strlen_evex512(*const u8) -> usize
-extern fn strcpy_evex512(*u8, *const u8) -> *u8
-extern fn strcat_evex512(*u8, *const u8) -> *u8
-extern fn strcmp_evex512(*const u8, *const u8) -> i32
-extern fn memchr_evex512(*const void, i32, usize) -> *void
-extern fn strnlen_evex512(*const u8, usize) -> usize
-extern fn strnlen_large_evex512(s: *const u8, from: *const u8, n: usize) -> usize
-extern fn strlen_tail_evex512(a: *const u8, s: *const u8) -> usize
-extern fn strcmp_tail_evex512(a: *const u8, b: *const u8) -> i32
-extern fn strcpy_long_evex512(d: *u8, s: *const u8, a: *const u8) -> *void
-
-// size-class kernels
-@kernel(copy_no, 6..6) extern fn copy_no_128_sse2(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_no, 7..63) extern fn copy_no_loop_sse2(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_no, 7..63) extern fn copy_no_rep(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_no, 8..63) extern fn copy_no_nt_sse2(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_no, 6..6) extern fn copy_no_128_avx2(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_no, 7..7) extern fn copy_no_256_avx2(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_no, 8..8) extern fn copy_no_512_avx2(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_no, 8..63) extern fn copy_no_loop_avx2(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_no, 8..63) extern fn copy_no_nt_avx2(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_no, 8..63) extern fn copy_no_probe_avx2(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_no, 8..63) extern fn copy_no_rep_align(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_no, 8..63) extern fn copy_no_loop_evex(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_no, 8..63) extern fn copy_no_nt_evex(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_no, 6..6) extern fn copy_no_128_evex512(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_no, 7..7) extern fn copy_no_256_evex512(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_no, 8..8) extern fn copy_no_512_evex512(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_no, 9..63) extern fn copy_no_loop_evex512(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_no, 8..63) extern fn copy_no_nt_evex512(d: *u8, s: *const u8, n: usize) -> *void
-
-@kernel(copy_of, 6..6) extern fn copy_of_128_sse2(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_of, 7..63) extern fn copy_of_loop_sse2(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_of, 7..63) extern fn copy_of_rep(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_of, 6..6) extern fn copy_of_128_avx2(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_of, 7..7) extern fn copy_of_256_avx2(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_of, 8..8) extern fn copy_of_512_avx2(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_of, 8..63) extern fn copy_of_loop_avx2(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_of, 8..63) extern fn copy_of_rep_align(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_of, 8..63) extern fn copy_of_loop_evex(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_of, 6..6) extern fn copy_of_128_evex512(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_of, 7..7) extern fn copy_of_256_evex512(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_of, 8..8) extern fn copy_of_512_evex512(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_of, 9..63) extern fn copy_of_loop_evex512(d: *u8, s: *const u8, n: usize) -> *void
-
-@kernel(copy_ob, 6..6) extern fn copy_ob_128_sse2(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_ob, 7..63) extern fn copy_ob_loop_sse2(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_ob, 6..6) extern fn copy_ob_128_avx2(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_ob, 7..7) extern fn copy_ob_256_avx2(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_ob, 8..8) extern fn copy_ob_512_avx2(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_ob, 8..63) extern fn copy_ob_loop_avx2(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_ob, 8..63) extern fn copy_ob_loop_evex(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_ob, 6..6) extern fn copy_ob_128_evex512(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_ob, 7..7) extern fn copy_ob_256_evex512(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_ob, 8..8) extern fn copy_ob_512_evex512(d: *u8, s: *const u8, n: usize) -> *void
-@kernel(copy_ob, 9..63) extern fn copy_ob_loop_evex512(d: *u8, s: *const u8, n: usize) -> *void
-
-@kernel(fill, 7..63) extern fn fill_loop_sse2(d: *u8, c: i32, n: usize) -> *void
-@kernel(fill, 7..63) extern fn fill_rep(d: *u8, c: i32, n: usize) -> *void
-@kernel(fill, 8..63) extern fn fill_nt_sse2(d: *u8, c: i32, n: usize) -> *void
-@kernel(fill, 7..7) extern fn fill_256_avx2(d: *u8, c: i32, n: usize) -> *void
-@kernel(fill, 7..63) extern fn fill_loop_avx2(d: *u8, c: i32, n: usize) -> *void
-@kernel(fill, 8..63) extern fn fill_nt_avx2(d: *u8, c: i32, n: usize) -> *void
-@kernel(fill, 8..63) extern fn fill_probe_avx2(d: *u8, c: i32, n: usize) -> *void
-@kernel(fill, 7..63) extern fn fill_loop_evex(d: *u8, c: i32, n: usize) -> *void
-@kernel(fill, 8..63) extern fn fill_nt_evex(d: *u8, c: i32, n: usize) -> *void
-@kernel(fill, 7..7) extern fn fill_256_evex512(d: *u8, c: i32, n: usize) -> *void
-@kernel(fill, 8..63) extern fn fill_loop_evex512(d: *u8, c: i32, n: usize) -> *void
-@kernel(fill, 8..63) extern fn fill_nt_evex512(d: *u8, c: i32, n: usize) -> *void
-
-@kernel(cmp, 7..63) extern fn cmp_loop_sse2(a: *const u8, b: *const u8, n: usize) -> i32
-@kernel(cmp, 7..63) extern fn cmp_loop_avx2(a: *const u8, b: *const u8, n: usize) -> i32
-@kernel(cmp, 7..63) extern fn cmp_loop_evex(a: *const u8, b: *const u8, n: usize) -> i32
-@kernel(cmp, 7..63) extern fn cmp_loop_evex512(a: *const u8, b: *const u8, n: usize) -> i32
-
-@kernel(chr, 4..63) extern fn chr_loop_sse2(s: *const u8, c: u8, n: usize) -> *void
-@kernel(chr, 4..63) extern fn chr_loop_avx2(s: *const u8, c: u8, n: usize) -> *void
-@kernel(chr, 4..63) extern fn chr_loop_evex(s: *const u8, c: u8, n: usize) -> *void
-@kernel(chr, 4..63) extern fn chr_loop_evex512(s: *const u8, c: u8, n: usize) -> *void
 
 // shared helpers
 @inline

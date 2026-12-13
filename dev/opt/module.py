@@ -10,7 +10,7 @@ class Module:
     def __init__(self, path, isa, defines=None, includes=None):
         self.path, self.isa = Path(path), isa
         self.name = self.path.stem
-        self.ast = parse_file(self.path, defines, includes=includes)
+        self.ast = parse_file(self.path, defines, includes=includes, isa=isa)
         self.dependencies = self.ast.dependencies
         self.strings = {}
         for d in self.ast.declarations:
@@ -41,7 +41,8 @@ class Module:
 
     def emitted(self):
         wanted = [f for f in self.functions.values()
-                  if not f.attrs.get('static') or f.attrs.get('constructor') or f.attrs.get('address_taken')]
+                  if not f.attrs.get('spec')
+                  and (not f.attrs.get('static') or f.attrs.get('constructor') or f.attrs.get('address_taken'))]
         names = {f.name for f in wanted}
         todo = list(wanted)
         while todo:

@@ -48,6 +48,14 @@ _PREC = {
 }
 
 VEC_PFX = {128: ('_mm', 'si128'), 256: ('_mm256', 'si256'), 512: ('_mm512', 'si512')}
+ISA_CONF = {
+    'sse2': (T.V128, 16, False),
+    'sse42': (T.V128, 16, False),
+    'avx2': (T.V256, 32, False),
+    'evex': (T.V256, 32, True),
+    'evex512': (T.V512, 64, True),
+}
+UNIT_STEMS = {'sse2', 'sse42', 'avx2', 'evex', 'evex512', 'dispatch', 'derived'}
 
 
 def lex_sk(text, path='<string>'):
@@ -98,14 +106,20 @@ def builtin_expr(name, tok, args):
 
 
 class SKParser:
-    def __init__(self, path, defines=None, includes=None):
+    def __init__(self, path, defines=None, includes=None, isa='sse2'):
         self.path = Path(path).resolve()
+        self.unit_isa = isa if isa in ISA_CONF else 'sse2'
         self.defines = set(k for k, v in (defines or {}).items() if str(v) not in ('0', ''))
         self.includes = [Path(p).resolve() for p in (includes or ())]
         self.dependencies = {self.path}
         self.imported = {self.path}
         self.records = {}
         self.types = dict(PRIMITIVES)
+        self.active_isa = self.unit_isa
+        self.active_vec = T.V128
+        self.active_w = 16
+        self.active_evex = False
+        self.set_active_isa(self.unit_isa)
         self.declarations = []
         self.definitions = []
         self.scopes = [{}]
@@ -115,6 +129,23 @@ class SKParser:
         self.gotos = []
         self.tokens = []
         self.i = 0
+
+    def set_active_isa(self, isa_name, width_override=None):
+        vty, w, evex = ISA_CONF[isa_name]
+        if width_override is not None:
+            w = width_override
+            vty = {16: T.V128, 32: T.V256, 64: T.V512}[w]
+        self.active_isa = isa_name
+        self.active_vec = vty
+        self.active_w = w
+        self.active_evex = evex
+        self.types['vec'] = vty
+        self.types['mask'] = T.mask_type(w, evex)
+        self.types['mask16'] = T.mask_type(16, evex)
+        self.types['mask32'] = T.mask_type(32, evex)
+        self.types['mask64'] = T.mask_type(64, True)
+        self.types['pack4'] = T.pack_type(vty, 4)
+        self.types['pack2'] = T.pack_type(vty, 2)
 
     @property
     def token(self):
@@ -263,6 +294,59 @@ class SKParser:
                 hi = const(self.expr())
                 self.expect(')')
                 attrs['kernel'] = (fam, lo, hi)
+            elif name.text == 'isa':
+                self.expect('(')
+                isa_list = []
+                if not self.take(')'):
+                    while True:
+                        iname = self.ident()
+                        if iname.text not in ISA_CONF:
+                            iname.error('unknown ISA %r in @isa' % iname.text)
+                        opt_w = None
+                        if self.take(':'):
+                            if self.token.text == 'W' and self.tokens[self.i + 1].text == '=':
+                                self.i += 2
+                            we = self.expr()
+                            opt_w = const(we)
+                            if opt_w not in (16, 32, 64):
+                                we.token.error('@isa width must be 16, 32, or 64')
+                        isa_list.append((iname.text, opt_w))
+                        if self.take(')'):
+                            break
+                        self.expect(',')
+                attrs['isa_list'] = isa_list
+            elif name.text == 'requires':
+                self.expect('(')
+                start = self.i
+                depth = 1
+                while self.token.kind != 'eof' and depth > 0:
+                    if self.token.text == '(':
+                        depth += 1
+                    elif self.token.text == ')':
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    self.i += 1
+                end = self.i
+                self.expect(')')
+                attrs.setdefault('requires_toks', []).append(self.tokens[start:end])
+            elif name.text == 'returns':
+                self.expect('(')
+                attrs['returns_name'] = self.ident().text
+                self.expect(')')
+            elif name.text == 'iv':
+                self.expect('(')
+                mode = self.ident()
+                if mode.text not in ('separate', 'merged'):
+                    mode.error('@iv expects separate or merged')
+                self.expect(')')
+                attrs['separate_ivs'] = (mode.text == 'separate')
+            elif name.text == 'spec':
+                spec_slot = True
+                if self.take('('):
+                    spec_slot = self.ident().text
+                    self.expect(')')
+                attrs['spec'] = spec_slot
             else:
                 name.error('unknown attribute @' + name.text)
         return attrs
@@ -300,10 +384,30 @@ class SKParser:
             self.i += 1
 
     def parse_type(self):
+        if self.take('('):
+            first = self.parse_type()
+            if not self.take(','):
+                self.expect(')')
+                return first
+            items = [first]
+            if not self.take(')'):
+                while True:
+                    items.append(self.parse_type())
+                    if self.take(')'):
+                        break
+                    self.expect(',')
+            return T.tuple_type(items)
         if self.take('*'):
-            is_const = bool(self.take('const'))
+            is_const = False
+            is_noalias = False
+            while self.token.text in ('const', 'noalias'):
+                if self.take('const'):
+                    is_const = True
+                elif self.take('noalias'):
+                    is_noalias = True
             inner = self.parse_type()
-            return T.pointer(inner.qualify('const') if is_const else inner)
+            ptr = T.pointer(inner.qualify('const') if is_const else inner)
+            return ptr.qualify('noalias') if is_noalias else ptr
         if self.take('['):
             if self.take(']'):
                 count = None
@@ -328,6 +432,27 @@ class SKParser:
             ret = self.parse_type() if self.take('->') else T.VOID
             return T.pointer(T.function(ret, params))
         t = self.ident()
+        if t.text in ('vec', 'mask') and self.take('<'):
+            we = self.expr()
+            w = const(we)
+            if w not in (16, 32, 64):
+                we.token.error('%s<W> expects W in 16, 32, 64' % t.text)
+            self.expect('>')
+            if t.text == 'vec':
+                return {16: T.V128, 32: T.V256, 64: T.V512}[w]
+            return T.mask_type(w, self.active_evex or w == 64)
+        if t.text == 'pack' and self.take('<'):
+            ke = self.expr()
+            k = const(ke)
+            if k is None or k <= 0:
+                ke.token.error('pack<K, V> expects positive K')
+            vty = self.active_vec
+            if self.take(','):
+                vty = self.parse_type()
+            self.expect('>')
+            if vty.kind != 'vector':
+                t.error('pack element must be a vector type')
+            return T.pack_type(vty, k)
         if t.text in self.types:
             return self.types[t.text]
         if t.text in self.records:
@@ -425,8 +550,52 @@ class SKParser:
             self.take(',')
         self.take(';')
 
+    def _parse_requires_list(self, req_exprs, params):
+        pnames = {p.name: idx for idx, p in enumerate(params) if p.name}
+        conds = []
+        disjoint = []
+        param_aligns = {}
+        for e in req_exprs:
+            if e.kind == 'domain_disjoint':
+                a, b = e.args
+                if a.kind == 'var' and b.kind == 'var' and a.value.name in pnames and b.value.name in pnames:
+                    disjoint.append((pnames[a.value.name], pnames[b.value.name]))
+                continue
+            if e.kind == 'domain_aligned':
+                p_expr, al = e.args[0], e.value
+                if p_expr.kind == 'var' and p_expr.value.name in pnames:
+                    idx = pnames[p_expr.value.name]
+                    param_aligns[idx] = max(param_aligns.get(idx, 1), al)
+                conds.append(e.args[1])
+                continue
+            conds.append(e)
+        return conds, disjoint, param_aligns
+
     def parse_fn(self, storage, attrs):
+        isa_list = attrs.pop('isa_list', None)
+        if isa_list:
+            start_i = self.i
+            saved_isa = (self.active_isa, self.active_w)
+            end_i = None
+            for target_isa, opt_w in isa_list:
+                self.i = start_i
+                self.set_active_isa(target_isa, opt_w)
+                want_body = (self.path.stem == target_isa) or (self.path.stem not in UNIT_STEMS and target_isa == self.unit_isa)
+                sub_attrs = dict(attrs)
+                if 'requires_toks' in attrs:
+                    sub_attrs['requires_toks'] = list(attrs['requires_toks'])
+                self._parse_one_fn(storage, sub_attrs, isa_suffix=target_isa, emit_body=want_body)
+                end_i = self.i
+            self.i = end_i
+            self.set_active_isa(saved_isa[0])
+            return
+        self._parse_one_fn(storage, attrs, isa_suffix=None, emit_body=True)
+
+    def _parse_one_fn(self, storage, attrs, isa_suffix=None, emit_body=True):
         name = self.ident()
+        fn_name = name.text
+        if isa_suffix and not fn_name.endswith('_' + isa_suffix):
+            fn_name = fn_name + '_' + isa_suffix
         self.expect('(')
         params = []
         if not self.take(')'):
@@ -437,20 +606,53 @@ class SKParser:
                     self.expect(':')
                 else:
                     pname = ''
-                pty = self.parse_type().decay()
-                params.append(Decl(pname, pty, ptok))
+                raw_pty = self.parse_type()
+                p_attrs = {'noalias': True} if 'noalias' in raw_pty.qualifiers else {}
+                pty = raw_pty.decay()
+                params.append(Decl(pname, pty, ptok, attrs=p_attrs))
                 if self.take(')'):
                     break
                 self.expect(',')
-        ret = self.parse_type() if self.take('->') else T.VOID
+        ret = T.VOID
+        if self.take('->'):
+            p_by_name = {p.name: (idx, p) for idx, p in enumerate(params) if p.name}
+            if self.token.kind == 'ident' and self.token.text in p_by_name and self.token.text not in self.types and self.token.text not in self.records:
+                rtok = self.ident()
+                idx, pdecl = p_by_name[rtok.text]
+                ret = pdecl.type
+                attrs['returns_param'] = idx
+            else:
+                ret = self.parse_type()
+        if 'returns_name' in attrs:
+            rname = attrs.pop('returns_name')
+            for idx, p in enumerate(params):
+                if p.name == rname:
+                    attrs['returns_param'] = idx
+                    break
+            else:
+                name.error('@returns(%s): no parameter named %s' % (rname, rname))
+        inline_req_toks = []
+        if self.take('requires'):
+            start = self.i
+            while self.token.kind != 'eof' and self.token.text not in ('{', ';'):
+                self.i += 1
+            inline_req_toks.append(self.tokens[start:self.i])
+        req_tok_groups = attrs.pop('requires_toks', []) + inline_req_toks
         fn_ty = T.function(ret, [p.type for p in params])
         if self.token.text != '{':
-            d = self.bind(Decl(name.text, fn_ty, name, storage | {'extern'}, attrs, params))
+            d = self.bind(Decl(fn_name, fn_ty, name, storage | {'extern'}, attrs, params))
             if d not in self.declarations:
                 self.declarations.append(d)
             self.take(';')
             return
-        d = self.bind(Decl(name.text, fn_ty, name, storage, attrs, params))
+        if not emit_body:
+            ext_storage = (storage - {'static', 'inline'}) | {'extern'}
+            d = self.bind(Decl(fn_name, fn_ty, name, frozenset(ext_storage), attrs, params))
+            if d not in self.declarations:
+                self.declarations.append(d)
+            self.skip_balanced('{', '}')
+            return
+        d = self.bind(Decl(fn_name, fn_ty, name, storage, attrs, params))
         if d not in self.declarations:
             self.declarations.append(d)
         d.params = params
@@ -460,6 +662,25 @@ class SKParser:
             if not p.name:
                 p.token.error('function definition needs named parameters')
             self.bind(p)
+        req_exprs = []
+        for tgroup in req_tok_groups:
+            if not tgroup:
+                continue
+            saved_stream = (self.tokens, self.i)
+            self.tokens = [*tgroup, Token('eof', '', str(self.path))]
+            self.i = 0
+            while self.token.kind != 'eof':
+                req_exprs.append(self.expr())
+                if not self.take(','):
+                    break
+            self.tokens, self.i = saved_stream
+        if req_exprs:
+            conds, disj, p_aligns = self._parse_requires_list(req_exprs, params)
+            if disj:
+                d.attrs['disjoint'] = list(d.attrs.get('disjoint', ())) + disj
+            for idx, al in p_aligns.items():
+                params[idx].attrs['aligned'] = max(params[idx].attrs.get('aligned', 1), al)
+            d.attrs['requires'] = conds
         d.body = self.block(new_scope=False)
         self.definitions.append(d)
         for g in self.gotos:
@@ -606,6 +827,28 @@ class SKParser:
 
     def parse_local_decl(self, attrs, mutable):
         t = self.token
+        if self.take('('):
+            names = []
+            while True:
+                ntok = self.ident()
+                names.append(ntok)
+                if self.take(')'):
+                    break
+                self.expect(',')
+            self.expect('=')
+            rhs = self.expr()
+            if rhs.type.kind != 'tuple' or len(rhs.type.params) != len(names):
+                t.error('cannot destructure %s into %d bindings' % (rhs.type, len(names)))
+            decls = []
+            for ntok, fty in zip(names, rhs.type.params):
+                if ntok.text == '_':
+                    decls.append(None)
+                    continue
+                ety = fty.qualify('const') if (not mutable and fty.kind not in ('array', 'struct')) else fty
+                d = self.bind(Decl(ntok.text, ety, ntok, frozenset(), attrs))
+                decls.append(d)
+            self.take(';')
+            return Stmt('tuple_decl', t, (rhs,), value=decls)
         decls = []
         while True:
             name = self.ident()
@@ -634,9 +877,14 @@ class SKParser:
             return Stmt('empty', t)
         attrs = self.parse_attrs() if t.text == '@' else {}
         t = self.token
+        pragmas = []
         if attrs.get('nounroll'):
+            pragmas.append(Stmt('pragma', t, value='unroll'))
+        if attrs.get('separate_ivs'):
+            pragmas.append(Stmt('pragma', t, value='separate_ivs'))
+        if pragmas:
             inner = self.stmt()
-            return [Stmt('pragma', t, value='unroll'), inner]
+            return [*pragmas, *(inner if isinstance(inner, list) else [inner])]
         hint = None
         if t.text in ('likely', 'unlikely') and self.tokens[self.i + 1].text == 'if':
             hint = t.text
@@ -674,6 +922,9 @@ class SKParser:
             result = self.func.type.base
             if self.token.text in ('}', ';') or self.token.line != t.line:
                 val = None
+                if result.kind != 'void' and 'returns_param' in self.func.attrs:
+                    pdecl = self.func.params[self.func.attrs['returns_param']]
+                    val = Expr('var', pdecl.type, t, value=pdecl)
             else:
                 val = self.expr()
             if val is not None:
@@ -682,6 +933,12 @@ class SKParser:
                 t.error('return needs a value')
             self.take(';')
             return Stmt('return', t, (val,))
+        if t.text == 'assume' and self.tokens[self.i + 1].text == '(':
+            self.i += 1
+            args = self.arg_list()
+            self.take(';')
+            stmts = [Stmt('assume', t, (a,)) for a in args if a.kind != 'domain_disjoint']
+            return stmts if len(stmts) != 1 else stmts[0]
         if t.text in ('break', 'continue'):
             self.i += 1
             if not self.loops:
@@ -783,16 +1040,182 @@ class SKParser:
                 self.expect(',')
         return args
 
+    def mask_bits_expr(self, m, tok=None):
+        tok = tok or m.token
+        mty = m.type.plain
+        rty = mty.mask_repr
+        if m.kind == 'kmask':
+            return cast(m.args[0], rty, explicit=True)
+        if m.kind == 'bmask':
+            return cast(m.args[0], rty, explicit=True)
+        if m.kind == 'vmask':
+            v = m.args[0]
+            pfx, _ = VEC_PFX[v.type.bits]
+            mm = cast(builtin_expr(pfx + '_movemask_epi8', tok, [v]), rty, explicit=True)
+            if m.value:
+                all_m = Expr('int', rty, tok, value=(1 << mty.bits) - 1)
+                return Expr('binary', rty, tok, (mm, all_m), '^')
+            return mm
+        return Expr('mask_val', rty, tok, (m,))
+
+    def make_vec_cmp(self, a, b, ne, tok):
+        vty = a.type.plain
+        lanes = vty.size
+        evex = self.active_evex or lanes == 64
+        mty = T.mask_type(lanes, evex)
+        pfx, sfx = VEC_PFX[vty.bits]
+        is_zero = b.kind == 'int' and const(b) == 0
+        rhs = builtin_expr(pfx + '_setzero_' + sfx, tok, []) if is_zero else b
+        if evex:
+            if is_zero and ne:
+                k = builtin_expr(pfx + '_test_epi8_mask', tok, [a, a])
+            elif ne:
+                k = builtin_expr(pfx + '_cmpneq_epu8_mask', tok, [a, rhs])
+            else:
+                k = builtin_expr(pfx + '_cmpeq_epi8_mask', tok, [a, rhs])
+            return Expr('kmask', mty, tok, (k,))
+        eq_v = builtin_expr(pfx + '_cmpeq_epi8', tok, [a, rhs])
+        return Expr('vmask', mty, tok, (eq_v,), bool(ne))
+
+    def mask_method(self, lhs, m):
+        args = self.arg_list()
+        mty = lhs.type.plain
+        rty = mty.mask_repr
+        lanes = mty.bits
+        all_val = (1 << lanes) - 1
+        name = m.text
+        b = self.mask_bits_expr(lhs, m)
+        if name == 'bits':
+            return b
+        if name == 'any':
+            return Expr('binary', T.BOOL, m, (b, Expr('int', rty, m, value=0)), '!=')
+        if name == 'none':
+            return Expr('binary', T.BOOL, m, (b, Expr('int', rty, m, value=0)), '==')
+        if name == 'all':
+            return Expr('binary', T.BOOL, m, (b, Expr('int', rty, m, value=all_val)), '==')
+        if name == 'first':
+            fn = '__builtin_ctzll' if rty.bits == 64 else '__builtin_ctz'
+            return cast(builtin_expr(fn, m, [b]), T.ULONG, explicit=True)
+        if name == 'first_zero' or name == 'first_clear':
+            inv = Expr('binary', rty, m, (b, Expr('int', rty, m, value=all_val)), '^')
+            fn = '__builtin_ctzll' if rty.bits == 64 else '__builtin_ctz'
+            return cast(builtin_expr(fn, m, [inv]), T.ULONG, explicit=True)
+        if name == 'after':
+            if len(args) != 1:
+                m.error('mask.after expects 1 argument')
+            sh = cast(args[0], T.promote(rty), explicit=True)
+            shifted = Expr('binary', T.promote(rty), m, (cast(b, T.promote(rty), explicit=True), sh), '>>')
+            return Expr('bmask', mty, m, (cast(shifted, rty, explicit=True),))
+        if name == 'clear_low':
+            if len(args) != 1:
+                m.error('mask.clear_low expects 1 argument')
+            wp = T.promote(rty)
+            sh = cast(args[0], wp, explicit=True)
+            hi = Expr('binary', wp, m, (Expr('int', wp, m, value=all_val), sh), '<<')
+            masked = Expr('binary', wp, m, (cast(b, wp, explicit=True), hi), '&')
+            return Expr('bmask', mty, m, (cast(masked, rty, explicit=True),))
+        if name == 'keep_low':
+            if len(args) != 1:
+                m.error('mask.keep_low expects 1 argument')
+            cnt = cast(args[0], T.UINT, explicit=True)
+            if self.active_isa in ('avx2', 'evex', 'evex512'):
+                wty = T.ULLONG if rty.bits == 64 else T.UINT
+                bz = builtin_expr('_bzhi_u64' if rty.bits == 64 else '_bzhi_u32', m, [cast(b, wty, explicit=True), cnt])
+                return Expr('bmask', mty, m, (cast(bz, rty, explicit=True),))
+            wp = T.promote(rty)
+            one_sh = Expr('binary', wp, m, (Expr('int', wp, m, value=1), cast(cnt, wp, explicit=True)), '<<')
+            lo_m = Expr('binary', wp, m, (one_sh, Expr('int', wp, m, value=1)), '-')
+            res = Expr('binary', wp, m, (cast(b, wp, explicit=True), lo_m), '&')
+            return Expr('bmask', mty, m, (cast(res, rty, explicit=True),))
+        if name == 'through_first':
+            wp = T.promote(rty)
+            bw = cast(b, wp, explicit=True)
+            bm1 = Expr('binary', wp, m, (bw, Expr('int', wp, m, value=1)), '-')
+            res = Expr('binary', wp, m, (bw, bm1), '^')
+            return Expr('bmask', mty, m, (cast(res, rty, explicit=True),))
+        m.error('unknown mask method .' + name)
+
+    def pack_method(self, lhs, m):
+        args = self.arg_list()
+        pty = lhs.type.plain
+        vty = pty.base
+        name = m.text
+        if name in ('store', 'storea', 'stream'):
+            if len(args) != 1:
+                m.error('pack.%s expects (dst)' % name)
+            mode = 'stream' if name == 'stream' else ('aligned' if name == 'storea' else 'unaligned')
+            return Expr('pack_store', T.VOID, m, (cast(args[0], T.pointer(T.VOID)), lhs), mode)
+        if name in ('min_reduce', 'or_reduce'):
+            return Expr('pack_reduce', vty, m, (lhs,), name)
+        if name == 'any_zero':
+            red = Expr('pack_reduce', vty, m, (lhs,), 'min_reduce')
+            cm = self.make_vec_cmp(red, Expr('int', T.INT, m, value=0), False, m)
+            return Expr('binary', T.BOOL, m, (self.mask_bits_expr(cm, m), Expr('int', cm.type.mask_repr, m, value=0)), '!=')
+        if name == 'any_nonzero':
+            red = Expr('pack_reduce', vty, m, (lhs,), 'or_reduce')
+            if self.active_isa == 'avx2' and vty == T.V256:
+                tz = builtin_expr('_mm256_testz_si256', m, [red, red])
+                return Expr('binary', T.BOOL, m, (tz, Expr('int', T.INT, m, value=0)), '==')
+            cm = self.make_vec_cmp(red, Expr('int', T.INT, m, value=0), True, m)
+            return Expr('binary', T.BOOL, m, (self.mask_bits_expr(cm, m), Expr('int', cm.type.mask_repr, m, value=0)), '!=')
+        if name == 'any_eq':
+            if len(args) != 1:
+                m.error('pack.any_eq expects (vec)')
+            xored = Expr('pack_op', pty, m, (lhs, cast(args[0], vty)), '^')
+            red = Expr('pack_reduce', vty, m, (xored,), 'min_reduce')
+            cm = self.make_vec_cmp(red, Expr('int', T.INT, m, value=0), False, m)
+            return Expr('binary', T.BOOL, m, (self.mask_bits_expr(cm, m), Expr('int', cm.type.mask_repr, m, value=0)), '!=')
+        if name in ('first_zero', 'first_nonzero'):
+            return Expr('pack_first', T.ULONG, m, (lhs,), (name == 'first_nonzero', self.active_evex or vty == T.V512))
+        if name == 'first_eq':
+            if len(args) != 1:
+                m.error('pack.first_eq expects (vec)')
+            xored = Expr('pack_op', pty, m, (lhs, cast(args[0], vty)), '^')
+            return Expr('pack_first', T.ULONG, m, (xored,), (False, self.active_evex or vty == T.V512))
+        m.error('unknown pack method .' + name)
+
     def type_assoc(self, ttok):
-        ty = PRIMITIVES[ttok.text]
+        ty = self.types[ttok.text]
         self.expect('.')
         m = self.ident()
+        if self.token.text != '(':
+            if ty.kind == 'vector':
+                if m.text == 'BYTES':
+                    return Expr('int', T.ULONG, m, value=ty.size)
+                if m.text == 'BITS':
+                    return Expr('int', T.ULONG, m, value=ty.bits)
+                if m.text == 'EVEX':
+                    return Expr('int', T.BOOL, m, value=int(self.active_evex or ty == T.V512))
+                if m.text == 'MASK_ALL':
+                    mty = T.mask_type(ty.size, self.active_evex or ty == T.V512)
+                    return Expr('int', mty.mask_repr, m, value=(1 << ty.size) - 1)
+            if ty.kind == 'pack' and m.text == 'BYTES':
+                return Expr('int', T.ULONG, m, value=ty.size)
+            m.error('unknown associated constant %s.%s' % (ttok.text, m.text))
         args = self.arg_list()
+        if ty.kind == 'pack':
+            if m.text in ('load', 'loada'):
+                if len(args) != 1:
+                    m.error('%s.%s expects 1 argument' % (ttok.text, m.text))
+                align = ty.base.size if m.text == 'loada' else 1
+                return Expr('pack_load', ty, m, (cast(args[0], T.pointer(T.VOID.qualify('const'))),), align)
+            if m.text == 'splat':
+                if len(args) != 1:
+                    m.error('%s.splat expects 1 argument' % ttok.text)
+                v = cast(args[0], ty.base) if args[0].type.plain == ty.base else builtin_expr(VEC_PFX[ty.base.bits][0] + '_set1_epi8', m, args)
+                return Expr('pack_splat', ty, m, (v,))
+            m.error('unknown pack function %s.%s' % (ttok.text, m.text))
         if m.text in ('load', 'loada'):
             if len(args) != 1:
                 m.error('%s.%s expects 1 argument' % (ttok.text, m.text))
             align = ty.size if m.text == 'loada' else 1
             return Expr('memload', ty, m, (cast(args[0], T.pointer(T.VOID.qualify('const'))),), align)
+        if m.text in ('load4', 'loada4', 'load2', 'loada2') and ty.kind == 'vector':
+            if len(args) != 1:
+                m.error('%s.%s expects 1 argument' % (ttok.text, m.text))
+            cnt = 4 if '4' in m.text else 2
+            align = ty.size if 'loada' in m.text else 1
+            return Expr('pack_load', T.pack_type(ty, cnt), m, (cast(args[0], T.pointer(T.VOID.qualify('const'))),), align)
         if m.text in ('store', 'storea'):
             if len(args) != 2:
                 m.error('%s.%s expects 2 arguments' % (ttok.text, m.text))
@@ -803,6 +1226,17 @@ class SKParser:
             return Expr('memstore', T.VOID, m, (cast(p, T.pointer(T.VOID)), cast(v, ty)), align)
         if ty.kind == 'vector':
             pfx, sfx = VEC_PFX[ty.bits]
+            if m.text == 'page_zero':
+                if len(args) != 1:
+                    m.error('%s.page_zero expects (ptr)' % ttok.text)
+                evex = self.active_evex or ty == T.V512
+                z = builtin_expr(pfx + '_setzero_' + sfx, m, [])
+                return Expr('page_eq', T.mask_type(ty.size, evex), m, (cast(args[0], T.pointer(T.UCHAR.qualify('const'))), z), (ty, evex))
+            if m.text == 'page_eq':
+                if len(args) != 2:
+                    m.error('%s.page_eq expects (ptr, vec)' % ttok.text)
+                evex = self.active_evex or ty == T.V512
+                return Expr('page_eq', T.mask_type(ty.size, evex), m, (cast(args[0], T.pointer(T.UCHAR.qualify('const'))), cast(args[1], ty)), (ty, evex))
             if m.text == 'mload':
                 if len(args) != 2:
                     m.error('%s.mload expects (ptr, mask)' % ttok.text)
@@ -865,6 +1299,14 @@ class SKParser:
             return builtin_expr(pfx + '_test_epi8_mask', m, [lhs, lhs])
         if name == 'ternlog':
             return builtin_expr(pfx + '_ternarylogic_epi32', m, [lhs, args[0], args[1], args[2]])
+        if name == 'zero':
+            return self.make_vec_cmp(lhs, Expr('int', T.INT, m, value=0), False, m)
+        if name == 'nonzero':
+            return self.make_vec_cmp(lhs, Expr('int', T.INT, m, value=0), True, m)
+        if name == 'eq_byte':
+            return self.make_vec_cmp(lhs, norm_vec(args[0]), False, m)
+        if name == 'ne_byte':
+            return self.make_vec_cmp(lhs, norm_vec(args[0]), True, m)
         if bits == 128:
             if name == 'low32':
                 return cast(builtin_expr('_mm_cvtsi128_si32', m, [lhs]), T.UINT, explicit=True)
@@ -896,6 +1338,9 @@ class SKParser:
                 tok.error(name + ' expects (dst, val)')
             p, v = args
             ty = v.type.plain
+            if ty.kind == 'pack':
+                mode = 'aligned' if name == 'storea' else 'unaligned'
+                return Expr('pack_store', T.VOID, tok, (cast(p, T.pointer(T.VOID)), v), mode)
             if ty.kind not in ('int', 'vector', 'ptr'):
                 tok.error('%s value must be scalar or vector, got %s' % (name, ty))
             align = ty.size if name == 'storea' else 1
@@ -905,13 +1350,35 @@ class SKParser:
                 tok.error('stream expects (dst, val)')
             p, v = args
             vty = v.type.plain
+            if vty.kind == 'pack':
+                return Expr('pack_store', T.VOID, tok, (cast(p, T.pointer(T.VOID)), v), 'stream')
             if vty == T.V512:
                 return builtin_expr('_mm512_stream_si512', tok, [p, v])
             if vty == T.V256:
                 return builtin_expr('_mm256_stream_si256', tok, [p, v])
             if vty == T.V128:
                 return builtin_expr('_mm_stream_si128', tok, [p, v])
-            tok.error('stream expects v16, v32, or v64 value, got %s' % v.type)
+            tok.error('stream expects v16, v32, v64, or pack value, got %s' % v.type)
+        if name == 'store_prefix':
+            if len(args) != 4:
+                tok.error('store_prefix expects (dst, src, vec, len)')
+            d_arg, s_arg, v_arg, n_arg = args
+            vty = v_arg.type.plain
+            if vty.kind != 'vector':
+                tok.error('store_prefix 3rd argument must be a vector')
+            evex = self.active_evex or vty == T.V512
+            if not evex:
+                cs = self.lookup('copy_small')
+                if cs is None:
+                    tok.error('store_prefix on non-EVEX requires copy_small in scope')
+                fn_ptr = decay(Expr('var', cs.type, tok, value=cs))
+                return Expr('call', T.VOID, tok, (fn_ptr, cast(d_arg, T.pointer(T.UCHAR)), cast(s_arg, T.pointer(T.UCHAR.qualify('const'))), cast(n_arg, T.ULONG)), None)
+            return Expr('store_prefix', T.VOID, tok, (
+                cast(d_arg, T.pointer(T.UCHAR)),
+                cast(s_arg, T.pointer(T.UCHAR.qualify('const'))),
+                v_arg,
+                cast(n_arg, T.ULONG),
+            ), vty)
         if name == 'mstore':
             if len(args) != 3:
                 tok.error('mstore expects (dst, mask, val)')
@@ -968,6 +1435,33 @@ class SKParser:
             if args[0].type.bits == 64:
                 return builtin_expr('_bzhi_u64', tok, args)
             return builtin_expr('_bzhi_u32', tok, args)
+        if name in ('blsmsk', 'blsr', 'blsi'):
+            if len(args) != 1:
+                tok.error(name + ' expects 1 argument')
+            x = args[0]
+            if x.type.plain.kind == 'mask':
+                x = self.mask_bits_expr(x, tok)
+            ty = T.promote(x.type.plain)
+            xw = cast(x, ty, explicit=True)
+            if name in ('blsmsk', 'blsr'):
+                xm1 = Expr('binary', ty, tok, (xw, Expr('int', ty, tok, value=1)), '-')
+                return Expr('binary', ty, tok, (xw, xm1), '^' if name == 'blsmsk' else '&')
+            neg = Expr('unary', ty, tok, (xw,), '-')
+            return Expr('binary', ty, tok, (xw, neg), '&')
+        if name == 'aligned':
+            if len(args) != 2:
+                tok.error('aligned expects (ptr_or_int, alignment)')
+            al = const(args[1])
+            if al is None or al <= 0 or al & (al - 1):
+                args[1].token.error('aligned requires a power-of-two constant alignment')
+            pu = cast(args[0], T.ULONG, explicit=True)
+            masked = Expr('binary', T.ULONG, tok, (pu, Expr('int', T.ULONG, tok, value=al - 1)), '&')
+            cond = Expr('binary', T.BOOL, tok, (masked, Expr('int', T.ULONG, tok, value=0)), '==')
+            return Expr('domain_aligned', T.BOOL, tok, (args[0], cond), al)
+        if name == 'disjoint':
+            if len(args) not in (2, 3):
+                tok.error('disjoint expects (a, b[, len])')
+            return Expr('domain_disjoint', T.BOOL, tok, (args[0], args[1]))
         if name == 'len':
             if len(args) != 1 or args[0].type.kind != 'array' or args[0].type.count is None:
                 tok.error('len expects a sized array')
@@ -1027,8 +1521,19 @@ class SKParser:
                     t.error('pointer cast expects 1 argument')
                 lhs = cast(args[0], ty, explicit=True)
             else:
-                lhs = self.expr()
-                self.expect(')')
+                first = self.expr()
+                if self.take(','):
+                    items = [first]
+                    if not self.take(')'):
+                        while True:
+                            items.append(self.expr())
+                            if self.take(')'):
+                                break
+                            self.expect(',')
+                    lhs = Expr('tuple', T.tuple_type([x.type.decay() for x in items]), t, tuple(items))
+                else:
+                    self.expect(')')
+                    lhs = first
         elif t.text in ('+', '-', '~', '!', '*', '&'):
             val = self.expr(15)
             if t.text == '&':
@@ -1045,20 +1550,30 @@ class SKParser:
                 if not val.type.scalar:
                     t.error('! needs a scalar')
                 lhs = Expr('unary', T.BOOL, t, (val,), '!')
+            elif t.text == '~' and val.type.plain.kind == 'mask':
+                mty = val.type.plain
+                if val.kind == 'vmask':
+                    lhs = Expr('vmask', mty, t, val.args, not val.value)
+                else:
+                    rty = mty.mask_repr
+                    b = self.mask_bits_expr(val, t)
+                    inv = Expr('binary', rty, t, (b, Expr('int', rty, t, value=(1 << mty.bits) - 1)), '^')
+                    lhs = Expr('bmask', mty, t, (inv,))
             else:
                 if val.type.kind != 'int':
                     t.error('unary arithmetic needs an integer')
                 ty = T.promote(val.type)
                 lhs = Expr('unary', ty, t, (cast(val, ty),), t.text)
-        elif t.text in PRIMITIVES and t.text != 'void' and self.token.text == '.':
+        elif t.text in self.types and self.types[t.text].kind in ('int', 'vector', 'mask', 'pack') and self.token.text == '.':
             lhs = self.type_assoc(t)
-        elif t.text in PRIMITIVES and t.text != 'void' and self.token.text == '(':
+        elif t.text in self.types and self.types[t.text].kind in ('int', 'mask') and self.token.text == '(':
             args = self.arg_list()
             if len(args) != 1:
                 t.error('%s(...) cast expects 1 argument' % t.text)
-            lhs = cast(args[0], PRIMITIVES[t.text], explicit=True)
-        elif t.text in ('store', 'storea', 'stream', 'mstore',
-                        'select', 'pin', 'ctz', 'tzcnt', 'clz', 'bzhi', 'len',
+            lhs = cast(args[0], self.types[t.text], explicit=True)
+        elif t.text in ('store', 'storea', 'stream', 'mstore', 'store_prefix',
+                        'select', 'pin', 'ctz', 'tzcnt', 'clz', 'bzhi', 'blsmsk', 'blsr', 'blsi',
+                        'aligned', 'disjoint', 'len',
                         'rep_movsb', 'rep_stosb', 'sfence', 'mfence', 'lfence', 'rdtsc', 'xgetbv', 'cpuid') and self.token.text == '(':
             lhs = self.parse_special_call(t)
         elif t.text in CONSTANTS:
@@ -1082,6 +1597,12 @@ class SKParser:
                 self.i += 1
                 idx = self.expr()
                 self.expect(']')
+                if lhs.type.plain.kind == 'pack':
+                    ci = const(idx)
+                    if ci is None or not 0 <= ci < lhs.type.plain.count:
+                        op.error('pack index must be a constant in 0..%d' % lhs.type.plain.count)
+                    lhs = Expr('pack_get', lhs.type.plain.base, op, (lhs,), ci)
+                    continue
                 base = decay(lhs)
                 if base.type.kind != 'ptr' or idx.type.kind != 'int':
                     op.error('index needs a pointer and integer')
@@ -1098,14 +1619,28 @@ class SKParser:
                 lhs = Expr('call', callee.type.base.base, op, (callee, *args), None)
             elif op.text == '.':
                 self.i += 1
+                if lhs.type.plain.kind == 'tuple' and self.token.kind == 'number':
+                    ntok = self.token
+                    self.i += 1
+                    idx, _ = parse_number(ntok)
+                    if not 0 <= idx < len(lhs.type.plain.params):
+                        ntok.error('tuple index %d out of range' % idx)
+                    lhs = Expr('tuple_get', lhs.type.plain.params[idx], op, (lhs,), idx)
+                    continue
                 name = self.ident()
-                if lhs.type.kind == 'vector':
+                if lhs.type.plain.kind == 'vector':
                     lhs = self.vec_method(lhs, name)
+                    continue
+                if lhs.type.plain.kind == 'mask':
+                    lhs = self.mask_method(lhs, name)
+                    continue
+                if lhs.type.plain.kind == 'pack':
+                    lhs = self.pack_method(lhs, name)
                     continue
                 if lhs.type.kind == 'ptr' and lhs.type.base.kind == 'struct':
                     lhs = Expr('deref', lhs.type.base, op, (lhs,))
                 if lhs.type.kind != 'struct':
-                    op.error('member access needs a struct or vector, got %s' % lhs.type)
+                    op.error('member access needs a struct, tuple, vector, mask, or pack, got %s' % lhs.type)
                 try:
                     member = lhs.type.base.member(name.text)
                 except ValueError as e:
@@ -1126,6 +1661,12 @@ class SKParser:
             e.token.error('expected a modifiable lvalue')
 
     def binary(self, op, lhs, rhs):
+        if op.text == '=' and lhs.kind == 'tuple':
+            if rhs.type.plain.kind != 'tuple' or len(lhs.args) != len(rhs.type.plain.params):
+                op.error('incompatible tuple assignment')
+            for item, rty in zip(lhs.args, rhs.type.plain.params):
+                self.modifiable(item)
+            return Expr('tuple_assign', lhs.type.plain, op, (lhs, rhs))
         if op.text in _ASSIGN:
             self.modifiable(lhs)
             if op.text != '=':
@@ -1134,12 +1675,44 @@ class SKParser:
             return Expr('assign', lhs.type.plain, op, (lhs, cast(rhs, lhs.type.plain)))
         lhs, rhs = decay(lhs), decay(rhs)
         a, b = lhs.type.plain, rhs.type.plain
+        if a.kind == 'vector' and op.text in ('==', '!=') and (b == a or (rhs.kind == 'int' and const(rhs) == 0)):
+            return self.make_vec_cmp(lhs, rhs, op.text == '!=', op)
         if a.kind == 'vector' and b.kind == 'vector' and a == b:
             pfx, sfx = VEC_PFX[a.bits]
             vops = {'&': 'and_' + sfx, '|': 'or_' + sfx, '^': 'xor_' + sfx, '+': 'add_epi8', '-': 'sub_epi8'}
             if op.text not in vops:
                 op.error('unsupported vector operator ' + op.text)
             return builtin_expr(pfx + '_' + vops[op.text], op, [lhs, rhs])
+        if a.kind == 'pack' and op.text in ('&', '|', '^') and (b == a or b == a.base):
+            return Expr('pack_op', a, op, (lhs, rhs), op.text)
+        if a.kind == 'mask' and b.kind == 'mask' and a == b and op.text in ('&', '|', '^'):
+            if lhs.kind == 'vmask' and rhs.kind == 'vmask':
+                pfx, sfx = VEC_PFX[lhs.args[0].type.bits]
+                if not lhs.value and not rhs.value and op.text in ('&', '|'):
+                    comb = builtin_expr(pfx + '_' + ('and_' if op.text == '&' else 'or_') + sfx, op, [lhs.args[0], rhs.args[0]])
+                    return Expr('vmask', a, op, (comb,), False)
+                if op.text == '&' and lhs.value and not rhs.value:
+                    comb = builtin_expr(pfx + '_andnot_' + sfx, op, [lhs.args[0], rhs.args[0]])
+                    return Expr('vmask', a, op, (comb,), False)
+                if op.text == '&' and not lhs.value and rhs.value:
+                    comb = builtin_expr(pfx + '_andnot_' + sfx, op, [rhs.args[0], lhs.args[0]])
+                    return Expr('vmask', a, op, (comb,), False)
+            rty = a.mask_repr
+            wp = T.promote(rty)
+            comb = Expr('binary', wp, op, (cast(self.mask_bits_expr(lhs, op), wp, explicit=True), cast(self.mask_bits_expr(rhs, op), wp, explicit=True)), op.text)
+            return Expr('bmask', a, op, (cast(comb, rty, explicit=True),))
+        if a.kind == 'mask' and b.kind == 'int' and op.text in ('<<', '>>'):
+            rty = a.mask_repr
+            wp = T.promote(rty)
+            sh = Expr('binary', wp, op, (cast(self.mask_bits_expr(lhs, op), wp, explicit=True), cast(rhs, wp, explicit=True)), op.text)
+            return Expr('bmask', a, op, (cast(sh, rty, explicit=True),))
+        if a.kind == 'mask' or b.kind == 'mask':
+            if a.kind == 'mask':
+                lhs = self.mask_bits_expr(lhs, op)
+                a = lhs.type.plain
+            if b.kind == 'mask':
+                rhs = self.mask_bits_expr(rhs, op)
+                b = rhs.type.plain
         if op.text in ('&&', '||'):
             if not a.scalar or not b.scalar:
                 op.error('logical operands must be scalar')
@@ -1171,5 +1744,5 @@ class SKParser:
         return Expr('binary', res, op, (lhs, rhs), op.text)
 
 
-def parse_file(path, defines=None, includes=None):
-    return SKParser(path, defines, includes).parse_file()
+def parse_file(path, defines=None, includes=None, isa='sse2'):
+    return SKParser(path, defines, includes, isa=isa).parse_file()

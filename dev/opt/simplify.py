@@ -1,6 +1,63 @@
 from .facts import Facts
 from .ir import I1, I32, I64, PTR, SWAP, INVERT, COMMUTATIVE, DIVISIONS, Dominators, signed
 
+MASK_FLIP = {
+    'cmpeq_epi8_mask': 'cmpneq_epu8_mask',
+    'cmpneq_epu8_mask': 'cmpeq_epi8_mask',
+    'test_epi8_mask': 'testn_epi8_mask',
+    'testn_epi8_mask': 'test_epi8_mask',
+}
+RETURNS_ARG0 = {'str_memcpy', 'str_memmove', 'str_memset', 'str_strcpy', 'str_strcat', 'str_strncat'}
+
+
+def _is_vec_bitop(v):
+    op = v.op
+    if not v.ty.is_vec or v.const is not None:
+        return False
+    if op.kind in ('and', 'or', 'xor'):
+        return True
+    return op.kind == 'vop' and op.attrs.get('name') in ('andnot', 'ternary32')
+
+
+def _eval_vec_bitop(v, env):
+    if v in env:
+        return env[v]
+    op = v.op
+    k = op.kind
+    if k == 'and':
+        return _eval_vec_bitop(op.args[0], env) & _eval_vec_bitop(op.args[1], env)
+    if k == 'or':
+        return _eval_vec_bitop(op.args[0], env) | _eval_vec_bitop(op.args[1], env)
+    if k == 'xor':
+        return _eval_vec_bitop(op.args[0], env) ^ _eval_vec_bitop(op.args[1], env)
+    name = op.attrs['name']
+    if name == 'andnot':
+        return (~_eval_vec_bitop(op.args[0], env) & 0xff) & _eval_vec_bitop(op.args[1], env)
+    if name == 'ternary32':
+        a = _eval_vec_bitop(op.args[0], env)
+        b = _eval_vec_bitop(op.args[1], env)
+        c = _eval_vec_bitop(op.args[2], env)
+        imm = op.args[3].const & 0xff
+        out = 0
+        for bit in range(8):
+            idx = (((a >> bit) & 1) << 2) | (((b >> bit) & 1) << 1) | ((c >> bit) & 1)
+            if (imm >> idx) & 1:
+                out |= 1 << bit
+        return out
+    raise ValueError('not a vector bitop: ' + str(op))
+
+
+def _vec_children(op):
+    if op.kind in ('and', 'or', 'xor'):
+        return list(op.args)
+    if op.kind == 'vop':
+        name = op.attrs.get('name')
+        if name == 'andnot':
+            return list(op.args)
+        if name == 'ternary32':
+            return list(op.args[:3])
+    return None
+
 
 def removable(op):
     if op.kind in ('alloca',) or op.kind in DIVISIONS:
@@ -284,6 +341,8 @@ class Simplifier:
             return None
         if k == 'vop':
             return self.vop(op)
+        if k == 'call':
+            return self.call(op)
         return None
 
     def binary(self, op):
@@ -345,6 +404,12 @@ class Simplifier:
                 z, o = self.facts.bits(a)
                 if (mask >> cb) & ~z == 0:
                     return self.fn.const(ty, 0)
+            if k == 'xor' and cb == mask and a.op.kind == 'vop' and len(a.uses) == 1:
+                flipped = MASK_FLIP.get(a.op.attrs.get('name'))
+                if flipped is not None:
+                    attrs = dict(a.op.attrs)
+                    attrs['name'] = flipped
+                    return self.new(op, 'vop', list(a.op.args), op.ty, **attrs)
             if k == 'add' and inner.kind == 'sub' and inner.args[0].const is not None:
                 return self.new(op, 'sub', [self.fn.const(ty, inner.args[0].const + cb), inner.args[1]], ty)
         if a is b:
@@ -425,7 +490,87 @@ class Simplifier:
                 return self.fn.const(op.ty, bytes((x & y) if k == 'and' else (x | y) if k == 'or' else (x ^ y) for x, y in zip(a.const, cb)))
         if a is b:
             return a if k != 'xor' else self.fn.const(op.ty, bytes(size))
+        folded = self.fold_ternary_vec(op)
+        if folded is not None:
+            return folded
         return None
+
+    def fold_ternary_vec(self, op):
+        if self.fn.attrs.get('isa') not in ('evex', 'evex512'):
+            return None
+        top_kids = _vec_children(op)
+        if not top_kids or any(x.const is not None for x in top_kids):
+            return None
+        expanded = set()
+        leaves = list(top_kids)
+        changed = True
+        while changed:
+            changed = False
+            for v in list(leaves):
+                if v in expanded or len(v.uses) != 1 or not _is_vec_bitop(v):
+                    continue
+                sub = _vec_children(v.op)
+                if not sub or any(x.const is not None for x in sub):
+                    continue
+                trial = []
+                for x in leaves:
+                    if x is v:
+                        for s in sub:
+                            if s not in trial:
+                                trial.append(s)
+                    elif x not in trial:
+                        trial.append(x)
+                if len(trial) <= 3:
+                    expanded.add(v)
+                    leaves = trial
+                    changed = True
+                    break
+        if not expanded or len(leaves) < 2 or len(leaves) > 3:
+            return None
+        if len(leaves) == 2:
+            env = {leaves[0]: 0xf0, leaves[1]: 0xcc}
+            tt = _eval_vec_bitop(op.result, env) if op.result is not None else 0
+            if tt == 0x00:
+                return self.fn.const(op.ty, bytes(op.ty.size))
+            if tt == 0xff:
+                return self.fn.const(op.ty, b'\xff' * op.ty.size)
+            if tt == 0xf0:
+                return leaves[0]
+            if tt == 0xcc:
+                return leaves[1]
+            if tt == (0xf0 & 0xcc):
+                return self.new(op, 'and', leaves, op.ty)
+            if tt == (0xf0 | 0xcc):
+                return self.new(op, 'or', leaves, op.ty)
+            if tt == (0xf0 ^ 0xcc):
+                return self.new(op, 'xor', leaves, op.ty)
+            if tt == ((~0xf0 & 0xff) & 0xcc):
+                return self.new(op, 'vop', [leaves[0], leaves[1]], op.ty, name='andnot')
+            if tt == ((~0xcc & 0xff) & 0xf0):
+                return self.new(op, 'vop', [leaves[1], leaves[0]], op.ty, name='andnot')
+            leaves = [leaves[0], leaves[1], leaves[1]]
+        else:
+            # Prefer placing a single-use load in slot 2 so vpternlogd can fold the memory operand.
+            loads = [x for x in leaves if x.op.kind == 'load' and len(x.uses) == 1 and x.op.block is op.block]
+            if loads and leaves[2] not in loads:
+                l = loads[0]
+                rest = [x for x in leaves if x is not l]
+                leaves = [rest[0], rest[1], l]
+        env = {leaves[0]: 0xf0, leaves[1]: 0xcc, leaves[2]: 0xaa}
+        if len(set(leaves)) == 2:
+            # Duplicate leaf: compute over the two distinct leaves.
+            env = {leaves[0]: 0xf0, leaves[1]: 0xcc}
+            tt2 = _eval_vec_bitop(op.result, env)
+            # Lift 2-var truth table (A=bit2, B=bit1) across C=bit0 (same as B).
+            imm = 0
+            for i in range(8):
+                a_bit, b_bit = (i >> 2) & 1, (i >> 1) & 1
+                idx2 = (a_bit << 2) | (b_bit << 1)
+                if (tt2 >> idx2) & 1:
+                    imm |= 1 << i
+        else:
+            imm = _eval_vec_bitop(op.result, env)
+        return self.new(op, 'vop', [leaves[0], leaves[1], leaves[2], self.fn.const(I32, imm)], op.ty, name='ternary32')
 
     def cast(self, op):
         k, ty = op.kind, op.ty
@@ -567,6 +712,48 @@ class Simplifier:
             return self.fn.const(op.ty, bytes(op.ty.size))
         if name == 'andnot' and args[0].const is not None and args[0].const == bytes(op.ty.size):
             return args[1]
+        if name == 'andnot':
+            folded = self.fold_ternary_vec(op)
+            if folded is not None:
+                return folded
+        if name in ('cmpeq_epi8_mask', 'cmpneq_epu8_mask'):
+            zero = bytes(args[0].ty.size)
+            for x, z in ((args[0], args[1]), (args[1], args[0])):
+                if z.const == zero and x.op.kind == 'xor' and len(x.uses) == 1:
+                    attrs = dict(op.attrs)
+                    return self.new(op, 'vop', [x.op.args[0], x.op.args[1]], op.ty, **attrs)
+        if name in ('testn_epi8_mask', 'test_epi8_mask') and args[0] is args[1] and args[0].op.kind == 'xor':
+            x = args[0]
+            if all(u is op for u in x.uses):
+                target = 'cmpeq_epi8_mask' if name == 'testn_epi8_mask' else 'cmpneq_epu8_mask'
+                return self.new(op, 'vop', [x.op.args[0], x.op.args[1]], op.ty, name=target)
+        return None
+
+    def call(self, op):
+        if op.result is None or not op.result.uses:
+            return None
+        if op.block is not None and op.block.ops and op.block.ops[-1] is op:
+            t = op.block.term
+            if t is not None and t.kind == 'ret' and t.args and t.args[0] is op.result:
+                return None
+            if t is not None and t.kind == 'jmp':
+                succ = t.targets[0]
+                if succ.term is not None and succ.term.kind == 'ret' and all(p.kind == 'phi' for p in succ.ops):
+                    if all(
+                        u is succ.term or (u.kind == 'phi' and u.block is succ and all(uu is succ.term for uu in u.result.uses))
+                        for u in op.result.uses
+                    ):
+                        return None
+        idx = op.attrs.get('returns_param')
+        if idx is None and op.args[0].op.kind == 'sym':
+            sname = op.args[0].op.attrs['name']
+            tail = sname.rsplit('.', 1)[-1]
+            if sname in RETURNS_ARG0 or any(tail.startswith(p + '_') for p in ('memcpy', 'memmove', 'memset', 'strcpy', 'strcat', 'copy_no', 'copy_of', 'copy_ob', 'fill')):
+                idx = 0
+        if idx is not None and 1 + idx < len(op.args):
+            arg = op.args[1 + idx]
+            if arg.ty is op.result.ty:
+                return arg
         return None
 
 

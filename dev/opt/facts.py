@@ -9,9 +9,10 @@ def trailing_zeros(mask, bits):
 
 
 class Facts:
-    def __init__(self, fn, assumptions=None):
+    def __init__(self, fn, assumptions=None, bit_assumptions=None):
         self.fn = fn
         self.assume = assumptions or {}
+        self.assume_bits = bit_assumptions or {}
         self.memo_bits, self.memo_range, self.memo_offset = {}, {}, {}
 
 
@@ -21,7 +22,8 @@ class Facts:
             self.memo_bits[v] = (0, 0)
             r = self._bits(v)
             mask = v.ty.mask if v.ty.kind in ('i', 'p') else 0
-            r = (r[0] & mask, r[1] & mask)
+            zb, ob = self.assume_bits.get(v, (0, 0))
+            r = ((r[0] | zb) & mask, (r[1] | ob) & mask)
             self.memo_bits[v] = r
         return r
 
@@ -31,9 +33,21 @@ class Facts:
             return 0, 0
         mask, n = ty.mask, ty.bits
         k = op.kind
+        extra_z = 0
         if v in self.assume:
-            lo, hi = self.range(v)
-            return mask ^ ((1 << hi.bit_length()) - 1), 0
+            _, hi = self.range(v)
+            extra_z = mask ^ ((1 << hi.bit_length()) - 1)
+        z, o = self._bits_core(v, op, ty, mask, n, k)
+        return z | extra_z, o & ~extra_z
+
+    def _bits_core(self, v, op, ty, mask, n, k):
+        if k == 'param':
+            a = op.attrs.get('align', 1)
+            z = (a - 1) if a > 1 else 0
+            if 'range' in op.attrs:
+                _, hi = op.attrs['range']
+                z |= mask ^ ((1 << hi.bit_length()) - 1)
+            return z, 0
         if k == 'const':
             c = op.attrs['value']
             return ~c & mask, c
@@ -89,13 +103,21 @@ class Facts:
         if k in ('add', 'sub', 'ptradd'):
             z1, o1 = self.bits(op.args[0])
             z2, o2 = self.bits(op.args[1])
-            tz = min(trailing_zeros(z1, n), trailing_zeros(z2, op.args[1].ty.bits))
+            tz1 = trailing_zeros(z1, n)
+            tz2 = trailing_zeros(z2, op.args[1].ty.bits)
+            tz = min(tz1, tz2)
             low = (1 << tz) - 1
+            one_out = 0
             if k in ('add', 'ptradd'):
+                low1 = (1 << tz1) - 1
+                low2 = (1 << min(tz2, n)) - 1
+                low |= (z2 & low1) | (z1 & low2)
+                one_out = (o2 & low1) | (o1 & low2)
                 lo, hi = self.range(v)
                 if lo <= hi and hi != mask:
-                    return low | (mask ^ ((1 << hi.bit_length()) - 1)), 0
-            return low, 0
+                    hi_z = mask ^ ((1 << hi.bit_length()) - 1)
+                    return low | hi_z, one_out & ~hi_z
+            return low, one_out
         if k == 'mul':
             z1, _ = self.bits(op.args[0])
             z2, _ = self.bits(op.args[1])
@@ -269,3 +291,43 @@ class Facts:
     def align(self, v):
         z, _ = self.bits(v)
         return 1 << trailing_zeros(z, v.ty.bits if v.ty is not PTR else 64)
+
+
+def write_address(op):
+    if op.kind in ('store', 'memset'):
+        return op.args[0]
+    if op.kind == 'vop' and op.attrs.get('name') in ('masked_store', 'stream', 'store_low'):
+        return op.args[0]
+    return None
+
+
+def may_alias_write(fn, facts, read_addr, write_op):
+    if not write_op.writes_memory and write_op.kind not in ('call', 'asm'):
+        return False
+    w_addr = write_address(write_op)
+    if w_addr is None:
+        return True
+    rb = facts.offset(read_addr)[0]
+    wb = facts.offset(w_addr)[0]
+    if rb is None or wb is None:
+        return True
+    if rb is wb:
+        _, rlo, rhi = facts.offset(read_addr)
+        _, wlo, whi = facts.offset(w_addr)
+        w_sz = write_op.args[1].ty.size if write_op.kind == 'store' else write_op.attrs.get('width', 0)
+        if w_sz and (rhi < wlo or whi + w_sz <= rlo):
+            return False
+        return True
+    rk, wk = rb.op.kind, wb.op.kind
+    if rk == 'alloca' or wk == 'alloca':
+        return False
+    if rk == 'sym' and wk == 'sym' and rb.op.attrs.get('name') != wb.op.attrs.get('name'):
+        return False
+    if rk == 'param' and wk == 'param':
+        ri, wi = rb.op.attrs['index'], wb.op.attrs['index']
+        disjoint = fn.attrs.get('disjoint', ())
+        if (ri, wi) in disjoint or (wi, ri) in disjoint:
+            return False
+        if rb.op.attrs.get('noalias') or wb.op.attrs.get('noalias'):
+            return False
+    return True

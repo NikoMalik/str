@@ -46,6 +46,12 @@ class Type:
 
     @property
     def size(self):
+        if self.kind == 'mask':
+            return self.mask_repr.size
+        if self.kind == 'pack':
+            return self.base.size * self.count
+        if self.kind == 'tuple':
+            return sum(p.size for p in self.params)
         if self.kind in ('int', 'ptr', 'vector'):
             return self.bits // 8
         if self.kind == 'array':
@@ -58,6 +64,12 @@ class Type:
 
     @property
     def alignment(self):
+        if self.kind == 'mask':
+            return self.mask_repr.alignment
+        if self.kind == 'pack':
+            return self.base.alignment
+        if self.kind == 'tuple':
+            return max((p.alignment for p in self.params), default=1)
         if self.kind == 'array':
             return self.base.alignment
         if self.kind == 'struct':
@@ -67,8 +79,14 @@ class Type:
         return self.size
 
     @property
+    def mask_repr(self):
+        if self.base:
+            return {8: UCHAR, 16: USHORT, 32: UINT, 64: ULLONG}[self.bits]
+        return UINT if self.bits <= 32 else ULLONG
+
+    @property
     def scalar(self):
-        return self.kind in ('int', 'ptr')
+        return self.kind in ('int', 'ptr', 'mask')
 
     @property
     def plain(self):
@@ -95,6 +113,12 @@ class Type:
             text = 'struct ' + self.base.name
         elif self.kind == 'vector':
             text = 'v' + str(self.bits)
+        elif self.kind == 'mask':
+            text = ('kmask' if self.base else 'vmask') + str(self.bits)
+        elif self.kind == 'pack':
+            text = 'pack<%d, %s>' % (self.count, self.base)
+        elif self.kind == 'tuple':
+            text = '(%s)' % ', '.join(map(str, self.params))
         else:
             text = self.kind
         return (' '.join(sorted(self.qualifiers)) + ' ' if self.qualifiers else '') + text
@@ -125,6 +149,18 @@ def array(base, count):
 
 def function(base, params):
     return Type('function', base=base, params=tuple(p.decay() for p in params))
+
+
+def tuple_type(items):
+    return Type('tuple', params=tuple(items))
+
+
+def mask_type(lanes, evex=False):
+    return Type('mask', bits=lanes, base=bool(evex))
+
+
+def pack_type(vec_ty, count=4):
+    return Type('pack', bits=vec_ty.bits * count, base=vec_ty, count=count)
 
 
 def promote(type_):
@@ -176,6 +212,14 @@ def compatible(a, b):
         return compatible(a.base, b.base) and (a.count is None or b.count is None or a.count == b.count)
     if a.kind == b.kind == 'ptr':
         return compatible(a.base, b.base)
+    if a.kind == b.kind == 'tuple':
+        return len(a.params) == len(b.params) and all(compatible(x, y) for x, y in zip(a.params, b.params))
+    if a.kind == b.kind == 'pack':
+        return a.count == b.count and compatible(a.base, b.base)
+    if a.kind == 'mask' and b.kind == 'int' or a.kind == 'int' and b.kind == 'mask':
+        mr = a.mask_repr if a.kind == 'mask' else b.mask_repr
+        other = b if a.kind == 'mask' else a
+        return mr.bits == other.bits
     if a.kind == b.kind == 'function':
         return compatible(a.base, b.base) and len(a.params) == len(b.params) and all(compatible(x, y) for x, y in zip(a.params, b.params))
     return False

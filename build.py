@@ -5,18 +5,20 @@ import build
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "dev"))
 from lab import arch as lab_arch
+from proof import targets as proof_targets
 
 FLEET = [*build.glob("$(S)/dev/lab/fleet/*.txt.xz"),
          *build.glob("$(S)/dev/lab/fleet/*.txt.gz"),
          *build.glob("$(S)/dev/lab/fleet/*.txt")]
 
+SK_SOURCES = [*build.glob("$(S)/*.sk")]
+
 RULES_SOURCES = [
-    "$(S)/dispatch_types.sk", "$(S)/common.sk",
-    "$(S)/sse2.sk", "$(S)/sse42.sk", "$(S)/avx2.sk", "$(S)/evex.sk", "$(S)/evex512.sk",
-    "$(S)/dev/rules.py", "$(S)/dev/lab/objective.py", *FLEET,
+    *SK_SOURCES,
+    "$(S)/dev/rules.py", "$(S)/dev/lab/objective.py", *build.glob("$(S)/dev/opt/*.py"), *FLEET,
 ]
 
-SOURCES = [*build.glob("$(S)/*.sk"), "$(S)/dev/phases.json", "$(S)/dev/profiles.json", "$(S)/dev/strcc.py",
+SOURCES = [*SK_SOURCES, "$(S)/dev/phases.json", "$(S)/dev/profiles.json", "$(S)/dev/strcc.py",
            "$(S)/dev/encode.py", "$(S)/dev/x86.py", *build.glob("$(S)/dev/opt/*.py")]
 
 configs = command(
@@ -189,3 +191,91 @@ lab_traces = command(
 
 group("lab_real", lab_arch_root, lab_arch_exec, lab_preload, lab_real_data, lab_real_check)
 group("lab_all", lab, lab_arch_root, lab_arch_exec, lab_preload, lab_record_so, lab_real_data, lab_real_check, lab_traces)
+
+# Two-layer formal SMT verification (`./build -j8 prove`):
+#   1. `prove_ir`: SSA IR page-boundary safety (QF_ABV), pre-opt vs post-opt
+#      translation validation + promoted alignment checks, and @spec equivalence.
+#   2. `prove_asm`: symbolic execution + Houdini loop induction directly on the
+#      linked x86-64 machine code (`$(B)/proof/libstr.elf`) + hardware oracle replay.
+prove_ir = command(
+    name="prove_ir",
+    deps=[configs],
+    inputs=[*SOURCES, "$(B)/configs.sk"],
+    outputs=["$(B)/proof/ir_report.txt"],
+    cmd=["python3", "$(S)/dev/strcc.py", "$(S)", "-I", "$(B)/configs.sk", "--prove", "--prove-out", "$(B)/proof/ir_report.txt"],
+    descr="PR",
+    color="light-magenta",
+)
+
+proof_elf = command(
+    name="proof_elf",
+    deps=[libstr],
+    inputs=["$(B)/libstr.a", "$(S)/dev/proof/oracle.py", "$(S)/dev/lab/lab.py"],
+    outputs=["$(B)/proof/libstr.elf"],
+    cmd=["python3", "$(S)/dev/proof/oracle.py", "--link-elf", "--libstr", "$(B)/libstr.a", "--out", "$(B)/proof/libstr.elf"],
+    descr="LD",
+    color="cyan",
+)
+
+proof_oracle = command(
+    name="proof_oracle",
+    deps=[libstr, lab_sysroot],
+    inputs=[
+        "$(B)/libstr.a", "$(B)/lab/sysroot", "$(S)/dev/proof/oracle.c",
+        "$(S)/dev/proof/oracle.py", "$(S)/dev/lab/stubs.c", "$(S)/dev/lab/lab.py",
+    ],
+    outputs=["$(B)/proof/oracle"],
+    cmd=["python3", "$(S)/dev/proof/oracle.py", "--libstr", "$(B)/libstr.a", "--sysroot", "$(B)/lab/sysroot", "--out", "$(B)/proof/oracle"],
+    descr="LD",
+    color="cyan",
+)
+
+PROOF_INPUTS = [
+    "$(S)/dev/proof/prove.py", "$(S)/dev/proof/machine.py", "$(S)/dev/proof/smt.py",
+    "$(S)/dev/proof/targets.py", "$(S)/dev/x86.py", "$(S)/dev/elf.py", "$(S)/common.sk",
+]
+
+proof_check_smt = command(
+    name="proof_check_smt",
+    inputs=["$(S)/dev/proof/check_smt.py", "$(S)/dev/proof/smt.py"],
+    outputs=["$(B)/proof/check_smt.txt"],
+    cmd=["sh", "-c", 'python3 "$0" --n 300 > "$1"', "$(S)/dev/proof/check_smt.py", "$(B)/proof/check_smt.txt"],
+    descr="PR",
+    color="light-magenta",
+)
+
+proof_replay = command(
+    name="proof_replay",
+    deps=[proof_elf, proof_oracle],
+    inputs=["$(B)/proof/libstr.elf", "$(B)/proof/oracle", "$(S)/dev/proof/replay.py", *PROOF_INPUTS],
+    outputs=["$(B)/proof/replay.txt"],
+    cmd=[
+        "sh", "-c",
+        'python3 "$0" --elf "$1" --oracle "$2" --func sse42_avx2_erms.strlen_avx2,sse42_avx2_avx512_zmm_erms_amd.strlen_evex512 --spec strlen --n 200 > "$3" && '
+        'python3 "$0" --elf "$1" --oracle "$2" --func sse42_avx2_avx512_zmm_erms_amd.memset_evex512 --spec memset --n 200 >> "$3" && '
+        'python3 "$0" --elf "$1" --oracle "$2" --func base.strspn_sse2,sse42_avx2_erms.strspn_avx2,sse42_avx2_avx512_zmm_erms_amd.strspn_avx2 --spec strspn --n 200 >> "$3"',
+        "$(S)/dev/proof/replay.py", "$(B)/proof/libstr.elf", "$(B)/proof/oracle", "$(B)/proof/replay.txt",
+    ],
+    descr="PR",
+    color="light-magenta",
+)
+
+prove_asm_nodes = [
+    command(
+        name=f"proof_asm_{pname}",
+        deps=[proof_elf],
+        inputs=["$(B)/proof/libstr.elf", *PROOF_INPUTS],
+        outputs=[f"$(B)/proof/asm/{pname}.txt"],
+        cmd=[
+            "sh", "-c",
+            f'PROVE_WORKERS=1 python3 "$0" --elf "$1" --func {pfunc} --spec {pspec} {" ".join(pextra)} > "$2"',
+            "$(S)/dev/proof/prove.py", "$(B)/proof/libstr.elf", f"$(B)/proof/asm/{pname}.txt",
+        ],
+        descr="PR",
+        color="light-magenta",
+    )
+    for pname, pfunc, pspec, pextra in proof_targets.SMOKE
+]
+
+group("prove_asm", proof_elf, proof_oracle, proof_check_smt, proof_replay, *prove_asm_nodes)
+group("prove", prove_ir, proof_elf, proof_oracle, proof_check_smt, proof_replay, *prove_asm_nodes)

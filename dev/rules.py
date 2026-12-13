@@ -15,8 +15,10 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / 'dev'))
 sys.path.insert(0, str(ROOT / 'dev/lab'))
 import objective  # noqa: E402
+from opt.lang import parse_file  # noqa: E402
 
 UNITS = {
     'sse2': (),
@@ -71,35 +73,50 @@ class Sources:
             if m:
                 self.params.append(m.group(1))
 
-        defined = {}
-        for unit in UNITS:
-            src = (self.root / (unit + '.sk')).read_text()
-            for fn in re.findall(r'^pub fn (\w+)\s*\(', src, re.M):
-                defined[fn] = unit
-
         self.unit = {}
         self.prototype = {}
         self.candidates = {s: [] for s in self.slots}
         self.kernels = {f: [] for f in FAMILIES}
         longest = sorted(self.slots, key=len, reverse=True)
+        seen_kernels = set()
+        seen_cands = set()
 
+        for unit in UNITS:
+            u_ast = parse_file(self.root / (unit + '.sk'), defines={'STR_TEST': '1'}, isa=unit)
+            for d in u_ast.definitions:
+                if d.body is None or 'static' in d.storage or 'extern' in d.storage or d.attrs.get('spec'):
+                    continue
+                name = d.name
+                if 'kernel' in d.attrs:
+                    fam, lo, hi = d.attrs['kernel']
+                    assert fam in FAMILIES, 'unknown kernel family %s for %s' % (fam, name)
+                    if (fam, name) not in seen_kernels:
+                        seen_kernels.add((fam, name))
+                        self.kernels[fam].append((name, int(lo), int(hi)))
+                        self.unit[name] = unit
+                        self.prototype[name] = FAMILIES[fam]
+                slot = next((s for s in longest if re.fullmatch(r'%s_(%s|rep)(_[a-z0-9]+)?' % (s, '|'.join(UNITS)), name)), None)
+                if slot and not name.endswith('_jcc') and (slot, name) not in seen_cands:
+                    seen_cands.add((slot, name))
+                    self.candidates[slot].append(name)
+                    self.unit[name] = unit
+                    self.prototype[name] = self.slot_sig[slot]
+
+        # Also honor any @kernel(...) extern fn annotations still in common.sk if not annotated on pub fn
+        defined_units = {}
+        for unit in UNITS:
+            u_ast = parse_file(self.root / (unit + '.sk'), defines={'STR_TEST': '1'}, isa=unit)
+            for d in u_ast.definitions:
+                if d.body is not None and 'static' not in d.storage:
+                    defined_units[d.name] = unit
         for fam, lo, hi, name in re.findall(
             r'^@kernel\((\w+),\s*(\d+)\.\.(\d+)\)\s+extern fn (\w+)\(', common, re.M
         ):
-            assert fam in FAMILIES, 'unknown kernel family %s for %s' % (fam, name)
-            assert name in defined, 'common.sk declares kernel %s, not defined in any unit' % name
-            self.kernels[fam].append((name, int(lo), int(hi)))
-            self.unit[name] = defined[name]
-            self.prototype[name] = FAMILIES[fam]
-
-        for name, params, ret in re.findall(r'^extern fn (\w+)\((.*?)\)\s*->\s*(.+)$', common, re.M):
-            slot = next((s for s in longest if re.fullmatch(r'%s_(%s|rep)(_[a-z0-9]+)?' % (s, '|'.join(UNITS)), name)), None)
-            if not slot or name.endswith('_jcc'):
-                continue
-            assert name in defined, 'common.sk declares %s, not defined in any unit' % name
-            self.candidates[slot].append(name)
-            self.unit[name] = defined[name]
-            self.prototype[name] = signature(params, ret)
+            if (fam, name) not in seen_kernels and name in defined_units:
+                seen_kernels.add((fam, name))
+                self.kernels[fam].append((name, int(lo), int(hi)))
+                self.unit[name] = defined_units[name]
+                self.prototype[name] = FAMILIES[fam]
 
         # Every candidate & kernel has a _jcc twin (cloned by strcc.py when referenced)
         for fns in self.candidates.values():
@@ -258,7 +275,7 @@ def make(root=ROOT, fleet_dir=None):
         return '\n'.join(out)
 
     text = ['import dispatch_types', '']
-    text += [src.declaration(fn) for fn in sorted(name for name in src.prototype if name.endswith('_jcc'))] + ['']
+    text += [src.declaration(fn) for fn in sorted(src.prototype)] + ['']
     text += ['pub var str_table: str_table = {', fmt_table(configs[0], '    '), '}', '',
              '@internal', 'const str_configs: []str_config = {']
     for c in configs:

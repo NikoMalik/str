@@ -6,13 +6,12 @@ const SPN_MASK_MODE: i32 = 16
 const CSPN_MASK_MODE: i32 = 0
 
 @inline
-fn load16_from(p: *const u8, valid: *usize) -> v16 {
+fn load16_from(p: *const u8) -> (v16, usize) {
     let k = usize(p) & 15
     let iota = v16.bytes(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
     var idx = iota + v16.splat(i8(k))
     idx = idx | idx.gt(v16.splat(15))
-    *valid = 16 - k
-    return v16.loada(align_down(p, 16)).shuffle(idx)
+    return (v16.loada(align_down(p, 16)).shuffle(idx), 16 - k)
 }
 
 @inline
@@ -22,8 +21,8 @@ fn load_set16(set: *const u8, out: *v16) -> bool {
     if page_left(set) >= 16 {
         v = v16.load(set)
     } else {
-        var valid: usize
-        v = load16_from(set, &valid)
+        let (v0, valid) = load16_from(set)
+        v = v0
 
         if !(zero_mask16(v) & ((1u32 << valid) - 1)) {
             let iota = v16.bytes(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
@@ -41,13 +40,12 @@ fn load_set16(set: *const u8, out: *v16) -> bool {
 }
 
 @inline
-fn load_head16(s: *const u8, valid: *usize) -> v16 {
+fn load_head16(s: *const u8) -> (v16, usize) {
     if page_left(s) >= 16 {
-        *valid = 16
-        return v16.load(s)
+        return (v16.load(s), 16usize)
     }
 
-    return load16_from(s, valid)
+    return load16_from(s)
 }
 
 @inline

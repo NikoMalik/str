@@ -1,3 +1,4 @@
+from .facts import Facts, may_alias_write
 from .ir import Dominators, COMMUTATIVE
 
 
@@ -15,6 +16,7 @@ def key(op):
 
 def cse(fn):
     dom = Dominators(fn)
+    facts = Facts(fn)
     changed = False
     table = {}
     stack = [(dom.order[0], None)]
@@ -31,15 +33,17 @@ def cse(fn):
                 lk = (op.args[0].id, op.result.ty, op.attrs.get('align'))
                 prior = loads.get(lk)
                 if prior is not None:
-                    fn.replace_all_uses(op.result, prior)
+                    fn.replace_all_uses(op.result, prior[0])
                     op.detach()
                     b.remove(op)
                     changed = True
                 else:
-                    loads[lk] = op.result
+                    loads[lk] = (op.result, op.args[0])
                 continue
             if op.writes_memory or op.kind in ('call', 'asm'):
-                loads.clear()
+                for lk, (_, raddr) in list(loads.items()):
+                    if may_alias_write(fn, facts, raddr, op):
+                        del loads[lk]
                 continue
             k = key(op)
             if k is None:

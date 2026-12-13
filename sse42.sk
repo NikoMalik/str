@@ -2,8 +2,7 @@ import common
 import pcmpistri
 
 fn strspn_pcmpistri(s: *const u8, set: v16) -> usize {
-    var valid: usize
-    let head = load_head16(s, &valid)
+    let (head, valid) = load_head16(s)
     var i = set.cmpistri(head, SPN_MODE)
 
     if i < valid {
@@ -35,8 +34,7 @@ fn strspn_pcmpistri(s: *const u8, set: v16) -> usize {
 
 @inline
 fn strcspn_pcmpistri(s: *const u8, set: v16) -> usize {
-    var valid: usize
-    let head = load_head16(s, &valid)
+    let (head, valid) = load_head16(s)
     var i = cspn_index(set, head)
 
     if i < valid {
@@ -67,8 +65,7 @@ fn strcspn_pcmpistri(s: *const u8, set: v16) -> usize {
 }
 
 fn strspn_pcmpistrm32(s: *const u8, set1: v16, set2: v16) -> usize {
-    var valid: usize
-    let head = load_head16(s, &valid)
+    let (head, valid) = load_head16(s)
     var m = spn2_misses(set1, set2, head)
 
     if m && ctz(m) < valid {
@@ -90,8 +87,7 @@ fn strspn_pcmpistrm32(s: *const u8, set1: v16, set2: v16) -> usize {
 
 @inline
 fn strcspn_pcmpistrm32(s: *const u8, set1: v16, set2: v16) -> usize {
-    var valid: usize
-    let head = load_head16(s, &valid)
+    let (head, valid) = load_head16(s)
     var i = cspn2_index(set1, set2, head)
 
     if i < valid {

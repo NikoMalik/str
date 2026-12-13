@@ -186,15 +186,15 @@ pub fn memchr_evex512(p: *const void, c: i32, n: usize) -> *void {
 
     likely if left >= 64 {
         m = load<v64>(s).eq_mask(v)
-        let t = tzcnt(m) as usize
-        let r = select(t < n, t, n)
 
-        likely if r < 64 {
-            return select(r < n, (s + r) as *void, null)
+        likely if n <= 64 {
+            let bm = bzhi(m, n as u32)
+            let hit = s + (tzcnt(bm) as usize)
+            return select(bm != 0, hit as *void, null)
         }
 
-        if n == 64 {
-            return null
+        if m != 0 {
+            return (s + ctz(m) as usize) as *void
         }
 
         a = align_down(s, 64) + 64
@@ -224,23 +224,26 @@ pub fn memchr_evex512(p: *const void, c: i32, n: usize) -> *void {
         a = s + left + 64
     }
 
+    var rem = n - (a - s) as usize
+
     for k in 0..2 {
         m = loada<v64>(a).eq_mask(v)
 
         if m != 0 {
-            let i = (a - s) as usize + ctz(m) as usize
-            return select(i < n, (s + i) as *void, null)
+            let i = ctz(m) as usize
+            return select(i < rem, (a + i) as *void, null)
         }
 
-        if (a - s) as usize + 64 >= n {
+        if rem <= 64 {
             return null
         }
 
         a += 64
+        rem -= 64
     }
 
     let from = a - 32
-    let rest = n - (from - s) as usize
+    let rest = rem + 32
     return str_table.chr[size_class(rest)](from, c as u8, rest)
 }
 
@@ -514,13 +517,17 @@ pub fn memcpy_evex512(dst: *void, src: *const void, n: usize) -> *void {
     let d = dst as *u8
     let s = src as *const u8
 
-    if n <= 64 {
-        unlikely if n == 0 {
-            return dst
-        }
+    if n <= 32 {
+        copy_small(d, s, n)
+        return dst
+    }
 
-        copy_le64(d, s, n)
-        return d
+    if n <= 64 {
+        let x = load<v32>(s)
+        let y = load<v32>(s + n - 32)
+        store<v32>(d, x)
+        store<v32>(d + n - 32, y)
+        return dst
     }
 
     if n <= 128 {
@@ -538,13 +545,17 @@ pub fn memmove_evex512(dst: *void, src: *const void, n: usize) -> *void {
     let d = dst as *u8
     let s = src as *const u8
 
-    if n <= 64 {
-        unlikely if n == 0 {
-            return dst
-        }
+    if n <= 32 {
+        copy_small(d, s, n)
+        return dst
+    }
 
-        copy_le64(d, s, n)
-        return d
+    if n <= 64 {
+        let x = load<v32>(s)
+        let y = load<v32>(s + n - 32)
+        store<v32>(d, x)
+        store<v32>(d + n - 32, y)
+        return dst
     }
 
     if n <= 128 {
@@ -813,13 +824,31 @@ pub fn memcmp_evex512(pa: *const void, pb: *const void, n: usize) -> i32 {
     let a = pa as *const u8
     let b = pb as *const u8
 
-    if n <= 64 {
+    if n <= 32 {
         if n == 0 {
             return 0
         }
 
-        let k = low_mask64(n)
-        return memcmp_answer(a, b, mload<v64>(k, a).ne_mask(mload<v64>(k, b), k), n)
+        likely if both_in_page(a, b, 32) {
+            return memcmp_answer(a, b, load<v32>(a).ne_mask(load<v32>(b)) as u64, n)
+        }
+
+        if n <= 16 {
+            return memcmp_le16(a, b, n)
+        }
+
+        return memcmp_17_32(a, b, n)
+    }
+
+    if n <= 64 {
+        let lo = load<v32>(a).ne_mask(load<v32>(b)) as u64
+
+        if lo != 0 {
+            return byte_diff(a, b, ctz(lo) as usize)
+        }
+
+        let hi = load<v32>(a + n - 32).ne_mask(load<v32>(b + n - 32)) as u64
+        return memcmp_answer(a + n - 32, b + n - 32, hi, 32)
     }
 
     let m = load<v64>(a).ne_mask(load<v64>(b))

@@ -853,7 +853,7 @@ pub fn strcspn_table_sse2(s: *const u8, set: *const u8) -> usize {
 }
 
 pub fn strspn_sse2(s: *const u8, set: *const u8) -> usize {
-    if set[0] == 0 {
+    unlikely if set[0] == 0 {
         return 0
     }
 
@@ -869,7 +869,7 @@ pub fn strspn_sse2(s: *const u8, set: *const u8) -> usize {
 }
 
 pub fn strcspn_sse2(s: *const u8, set: *const u8) -> usize {
-    if set[0] == 0 {
+    unlikely if set[0] == 0 {
         return str_strlen(s)
     }
 

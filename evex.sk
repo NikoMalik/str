@@ -154,15 +154,15 @@ pub fn memchr_evex(p: *const void, c: i32, n: usize) -> *void {
 
     likely if left >= 32 {
         m = load<v32>(s).eq_mask(v)
-        let t = tzcnt(m) as usize
-        let r = select(t < n, t, n)
 
-        likely if r < 32 {
-            return select(r < n, (s + r) as *void, null)
+        likely if n <= 32 {
+            let bm = bzhi(m, n as u32)
+            let hit = s + (tzcnt(bm) as usize)
+            return select(bm != 0, hit as *void, null)
         }
 
-        if n == 32 {
-            return null
+        if m != 0 {
+            return (s + ctz(m) as usize) as *void
         }
 
         a = align_down(s, 32) + 32
@@ -192,23 +192,26 @@ pub fn memchr_evex(p: *const void, c: i32, n: usize) -> *void {
         a = s + left + 32
     }
 
+    var rem = n - (a - s) as usize
+
     for k in 0..4 {
         m = loada<v32>(a).eq_mask(v)
 
         if m != 0 {
-            let i = (a - s) as usize + ctz(m) as usize
-            return select(i < n, (s + i) as *void, null)
+            let i = ctz(m) as usize
+            return select(i < rem, (a + i) as *void, null)
         }
 
-        if (a - s) as usize + 32 >= n {
+        if rem <= 32 {
             return null
         }
 
         a += 32
+        rem -= 32
     }
 
     let from = a - 32
-    let rest = n - (from - s) as usize
+    let rest = rem + 32
     return str_table.chr[size_class(rest)](from, c as u8, rest)
 }
 

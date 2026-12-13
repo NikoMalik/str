@@ -96,8 +96,9 @@ class Data:
         if decl.init is not None:
             self.initializer(data, relocs, 0, type_, decl.init)
         bss = not readonly and not relocs and not any(data)
-        name = ('.bss.' if bss else '.rodata.' if readonly else '.data.') + decl.name
-        self.obj.sections[name] = Section(name, 'SHT_NOBITS' if bss else 'SHT_PROGBITS', 2 if readonly else 3,
+        relro = readonly and bool(relocs)
+        name = ('.bss.' if bss else '.data.rel.ro.' if relro else '.rodata.' if readonly else '.data.') + decl.name
+        self.obj.sections[name] = Section(name, 'SHT_NOBITS' if bss else 'SHT_PROGBITS', 2 if (readonly and not relro) else 3,
                                           alignment, b'' if bss else bytes(data), nobits_size=size, relocs=relocs)
         self.locals.append(Symbol(name, 0, 0, 'STT_SECTION', 'STB_LOCAL', name))
         sym = Symbol(decl.name, 0, size, 'STT_OBJECT', 'STB_LOCAL' if 'static' in decl.storage else 'STB_GLOBAL', name)

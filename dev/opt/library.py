@@ -94,7 +94,7 @@ def read_configs(dispatch):
     config_record = dispatch.ast.records['str_config']
     table_offset = config_record.member('table')[2]
     size = config_record.size
-    section = dispatch.data.sections['.rodata.str_configs']
+    section = dispatch.data.sections.get('.data.rel.ro.str_configs') or dispatch.data.sections['.rodata.str_configs']
     relocs = {r.offset: r for r in section.relocs}
     strings = dispatch.data.sections.get('.rodata.str1.1')
     out = []
@@ -130,7 +130,7 @@ def slot_target(config, slot):
 def retarget_tables(dispatch, configs, initial, slot_names):
     record = dispatch.ast.records['str_config']
     size, table_offset = record.size, record.member('table')[2]
-    section = dispatch.data.sections['.rodata.str_configs']
+    section = dispatch.data.sections.get('.data.rel.ro.str_configs') or dispatch.data.sections['.rodata.str_configs']
     relocs = {r.offset: r for r in section.relocs}
     for ci, config in enumerate(configs):
         for j, slot in enumerate(slot_names):
@@ -180,6 +180,13 @@ def profile_of(profiles, name, configs, jcc):
                 p = normalize_profile(p)
                 seen[tuple(sorted(p.items()))] = p
     return next(iter(seen.values())) if len(seen) == 1 else normalize_profile(None)
+
+
+def resolve_phase(prof, amd=False):
+    if prof['phase'] == 'auto':
+        prof = dict(prof)
+        prof['phase'] = 'auto64' if amd else 'auto32'
+    return prof
 
 
 class AllAt(dict):
@@ -311,7 +318,9 @@ def build_library(source, archive, out, defines, phases, abi, variants=None):
             copy = copy_function(fn, '%s.%s' % (config.name, name), {**rename, **local})
             if devirt:
                 devirtualize_table(copy, config, table_fields)
-            item = (unit, isa_of[unit], copy, profiles.get('%s.%s' % (config.name, unpadded(name))), jcc, group if entry else None)
+            is_amd = 'amd' in config.name.split('_')
+            prof = resolve_phase(profiles.get('%s.%s' % (config.name, unpadded(name))), amd=is_amd)
+            item = (unit, isa_of[unit], copy, prof, jcc, group if entry else None)
             (hot if entry else cold).append(item)
         report.append('%s: %d entries, %d of them padded for the JCC erratum, %d functions of theirs' % (
             config.name, len(names), sum(name.endswith(JCC) for name in names), len(copied) - len(names)))
@@ -334,26 +343,26 @@ def build_library(source, archive, out, defines, phases, abi, variants=None):
         fn = modules[unit].functions[name]
         local = {t: 'jcc.' + t for t in statics_of(modules, unit, fn)}
         todo += [(unit, t) for t in local]
-        twins.append((unit, isa_of[unit], copy_function(fn, 'jcc.' + name, local), profile_of(profiles, name, configs, True), True, None))
+        twins.append((unit, isa_of[unit], copy_function(fn, 'jcc.' + name, local), resolve_phase(profile_of(profiles, name, configs, True)), True, None))
     report.append('kernels: %d taken unpadded by the configurations, %d padded twins' % (len(taken), len(twins)))
     plain = [(unit, isa, fn) for unit, isa in units for fn in modules[unit].emitted()]
     trampolines = [x for x in plain if x[0] == 'dispatch' and x[2].name in entries]
     calls_first = sorted(trampolines, key=lambda x: slot_names.index(entries[x[2].name]))
-    first = [(unit, isa, fn, normalize_profile(None), False, 'entry points') for unit, isa, fn in calls_first]
+    first = [(unit, isa, fn, resolve_phase(normalize_profile(0)), False, 'entry points') for unit, isa, fn in calls_first]
     used, near = [], set()
     by_name = {(unit, fn.name): (unit, isa, fn) for unit, isa, fn in plain}
     for unit, isa, fn in plain:
         if fn.name not in taken:
             continue
-        used.append((unit, isa, fn, profile_of(profiles, fn.name, configs, False), False, None))
+        used.append((unit, isa, fn, resolve_phase(profile_of(profiles, fn.name, configs, False)), False, None))
         todo = list(statics_of(modules, unit, fn))
         while todo:
             x = by_name.get((unit, todo.pop(0)))
             if x is not None and x[2].name not in taken and x not in near:
                 near.add(x)
-                used.append((*x, profiles.get(x[2].name), False, None))
+                used.append((*x, resolve_phase(profiles.get(x[2].name)), False, None))
                 todo += statics_of(modules, unit, x[2])
-    rest = [(unit, isa, fn, profiles.get(fn.name), False, None) for unit, isa, fn in plain
+    rest = [(unit, isa, fn, resolve_phase(profiles.get(fn.name)), False, None) for unit, isa, fn in plain
             if fn.name not in taken and (unit, isa, fn) not in trampolines and (unit, isa, fn) not in near]
     functions = first + hot + used + twins + cold + rest
     at = {(f[0], f[2].name): f for f in functions}
@@ -429,7 +438,7 @@ def build_object(modules, functions, api, abi='sysv', variants=None):
             seen = {(base_code, tuple(base_relocs))}
             for v in vlist:
                 vname = '%s__v__%s' % (fn.name, v['name'])
-                vprof = normalize_profile(v)
+                vprof = resolve_phase(normalize_profile(v), amd='amd' in fn.name.partition('.')[0].split('_'))
                 vfn = copy_function(fn, vname, {})
                 vmf = prepare_function(vfn, isa, profile=vprof)
                 vmf, vcode, vrelocs = finish_function(vmf, jcc_align=jcc, clean_tails=clean_tails, profile=vprof)

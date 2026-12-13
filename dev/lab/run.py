@@ -77,6 +77,10 @@ def run_one_host(name, args, binary, workload, info, failed):
         bargs += ['--slots', args.slots]
     if args.selftest:
         bargs += ['--selftest']
+    if args.diverse:
+        bargs += ['--diverse']
+    if args.cold:
+        bargs += ['--cold']
     try:
         remote_dir = '/root/lab/str-bench'
         if h['ssh']:
@@ -169,6 +173,8 @@ def main():
     ap.add_argument('--smt', type=int, default=1)
     ap.add_argument('--parallel', type=int, default=1)
     ap.add_argument('--selftest', action='store_true')
+    ap.add_argument('--diverse', action='store_true', help='spread calls across 8 staggered call-sites')
+    ap.add_argument('--cold', action='store_true', help='8 call-sites + 32 KB L1I/DSB/BTB churn between calls')
     ap.add_argument('--clock', choices=('hold', 'free'), default='hold')
     ap.add_argument('--save-fleet', action='store_true', help='save compressed outputs into dev/lab/fleet/')
     ap.add_argument('--binary', type=Path, default=BUILD / 'bench')

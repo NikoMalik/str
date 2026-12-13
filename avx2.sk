@@ -303,7 +303,7 @@ fn set_scan(s: *const u8, set: *const u8, members: bool) -> usize {
 
 @inline
 fn cspn_avx2(str: *const u8, reject: *const u8) -> usize {
-    if reject[0] == 0 {
+    unlikely if reject[0] == 0 {
         return str_strlen(str)
     }
 
@@ -319,7 +319,7 @@ pub fn strcspn_avx2_flags(str: *const u8, reject: *const u8) -> usize {
 }
 
 pub fn strspn_avx2(str: *const u8, accept: *const u8) -> usize {
-    if accept[0] == 0 {
+    unlikely if accept[0] == 0 {
         return 0
     }
 

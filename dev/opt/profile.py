@@ -1,7 +1,7 @@
 import json
 
 DEFAULT = {
-    'phase': 0,
+    'phase': 'auto',
     'jcc64': False,
     'loop_align': 16,
     'kortest': 'loop',
@@ -15,7 +15,7 @@ def normalize(p):
     out = dict(DEFAULT)
     if p is None:
         return out
-    if isinstance(p, int):
+    if isinstance(p, (int, str)):
         out['phase'] = p
         return out
     for k, v in p.items():
@@ -49,13 +49,9 @@ class Profiles(dict):
 
 
 def load_profiles(source):
-    phases_path = source / 'dev/phases.json'
     profiles_path = source / 'dev/profiles.json'
     data = {}
-    if phases_path.exists():
-        for k, v in json.loads(phases_path.read_text()).items():
-            data[k] = {'phase': v} if isinstance(v, int) else dict(v)
     if profiles_path.exists():
         for k, v in json.loads(profiles_path.read_text()).items():
-            data[k] = {'phase': v} if isinstance(v, int) else dict(v)
+            data[k] = {'phase': v} if isinstance(v, (int, str)) else dict(v)
     return Profiles(data)

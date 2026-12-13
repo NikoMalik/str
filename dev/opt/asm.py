@@ -146,6 +146,149 @@ def structured(ins, isa):
     return j, target, reloc
 
 
+def _hot_chain(mf):
+    order = mf.blocks
+    idx = {b: i for i, b in enumerate(order)}
+    chain, b, seen = [], mf.entry, set()
+    while b is not None and b not in seen:
+        seen.add(b)
+        chain.append(b)
+        if not b.ins:
+            break
+        last = b.ins[-1]
+        if last.kind in ('ret', 'tail', 'trap'):
+            break
+        if last.kind == 'jmp':
+            nxt = last.ops[0].block
+            if idx[nxt] == idx[b] + 1:
+                b = nxt
+            else:
+                break
+        elif last.kind == 'jcc':
+            i = idx[b]
+            nxt = order[i + 1] if i + 1 < len(order) else None
+            yes, no = last.ops[0].block, last.ops[1].block
+            w = getattr(b, 'weights', None)
+            if w and w[0] != w[1]:
+                b = yes if w[0] > w[1] else no
+            else:
+                b = nxt
+        else:
+            i = idx[b]
+            b = order[i + 1] if i + 1 < len(order) else None
+    return set(chain)
+
+
+def _layout_items(mf, items, headers, phase, jcc_align, loop_align, jcc64):
+    short = {id(it): True for kind, it in items if kind == 'ins' and it.target is not None}
+    while True:
+        labels = {}
+        offset = 0
+        pads = {}
+        offsets = {}
+        sizes = {}
+        for n, (kind, x) in enumerate(items):
+            if kind == 'block':
+                pad = 0
+                if x is mf.entry:
+                    pad = (phase - offset) % 64
+                elif x in headers and loop_align:
+                    pad = (-offset) % loop_align
+                pads[id(x)] = pad
+                offset += pad
+                labels[x] = offset
+                continue
+            it = x
+            sz = (2 if short[id(it)] else (5 if it.kind == 'jmp' else 6)) if it.target is not None else it.size
+            pad = 0
+            if jcc_align:
+                unit = sz
+                fused = False
+                if it.j['mnemonic'] in FUSIBLE and n + 1 < len(items) and items[n + 1][0] == 'ins' and items[n + 1][1].kind == 'jcc':
+                    nxt = items[n + 1][1]
+                    unit += 2 if short[id(nxt)] else 6
+                    fused = True
+                if it.kind in ('jmp', 'jcc', 'call', 'tail', 'ret') or fused:
+                    if unit <= 32 and (offset // 32 != (offset + unit - 1) // 32 or (offset + unit) % 32 == 0):
+                        pad = (-offset) % 32
+            elif jcc64:
+                unit = sz
+                fused = False
+                if it.j['mnemonic'] in FUSIBLE and n + 1 < len(items) and items[n + 1][0] == 'ins' and items[n + 1][1].kind == 'jcc':
+                    nxt = items[n + 1][1]
+                    unit += 2 if short[id(nxt)] else 6
+                    fused = True
+                if fused or it.kind in ('jmp', 'jcc', 'call', 'tail', 'ret'):
+                    if unit <= 64 and offset // 64 != (offset + unit - 1) // 64:
+                        p = (-offset) % 64
+                        if p <= 15:
+                            pad = p
+            pads[id(it)] = pad
+            offset += pad
+            offsets[id(it)] = offset
+            sizes[id(it)] = sz
+            offset += sz
+        grown = False
+        for kind, it in items:
+            if kind == 'ins' and it.target is not None and short[id(it)]:
+                rel = labels[it.target] - (offsets[id(it)] + sizes[id(it)])
+                if not -128 <= rel <= 127:
+                    short[id(it)] = False
+                    grown = True
+        if not grown:
+            return labels, pads, short, offsets, sizes
+
+
+def _score_layout(items, hot_bs, offsets, sizes):
+    hot = []
+    cur = None
+    for kind, x in items:
+        if kind == 'block':
+            cur = x
+            continue
+        if cur in hot_bs:
+            s = offsets[id(x)]
+            hot.append((s, s + sizes[id(x)], x))
+    if not hot:
+        return 0
+    mops, brs = {}, {}
+    fused_cross = 0
+    fused_cross32 = 0
+    insn_cross = 0
+    k = 0
+    while k < len(hot):
+        s, e, it = hot[k]
+        l0, l1 = s // 64, (e - 1) // 64
+        if it.j['mnemonic'] in FUSIBLE and k + 1 < len(hot) and hot[k + 1][2].kind == 'jcc' and hot[k + 1][0] == e:
+            s2, e2, _ = hot[k + 1]
+            l2 = (e2 - 1) // 64
+            if s // 32 != (e2 - 1) // 32:
+                fused_cross32 += 1
+            if l0 != l2:
+                fused_cross += 1
+                mops[l0] = mops.get(l0, 0) + 1
+                mops[s2 // 64] = mops.get(s2 // 64, 0) + 1
+            else:
+                mops[l0] = mops.get(l0, 0) + 1
+            brs[l2] = brs.get(l2, 0) + 1
+            if l1 != l0:
+                insn_cross += 1
+            if (s2 // 64) != l2:
+                insn_cross += 1
+            k += 2
+            continue
+        mops[l0] = mops.get(l0, 0) + 1
+        if l1 != l0:
+            insn_cross += 1
+        if it.kind in ('jcc', 'jmp', 'call', 'tail', 'ret'):
+            brs[l1] = brs.get(l1, 0) + 1
+        k += 1
+    n_lines = len(set(mops) | set(brs))
+    oc_over = sum(max(0, c - 12) for c in mops.values())
+    br_over = sum(max(0, c - 2) for c in brs.values())
+    return 20 * n_lines + 12 * oc_over + (6 * br_over if n_lines > 1 else 0) + 5 * fused_cross + 3 * fused_cross32 + 2 * insn_cross
+
+
 def assemble(mf, phase=0, jcc_align=False, loop_align=16, jcc64=False):
     order = mf.blocks
     position = {b: n for n, b in enumerate(order)}
@@ -192,67 +335,30 @@ def assemble(mf, phase=0, jcc_align=False, loop_align=16, jcc64=False):
             else:
                 j, target, reloc = structured(i, mf.isa)
                 items.append(('ins', Item(j, target, reloc, i.kind, i)))
-    short = {id(it): True for kind, it in items if kind == 'ins' and it.target is not None}
     for kind, it in items:
         if kind == 'ins' and it.target is None:
             size = 32 if it.reloc and it.reloc[0] == 'branch' else None
             b, fields = encode.encode(it.j, None, size)
             it.size, it.fields = len(b), fields
-    while True:
-        labels = {}
-        offset = 0
-        pads = {}
-        for n, (kind, x) in enumerate(items):
-            if kind == 'block':
-                pad = 0
-                if x is mf.entry:
-                    pad = (phase - offset) % 64
-                elif x in headers and loop_align:
-                    pad = (-offset) % loop_align
-                pads[id(x)] = pad
-                offset += pad
-                labels[x] = offset
-                continue
-            it = x
-            if it.target is not None:
-                it.size = 2 if short[id(it)] else (5 if it.kind == 'jmp' else 6)
-            pad = 0
-            if jcc_align:
-                unit = it.size
-                fused = False
-                if it.j['mnemonic'] in FUSIBLE and n + 1 < len(items) and items[n + 1][0] == 'ins' and items[n + 1][1].kind == 'jcc':
-                    nxt = items[n + 1][1]
-                    unit += 2 if short[id(nxt)] else 6
-                    fused = True
-                if it.kind in ('jmp', 'jcc', 'call', 'tail', 'ret') or fused:
-                    if unit <= 32 and (offset // 32 != (offset + unit - 1) // 32 or (offset + unit) % 32 == 0):
-                        pad = (-offset) % 32
-            elif jcc64:
-                unit = it.size
-                fused = False
-                if it.j['mnemonic'] in FUSIBLE and n + 1 < len(items) and items[n + 1][0] == 'ins' and items[n + 1][1].kind == 'jcc':
-                    nxt = items[n + 1][1]
-                    unit += 2 if short[id(nxt)] else 6
-                    fused = True
-                if fused or it.kind in ('jmp', 'jcc', 'call', 'tail', 'ret'):
-                    if unit <= 64 and offset // 64 != (offset + unit - 1) // 64:
-                        p = (-offset) % 64
-                        if p <= 15:
-                            pad = p
-            pads[id(it)] = pad
-            offset += pad
-            it.offset = offset
-            offset += it.size
-        end = offset
-        grown = False
-        for kind, it in items:
-            if kind == 'ins' and it.target is not None and short[id(it)]:
-                rel = labels[it.target] - (it.offset + it.size)
-                if not -128 <= rel <= 127:
-                    short[id(it)] = False
-                    grown = True
-        if not grown:
-            break
+    if isinstance(phase, str):
+        candidates = (0, 32) if phase == 'auto32' else (0, 16, 32, 48)
+        hot_bs = _hot_chain(mf)
+        best = None
+        for ph in candidates:
+            lay = _layout_items(mf, items, headers, ph, jcc_align, loop_align, jcc64)
+            sc = _score_layout(items, hot_bs, lay[3], lay[4])
+            if best is None or sc < best[0]:
+                best = (sc, ph, lay)
+        chosen_phase = best[1]
+        labels, pads, short, offsets, sizes = best[2]
+    else:
+        chosen_phase = int(phase)
+        labels, pads, short, offsets, sizes = _layout_items(mf, items, headers, chosen_phase, jcc_align, loop_align, jcc64)
+    mf.chosen_phase = chosen_phase
+    for kind, it in items:
+        if kind == 'ins':
+            it.offset = offsets[id(it)]
+            it.size = sizes[id(it)]
     code = bytearray()
     relocs = []
     mf.ends = []

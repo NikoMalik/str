@@ -153,6 +153,8 @@ struct spec {
     int work;
     unsigned first, count, passes;
     int big;
+    int diverse;
+    int cold;
     int slot_kind;
     unsigned slot_off;
     unsigned slot_index;
@@ -693,150 +695,242 @@ static inline uint64_t cmp_sign(int r) {
     return (uint64_t)(r > 0) + 2u * (uint64_t)(r < 0);
 }
 
-static uint64_t replay(const struct lib *l, const uint8_t *src, uint8_t *dst, size_t first, size_t count) {
+static int use_diverse = 0;
+static int use_cold = 0;
+
+static inline __attribute__((always_inline)) uint64_t exec_one(const struct lib *l, const uint8_t *src, uint8_t *dst, const struct record *r) {
+    uint64_t s = 0;
+    const uint8_t *a = src + r->a;
+    const uint8_t *set = src + r->b;
+    uint8_t *d = dst + r->b;
+    size_t n = r->n, k = r->k, m = r->m;
+
+    switch (r->op) {
+        case OP_MEMCPY:
+            l->memcpy(d, a, n);
+            s += readback(d, n);
+            break;
+
+        case OP_MEMMOVE:
+            l->memmove(d, a, n);
+            s += readback(d, n);
+            break;
+
+        case OP_MEMMOVE_OVERLAP:
+            l->memmove(d, dst + r->a, n);
+            s += readback(d, n);
+            break;
+
+        case OP_MEMSET:
+            l->memset(d, (int)k, n);
+            s += readback(d, n);
+            break;
+
+        case OP_MEMCMP:
+            s += cmp_sign(l->memcmp(a, set, n));
+            break;
+
+        case OP_STRLEN:
+            s += l->strlen((const char *)a);
+            break;
+
+        case OP_STRCPY:
+            l->strcpy((char *)d, (const char *)a);
+            s += readback(d, n + 1);
+            break;
+
+        case OP_STRCAT:
+            d[m] = 0;
+            l->strcat((char *)d, (const char *)a);
+            s += readback(d + m, n + 1);
+            break;
+
+        case OP_STRCMP:
+            s += cmp_sign(l->strcmp((const char *)a, (const char *)set));
+            break;
+
+        case OP_STRSPN:
+            s += l->strspn((const char *)a, (const char *)set);
+            break;
+
+        case OP_STRCSPN:
+            s += l->strcspn((const char *)a, (const char *)set);
+            break;
+
+        case OP_MEMCHR:
+            s += where(l->memchr(a, (int)k, n), src);
+            break;
+
+        case OP_STRNLEN:
+            s += l->strnlen((const char *)a, k);
+            break;
+
+        case OP_STRSTR:
+            s += where(l->strstr((const char *)a, (const char *)set), src);
+            break;
+
+        case OP_MEMMEM:
+            s += where(l->memmem(a, n, set, k), src);
+            break;
+
+        case OP_STRPBRK:
+            s += where(l->strpbrk((const char *)a, (const char *)set), src);
+            break;
+
+        case OP_STRLCPY:
+            s += l->strlcpy((char *)d, (const char *)a, k);
+            s += readback(d, k ? min_size(n + 1, k) : 0);
+            break;
+
+        case OP_MEMPCPY:
+            s += where(l->mempcpy(d, a, n), dst);
+            s += readback(d, n);
+            break;
+
+        case OP_STRLCAT:
+            d[m] = 0;
+            s += l->strlcat((char *)d, (const char *)a, k);
+            s += readback(d, min_size(k, m + n + 1));
+            break;
+
+        case OP_STRNCAT:
+            d[m] = 0;
+            l->strncat((char *)d, (const char *)a, k);
+            s += readback(d + m, min_size(n, k) + 1);
+            break;
+
+        case OP_STRSEP: {
+            uint8_t *w = dst + r->a;
+            char *p = (char *)w;
+            w[n] = ',';
+            s += where(l->strsep(&p, (const char *)set), dst);
+            s += readback(w, n + 1);
+            break;
+        }
+
+        case OP_STRTOK: {
+            uint8_t *w = dst + r->a;
+            w[n] = ',';
+            s += where(l->strtok((char *)w, (const char *)set), dst);
+            s += readback(w, n + 1);
+            break;
+        }
+
+        case OP_STRTOK_R: {
+            uint8_t *w = dst + r->a;
+            char *save = 0;
+            w[n] = ',';
+            s += where(l->strtok_r((char *)w, (const char *)set, &save), dst);
+            s += readback(w, n + 1);
+            break;
+        }
+
+        case OP_BCMP:
+            s += l->bcmp(a, set, n) != 0;
+            break;
+
+        case OP_BZERO:
+            l->bzero(d, n);
+            s += readback(d, n);
+            break;
+
+        default:
+            l->bcopy(a, d, n);
+            s += readback(d, n);
+            break;
+    }
+
+    return s;
+}
+
+/* 8 distinct call-site wrappers at staggered mod-64 / mod-4096 offsets to
+ * break single-callsite BTB/TAGE aliasing with bench.c. */
+#define DEF_SITE(ID, PAD) \
+    static __attribute__((noinline, aligned(64))) uint64_t call_site_##ID( \
+        const struct lib *l, const uint8_t *src, uint8_t *dst, const struct record *r) { \
+        __asm__ volatile(".nops " #PAD); \
+        return exec_one(l, src, dst, r); \
+    }
+
+DEF_SITE(0, 1)
+DEF_SITE(1, 9)
+DEF_SITE(2, 17)
+DEF_SITE(3, 25)
+DEF_SITE(4, 33)
+DEF_SITE(5, 41)
+DEF_SITE(6, 49)
+DEF_SITE(7, 57)
+
+/* 256 branchy ~128B blocks (~32 KB total .text, 1024 conditional branches) to
+ * simulate real application L1I / Op-Cache (DSB) / BTB pressure between calls. */
+#define CHURN_1(NAME, VAL)                                                                  \
+    static __attribute__((noinline, aligned(64))) uint64_t churn_##NAME(uint64_t x) {       \
+        uint64_t a = x ^ (0x9e3779b97f4a7c15ULL * (uint64_t)((VAL) + 1));                   \
+        { if (a & 1) a = (a >> 1) ^ 0xbf58476d1ce4e5b9ULL; else a += 0x94d049bb133111ebULL; } \
+        { if (a & 4) a ^= (a << 13); else a ^= (a >> 7); }                                  \
+        { if (a & 16) a *= 0x517cc1b727220a95ULL; else a += (a >> 17); }                    \
+        { if (a & 64) a ^= (a << 5); else a -= 0x2545f4914f6cdd1dULL; }                     \
+        __asm__ volatile("" : "+r"(a));                                                     \
+        return a;                                                                           \
+    }
+#define CHURN_ROW(H) \
+    CHURN_1(H##0, 0x##H##0) CHURN_1(H##1, 0x##H##1) CHURN_1(H##2, 0x##H##2) CHURN_1(H##3, 0x##H##3) \
+    CHURN_1(H##4, 0x##H##4) CHURN_1(H##5, 0x##H##5) CHURN_1(H##6, 0x##H##6) CHURN_1(H##7, 0x##H##7) \
+    CHURN_1(H##8, 0x##H##8) CHURN_1(H##9, 0x##H##9) CHURN_1(H##a, 0x##H##a) CHURN_1(H##b, 0x##H##b) \
+    CHURN_1(H##c, 0x##H##c) CHURN_1(H##d, 0x##H##d) CHURN_1(H##e, 0x##H##e) CHURN_1(H##f, 0x##H##f)
+
+CHURN_ROW(0) CHURN_ROW(1) CHURN_ROW(2) CHURN_ROW(3)
+CHURN_ROW(4) CHURN_ROW(5) CHURN_ROW(6) CHURN_ROW(7)
+CHURN_ROW(8) CHURN_ROW(9) CHURN_ROW(a) CHURN_ROW(b)
+CHURN_ROW(c) CHURN_ROW(d) CHURN_ROW(e) CHURN_ROW(f)
+
+#define CROW_PTRS(H) \
+    churn_##H##0, churn_##H##1, churn_##H##2, churn_##H##3, \
+    churn_##H##4, churn_##H##5, churn_##H##6, churn_##H##7, \
+    churn_##H##8, churn_##H##9, churn_##H##a, churn_##H##b, \
+    churn_##H##c, churn_##H##d, churn_##H##e, churn_##H##f
+
+static uint64_t (*const churn_fns[256])(uint64_t) = {
+    CROW_PTRS(0), CROW_PTRS(1), CROW_PTRS(2), CROW_PTRS(3),
+    CROW_PTRS(4), CROW_PTRS(5), CROW_PTRS(6), CROW_PTRS(7),
+    CROW_PTRS(8), CROW_PTRS(9), CROW_PTRS(a), CROW_PTRS(b),
+    CROW_PTRS(c), CROW_PTRS(d), CROW_PTRS(e), CROW_PTRS(f),
+};
+
+static __attribute__((noinline)) uint64_t icache_churn(uint64_t x) {
+    for (int step = 0; step < 12; step++) {
+        x = churn_fns[x & 255](x);
+    }
+
+    return x;
+}
+
+static uint64_t replay(const struct lib *l, const uint8_t *src, uint8_t *dst, size_t first, size_t count, int diverse, int cold) {
     const struct record *trace = wl.trace + first;
     uint64_t s = 0;
 
+    if (!diverse && !cold) {
+        for (size_t i = 0; i < count; i++) {
+            s += exec_one(l, src, dst, &trace[i]);
+        }
+
+        return s;
+    }
+
     for (size_t i = 0; i < count; i++) {
-        const struct record *r = &trace[i];
-        const uint8_t *a = src + r->a;
-        const uint8_t *set = src + r->b;
-        uint8_t *d = dst + r->b;
-        size_t n = r->n, k = r->k, m = r->m;
+        switch ((i * 5 + (i >> 3)) & 7) {
+            case 0: s += call_site_0(l, src, dst, &trace[i]); break;
+            case 1: s += call_site_1(l, src, dst, &trace[i]); break;
+            case 2: s += call_site_2(l, src, dst, &trace[i]); break;
+            case 3: s += call_site_3(l, src, dst, &trace[i]); break;
+            case 4: s += call_site_4(l, src, dst, &trace[i]); break;
+            case 5: s += call_site_5(l, src, dst, &trace[i]); break;
+            case 6: s += call_site_6(l, src, dst, &trace[i]); break;
+            default: s += call_site_7(l, src, dst, &trace[i]); break;
+        }
 
-        switch (r->op) {
-            case OP_MEMCPY:
-                l->memcpy(d, a, n);
-                s += readback(d, n);
-                break;
-
-            case OP_MEMMOVE:
-                l->memmove(d, a, n);
-                s += readback(d, n);
-                break;
-
-            case OP_MEMMOVE_OVERLAP:
-                l->memmove(d, dst + r->a, n);
-                s += readback(d, n);
-                break;
-
-            case OP_MEMSET:
-                l->memset(d, (int)k, n);
-                s += readback(d, n);
-                break;
-
-            case OP_MEMCMP:
-                s += cmp_sign(l->memcmp(a, set, n));
-                break;
-
-            case OP_STRLEN:
-                s += l->strlen((const char *)a);
-                break;
-
-            case OP_STRCPY:
-                l->strcpy((char *)d, (const char *)a);
-                s += readback(d, n + 1);
-                break;
-
-            case OP_STRCAT:
-                d[m] = 0;
-                l->strcat((char *)d, (const char *)a);
-                s += readback(d + m, n + 1);
-                break;
-
-            case OP_STRCMP:
-                s += cmp_sign(l->strcmp((const char *)a, (const char *)set));
-                break;
-
-            case OP_STRSPN:
-                s += l->strspn((const char *)a, (const char *)set);
-                break;
-
-            case OP_STRCSPN:
-                s += l->strcspn((const char *)a, (const char *)set);
-                break;
-
-            case OP_MEMCHR:
-                s += where(l->memchr(a, (int)k, n), src);
-                break;
-
-            case OP_STRNLEN:
-                s += l->strnlen((const char *)a, k);
-                break;
-
-            case OP_STRSTR:
-                s += where(l->strstr((const char *)a, (const char *)set), src);
-                break;
-
-            case OP_MEMMEM:
-                s += where(l->memmem(a, n, set, k), src);
-                break;
-
-            case OP_STRPBRK:
-                s += where(l->strpbrk((const char *)a, (const char *)set), src);
-                break;
-
-            case OP_STRLCPY:
-                s += l->strlcpy((char *)d, (const char *)a, k);
-                s += readback(d, k ? min_size(n + 1, k) : 0);
-                break;
-
-            case OP_MEMPCPY:
-                s += where(l->mempcpy(d, a, n), dst);
-                s += readback(d, n);
-                break;
-
-            case OP_STRLCAT:
-                d[m] = 0;
-                s += l->strlcat((char *)d, (const char *)a, k);
-                s += readback(d, min_size(k, m + n + 1));
-                break;
-
-            case OP_STRNCAT:
-                d[m] = 0;
-                l->strncat((char *)d, (const char *)a, k);
-                s += readback(d + m, min_size(n, k) + 1);
-                break;
-
-            case OP_STRSEP: {
-                uint8_t *w = dst + r->a;
-                char *p = (char *)w;
-                w[n] = ',';
-                s += where(l->strsep(&p, (const char *)set), dst);
-                s += readback(w, n + 1);
-                break;
-            }
-
-            case OP_STRTOK: {
-                uint8_t *w = dst + r->a;
-                w[n] = ',';
-                s += where(l->strtok((char *)w, (const char *)set), dst);
-                s += readback(w, n + 1);
-                break;
-            }
-
-            case OP_STRTOK_R: {
-                uint8_t *w = dst + r->a;
-                char *save = 0;
-                w[n] = ',';
-                s += where(l->strtok_r((char *)w, (const char *)set, &save), dst);
-                s += readback(w, n + 1);
-                break;
-            }
-
-            case OP_BCMP:
-                s += l->bcmp(a, set, n) != 0;
-                break;
-
-            case OP_BZERO:
-                l->bzero(d, n);
-                s += readback(d, n);
-                break;
-
-            default:
-                l->bcopy(a, d, n);
-                s += readback(d, n);
-                break;
+        if (cold && (i & 7) == 7) {
+            s ^= icache_churn(s ^ (uint64_t)i);
         }
     }
 
@@ -897,7 +991,7 @@ static uint64_t trace_run_arm(struct trace_mem *m, const struct spec *s, unsigne
     uint64_t started = now_ns();
 
     for (unsigned i = 0; i < passes; i++) {
-        acc += replay(lib, m->src, m->dst, s->first, count);
+        acc += replay(lib, m->src, m->dst, s->first, count, s->diverse || use_diverse, s->cold || use_cold);
     }
 
     uint64_t took = now_ns() - started;
@@ -1321,7 +1415,7 @@ static uint64_t reach(const struct spec *s) {
     }
 
     memcpy(dst, wl.dst_image, wl.dst_len);
-    sink = sink + replay(ours, wl.src, dst, s->first, s->count ? s->count : wl.calls);
+    sink = sink + replay(ours, wl.src, dst, s->first, s->count ? s->count : wl.calls, 0, 0);
     munmap(dst, wl.dst_len);
     str_dispatch();
     return reach_count;
@@ -1453,7 +1547,7 @@ static void bg_run(int kind, const struct spec *a, const struct spec *b, _Atomic
             chunk = 4096;
         }
 
-        acc += replay(lib, src, dst, first + pos, chunk);
+        acc += replay(lib, src, dst, first + pos, chunk, 0, 0);
         pos += chunk;
 
         if (pos >= count) {
@@ -2373,7 +2467,7 @@ static uint64_t trace_digest(const struct spec *s) {
     trace_mem_reset(&tm, s->big);
     str_dispatch();
     apply(s);
-    uint64_t h = replay(s->lib ? s->lib : ours, tm.src, tm.dst, s->first, s->count ? s->count : wl.records);
+    uint64_t h = replay(s->lib ? s->lib : ours, tm.src, tm.dst, s->first, s->count ? s->count : wl.records, 0, 0);
 
     for (size_t i = 0; i < wl.dst_len; i += 64) {
         h = h * 1000003 + tm.dst[i];
@@ -2805,6 +2899,7 @@ static void phase_tune(unsigned host, char **only, int nonly) {
     if (ntasks > 0) {
         run_parallel_phase(ntasks, run_slot_task, tasks, BG_TRACE, &base, 0);
     }
+
     (void)host;
 }
 
@@ -3121,12 +3216,14 @@ static void run_accept_one(void *ctx, int idx) {
     busy_report(t->name, &before);
 }
 
-static void accept_segment(const char *name, const struct segment *seg, int bg_mix) {
+static void accept_segment_mode(const char *name, const struct segment *seg, int bg_mix, int diverse, int cold) {
     struct accept_task task;
     memset(&task, 0, sizeof task);
     task.name = name;
     task.a.work = WORK_TRACE;
     task.a.lib = ours;
+    task.a.diverse = diverse;
+    task.a.cold = cold;
 
     if (seg) {
         task.a.first = seg->first;
@@ -3149,6 +3246,20 @@ static void accept_segment(const char *name, const struct segment *seg, int bg_m
     use_parallel = 0;
     run_parallel_phase(1, run_accept_one, &task, BG_ACCEPT, bg_mix ? &bg_a : &task.a, bg_mix ? &bg_b : &task.b);
     use_parallel = saved_parallel;
+}
+
+static void accept_segment(const char *name, const struct segment *seg, int bg_mix) {
+    accept_segment_mode(name, seg, bg_mix, 0, 0);
+}
+
+static void phase_accept_cold(void) {
+    accept_segment_mode("cut.diverse", 0, 0, 1, 0);
+    accept_segment_mode("cut.cold", 0, 0, 1, 1);
+    const struct segment *real = segment_of("real");
+
+    if (real) {
+        accept_segment_mode("real.cold", real, 0, 1, 1);
+    }
 }
 
 static void phase_accept(void) {
@@ -3675,7 +3786,7 @@ int main(int argc, char **argv) {
     const char *path = "workload.bin";
     char *only[64];
     int nonly = 0;
-    int do_list = 0, do_validate = 0, do_trace = 0, do_grid = 0, do_accept = 0, do_accept_prims = 0, do_diagnose = 0, do_aa = 0, do_tune = 0, probe = 0;
+    int do_list = 0, do_validate = 0, do_trace = 0, do_grid = 0, do_accept = 0, do_accept_prims = 0, do_accept_cold = 0, do_diagnose = 0, do_aa = 0, do_tune = 0, probe = 0;
 
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -3717,6 +3828,13 @@ int main(int argc, char **argv) {
             do_accept = 1;
         } else if (!strcmp(arg, "--accept-prims")) {
             do_accept_prims = 1;
+        } else if (!strcmp(arg, "--accept-cold")) {
+            do_accept_cold = 1;
+        } else if (!strcmp(arg, "--diverse")) {
+            use_diverse = 1;
+        } else if (!strcmp(arg, "--cold")) {
+            use_diverse = 1;
+            use_cold = 1;
         } else if (!strcmp(arg, "--diagnose")) {
             do_diagnose = 1;
         } else if (!strcmp(arg, "--tune")) {
@@ -3742,7 +3860,7 @@ int main(int argc, char **argv) {
     str_dispatch();
     unsigned host = host_facts();
 
-    if (!do_list && !do_validate && !do_trace && !do_grid && !do_accept && !do_accept_prims && !do_diagnose && !do_aa && !do_tune && !probe) {
+    if (!do_list && !do_validate && !do_trace && !do_grid && !do_accept && !do_accept_prims && !do_accept_cold && !do_diagnose && !do_aa && !do_tune && !probe) {
         do_validate = do_trace = do_grid = do_accept = 1;
     }
 
@@ -3788,6 +3906,10 @@ int main(int argc, char **argv) {
 
     if (do_accept_prims) {
         phase_accept_prims(only, nonly);
+    }
+
+    if (do_accept_cold) {
+        phase_accept_cold();
     }
 
     if (do_diagnose) {

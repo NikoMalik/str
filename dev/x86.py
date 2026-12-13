@@ -303,7 +303,7 @@ for pfx, m in (('', 'vorps'), ('66', 'vorpd')):
     v(1, 0x56, pfx, '*', m, ['Vx', 'Hx', 'Wx'], 'acc=W,R,R')
 v(1, 0x6f, '66', '*', 'vmovdqa', ['Vx', 'Wx'], 'acc=W,R', evex='no')
 v(1, 0x7f, '66', '*', 'vmovdqa', ['Wx', 'Vx'], 'acc=W,R', evex='no')
-v(1, 0xe7, '66', '*', 'vmovntdq', ['Wx', 'Vx'], 'acc=W,R', evex='no')
+v(1, 0xe7, '66', 0, 'vmovntdq', ['Wx', 'Vx'], 'acc=W,R')
 v(1, 0x2b, '', '*', 'vmovntps', ['Wx', 'Vx'], 'acc=W,R', evex='no')
 v(1, 0x2b, '66', '*', 'vmovntpd', ['Wx', 'Vx'], 'acc=W,R', evex='no')
 v(1, 0x6f, 'f3', '*', 'vmovdqu', ['Vx', 'Wx'], 'acc=W,R', evex='no')

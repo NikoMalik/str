@@ -1227,7 +1227,7 @@ pub fn fill_probe_avx2(d: *u8, c: i32, n: usize) -> *void {
 pub fn memset_avx2(dst: *void, c: i32, n: usize) -> *void {
     let d: *u8 = dst
 
-    if n < 32 {
+    if n <= 32 {
         fill_small(d, c, n)
         return dst
     }
@@ -1677,10 +1677,8 @@ fn copy_mask16(d: *u8, s: *const u8, v: v16, m: u32) {
 
     likely if m & 0xffu32 {
         if m & 7u32 {
-            if !(m & 1u32) {
-                store(d, u16(v.low32()))
-            }
-
+            d[0] = u8(v.low32())
+            d[len >> 1] = s[len >> 1]
             d[len] = 0
         } else {
             let t = u32.load(s + len - 3)
@@ -1753,10 +1751,8 @@ fn copy_mask32(d: *u8, s: *const u8, v: v16, m: u32) {
     likely if m & 0xffffu32 {
         likely if m & 0xffu32 {
             if m & 7u32 {
-                if !(m & 1u32) {
-                    store(d, u16(v.low32()))
-                }
-
+                d[0] = u8(v.low32())
+                d[len >> 1] = s[len >> 1]
                 d[len] = 0
             } else {
                 let t = u32.load(s + len - 3)

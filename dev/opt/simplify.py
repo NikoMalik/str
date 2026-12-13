@@ -9,19 +9,32 @@ def removable(op):
 
 
 def dead_code(fn):
-    changed = False
-    work = [op for b in fn.blocks for op in b.ops]
+    live = set()
+    work = []
+    for b in fn.blocks:
+        if b.term is not None:
+            live.add(b.term)
+            work.append(b.term)
+        for op in b.ops:
+            if not removable(op):
+                live.add(op)
+                work.append(op)
     while work:
         op = work.pop()
-        if op.block is None or any(r.uses for r in op.results):
-            continue
-        if removable(op):
-            args = [a.op for a in op.args]
-            op.detach()
-            op.block.remove(op)
-            work.extend(a for a in args if a.block is not None)
-            changed = True
-    return changed
+        for a in op.args:
+            d = a.op
+            if d.block is not None and d not in live:
+                live.add(d)
+                work.append(d)
+    dead = [op for b in fn.blocks for op in b.ops if op not in live]
+    if not dead:
+        return False
+    for op in dead:
+        op.detach()
+    for b in fn.blocks:
+        if any(op not in live for op in b.ops):
+            b.ops = [op for op in b.ops if op in live]
+    return True
 
 
 def fold_int(kind, a, b, ty):

@@ -4,9 +4,11 @@ from pathlib import Path
 
 from . import mir
 from .codegen import compile_function, prepare_function, finish_function
+from .cvp import SIGNED, bound
 from .elfout import write_archive, write_object
+from .facts import Facts
 from .frame import always_cleans_ymm
-from .ir import Function
+from .ir import Dominators, Function, INVERT
 from .module import Module
 from .objmodel import Object, Reloc, Section, Symbol
 from .pipeline import cleanup, optimize
@@ -209,7 +211,7 @@ def compile_library(source, archive, out=None, defines=None, phases=None, abi='s
 
 def devirtualize_table(fn, config, table_fields):
     scalar_at = {}
-    uniform_arr_at = {}
+    arr_at = {}
     for fname, fty, foff in table_fields:
         cnt = fty.size // 8
         if cnt == 1:
@@ -218,48 +220,79 @@ def devirtualize_table(fn, config, table_fields):
             elif fname in config.values:
                 scalar_at[foff] = ('const', config.values[fname])
         else:
-            targets = [slot_target(config, '%s[%d]' % (fname, i)) for i in range(cnt) if '%s[%d]' % (fname, i) in config.slots]
-            if targets and len(set(targets)) == 1:
-                uniform_arr_at[foff] = targets[0]
+            arr_at[foff] = (fname, cnt)
 
     def table_offset(v):
         op = v.op
         if op.kind == 'sym' and op.attrs['name'] == 'str_table':
-            return 0, False
+            return 0, None
         if op.kind == 'ptradd':
             p, off = op.args
             if p.op.kind == 'sym' and p.op.attrs['name'] == 'str_table':
                 if off.const is not None:
-                    return off.const, False
+                    return off.const, None
                 if off.op.kind == 'add' and off.op.args[1].const is not None:
-                    return off.op.args[1].const, True
+                    return off.op.args[1].const, off.op.args[0]
             if p.op.kind == 'ptradd' and p.op.args[0].op.kind == 'sym' and p.op.args[0].op.attrs['name'] == 'str_table' \
                     and p.op.args[1].const is not None:
-                return p.op.args[1].const, True
-        return None, False
+                return p.op.args[1].const, off
+        return None, None
 
+    dom = Dominators(fn)
+    preds = fn.preds()
     changed = False
-    for b in fn.blocks:
+    stack = [(fn.entry, {})]
+    while stack:
+        b, assume = stack.pop()
+        facts = None
         for op in list(b.ops):
             if op.kind != 'load' or op.attrs.get('volatile'):
                 continue
-            off, indexed = table_offset(op.args[0])
+            off, byte_idx = table_offset(op.args[0])
             if off is None:
                 continue
             repl = None
-            if not indexed and off in scalar_at:
+            if byte_idx is None and off in scalar_at:
                 kind, target = scalar_at[off]
                 if kind == 'sym' and op.ty.kind == 'p':
                     repl = fn.sym(target)
                 elif kind == 'const' and op.ty.kind == 'i':
                     repl = fn.const(op.ty, target)
-            elif indexed and off in uniform_arr_at and op.ty.kind == 'p':
-                repl = fn.sym(uniform_arr_at[off])
+            elif byte_idx is not None and off in arr_at and op.ty.kind == 'p':
+                fname, cnt = arr_at[off]
+                if facts is None:
+                    facts = Facts(fn, assume)
+                lo_b, hi_b = facts.range(byte_idx)
+                lo_i, hi_i = max(0, lo_b // 8), min(cnt - 1, hi_b // 8)
+                targets = {slot_target(config, '%s[%d]' % (fname, i))
+                           for i in range(lo_i, hi_i + 1) if '%s[%d]' % (fname, i) in config.slots}
+                if len(targets) == 1:
+                    repl = fn.sym(next(iter(targets)))
             if repl is not None:
                 fn.replace_all_uses(op.result, repl)
                 op.detach()
                 b.remove(op)
                 changed = True
+        for child in dom.children[b]:
+            extra = assume
+            if preds[child] == [b] and b.term.kind == 'br' and b.term.args[0].op.kind == 'icmp':
+                cmp = b.term.args[0].op
+                x, c = cmp.args
+                if c.const is not None and x.ty.kind in ('i', 'p'):
+                    if facts is None:
+                        facts = Facts(fn, assume)
+                    pred = cmp.attrs['pred']
+                    if child is b.term.targets[1]:
+                        pred = INVERT[pred]
+                    if pred in SIGNED:
+                        _, hi = facts.range(x)
+                        pred = SIGNED[pred] if hi < 1 << (x.ty.bits - 1) and c.const < 1 << (x.ty.bits - 1) else None
+                    interval = bound(pred, c.const, x.ty.bits) if pred else None
+                    if interval is not None:
+                        extra = dict(assume)
+                        old = extra.get(x, (0, x.ty.mask))
+                        extra[x] = (max(old[0], interval[0]), min(old[1], interval[1]))
+            stack.append((child, extra))
     if changed:
         cleanup(fn)
         dead_code(fn)

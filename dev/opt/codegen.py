@@ -1,7 +1,7 @@
 from .asm import assemble, order_blocks
 from .frame import frame, stack_changes, vzeroupper
 from .isel import select
-from .mir import GPR, Label, Reg, Imm, Mem, FLAGS, FLAG_WRITERS
+from .mir import GPR, VEC, Label, Reg, Imm, Mem, FLAGS, FLAG_WRITERS
 from .profile import normalize as normalize_profile
 from .regalloc import allocate, dead_code, liveness
 
@@ -42,6 +42,70 @@ def peephole(mf, inc_dec=True):
                     cf_live = False
                 if not cf_live:
                     live = False
+
+
+def redundant_zeros(mf):
+    preds = {b: [] for b in mf.blocks}
+    for b in mf.blocks:
+        for s in b.succs:
+            if s in preds:
+                preds[s].append(b)
+    def_count = {}
+    pure_zero = set(VEC)
+    has_call = False
+    for b in mf.blocks:
+        for i in b.ins:
+            if i.kind == 'call':
+                has_call = True
+            is_vzero = i.kind == 'zero' and i.op in ('pxor', 'vpxor') and i.ops and isinstance(i.ops[0], Reg) and i.ops[0].r in VEC
+            for r in i.defs():
+                if r in VEC:
+                    def_count[r] = def_count.get(r, 0) + 1
+                    if not is_vzero:
+                        pure_zero.discard(r)
+    zeros_out = {b: set(VEC) for b in mf.blocks}
+    zeros_out[mf.entry] = set()
+    changed = True
+    while changed:
+        changed = False
+        for b in mf.blocks:
+            cur = set() if b is mf.entry or not preds[b] else set.intersection(*(zeros_out[p] for p in preds[b]))
+            for i in b.ins:
+                if i.kind == 'call':
+                    cur.clear()
+                elif i.kind == 'zero' and i.op in ('pxor', 'vpxor') and i.ops and isinstance(i.ops[0], Reg) and i.ops[0].r in VEC:
+                    cur.add(i.ops[0].r)
+                else:
+                    cur.difference_update(i.defs())
+            if cur != zeros_out[b]:
+                zeros_out[b] = cur
+                changed = True
+    rename = {}
+    for b in mf.blocks:
+        cur = set() if b is mf.entry or not preds[b] else set.intersection(*(zeros_out[p] for p in preds[b]))
+        kept = []
+        for i in b.ins:
+            if i.kind == 'call':
+                cur.clear()
+                kept.append(i)
+            elif i.kind == 'zero' and i.op in ('pxor', 'vpxor') and i.ops and isinstance(i.ops[0], Reg) and i.ops[0].r in VEC:
+                d = rename.get(i.ops[0].r, i.ops[0].r)
+                if d in cur:
+                    continue
+                z_cands = [z for z in sorted(cur) if z in pure_zero] if not has_call and def_count.get(d, 0) == 1 else []
+                if z_cands:
+                    rename[d] = z_cands[0]
+                    continue
+                cur.add(d)
+                kept.append(i)
+            else:
+                cur.difference_update(i.defs())
+                kept.append(i)
+        b.ins = kept
+    if rename:
+        for b in mf.blocks:
+            for i in b.ins:
+                i.ops = [Reg(rename[o.r], o.bits) if isinstance(o, Reg) and o.r in rename else o for o in i.ops]
 
 
 def redundant_copies(mf):
@@ -231,6 +295,7 @@ def prepare_function(fn, isa, profile=None):
     dead_code(mf)
     hoist_latch_copies(mf)
     thread_jumps(mf)
+    redundant_zeros(mf)
     redundant_copies(mf)
     peephole(mf, inc_dec=p['inc_dec'])
     frame(mf)

@@ -865,6 +865,42 @@ pub fn copy_no_loop_evex(d: *u8, s: *const u8, n: usize) -> *void {
     return copy_forward_body(d, s, n)
 }
 
+pub fn copy_no_nt_evex(d: *u8, s: *const u8, n: usize) -> *void {
+    let h0 = v32.load(s)
+    let h1 = v32.load(s + 32)
+    let t0 = v32.load(s + n - 128)
+    let t1 = v32.load(s + n - 96)
+    let t2 = v32.load(s + n - 64)
+    let t3 = v32.load(s + n - 32)
+    let skew = 64 - (usize(d) & 63)
+    var dp = d + skew
+    let end = d + n - 128
+    var sp = s + skew
+
+    @unroll(1)
+    while dp < end {
+        let x0 = v32.load(sp)
+        let x1 = v32.load(sp + 32)
+        let x2 = v32.load(sp + 64)
+        let x3 = v32.load(sp + 96)
+        stream(dp, x0)
+        stream(dp + 32, x1)
+        stream(dp + 64, x2)
+        stream(dp + 96, x3)
+        dp += 128
+        sp += 128
+    }
+
+    sfence()
+    store(end, t0)
+    store(end + 32, t1)
+    store(end + 64, t2)
+    store(end + 96, t3)
+    store(d, h0)
+    store(d + 32, h1)
+    return pin(d)
+}
+
 pub fn copy_of_loop_evex(d: *u8, s: *const u8, n: usize) -> *void {
     return copy_forward_body(d, s, n)
 }
@@ -954,10 +990,33 @@ pub fn fill_loop_evex(d: *u8, c: i32, n: usize) -> *void {
     return fill_loop_v(d, v32.splat(i8(c)), n)
 }
 
+pub fn fill_nt_evex(d: *u8, c: i32, n: usize) -> *void {
+    let v = v32.splat(i8(c))
+    let end = d + n - 128
+    var p: *u8 = align_down(d, 32) + 32
+    store(d, v)
+
+    @unroll(1)
+    while p < end {
+        stream(p, v)
+        stream(p + 32, v)
+        stream(p + 64, v)
+        stream(p + 96, v)
+        p += 128
+    }
+
+    sfence()
+    store(end, v)
+    store(end + 32, v)
+    store(end + 64, v)
+    store(end + 96, v)
+    return pin(d)
+}
+
 pub fn memset_evex(dst: *void, c: i32, n: usize) -> *void {
     let d: *u8 = dst
 
-    if n < 32 {
+    if n <= 32 {
         fill_small(d, c, n)
         return dst
     }

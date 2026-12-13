@@ -142,6 +142,9 @@ extern fn memmove_evex512(*void, *const void, usize) -> *void
 extern fn memset_evex512(*void, i32, usize) -> *void
 extern fn memcmp_evex512(*const void, *const void, usize) -> i32
 extern fn strlen_evex512(*const u8) -> usize
+extern fn strcpy_evex512(*u8, *const u8) -> *u8
+extern fn strcat_evex512(*u8, *const u8) -> *u8
+extern fn strcmp_evex512(*const u8, *const u8) -> i32
 extern fn memchr_evex512(*const void, i32, usize) -> *void
 extern fn strnlen_evex512(*const u8, usize) -> usize
 extern fn strnlen_large_evex512(s: *const u8, from: *const u8, n: usize) -> usize
@@ -162,10 +165,12 @@ extern fn strcpy_long_evex512(d: *u8, s: *const u8, a: *const u8) -> *void
 @kernel(copy_no, 8..63) extern fn copy_no_probe_avx2(d: *u8, s: *const u8, n: usize) -> *void
 @kernel(copy_no, 8..63) extern fn copy_no_rep_align(d: *u8, s: *const u8, n: usize) -> *void
 @kernel(copy_no, 8..63) extern fn copy_no_loop_evex(d: *u8, s: *const u8, n: usize) -> *void
+@kernel(copy_no, 8..63) extern fn copy_no_nt_evex(d: *u8, s: *const u8, n: usize) -> *void
 @kernel(copy_no, 6..6) extern fn copy_no_128_evex512(d: *u8, s: *const u8, n: usize) -> *void
 @kernel(copy_no, 7..7) extern fn copy_no_256_evex512(d: *u8, s: *const u8, n: usize) -> *void
 @kernel(copy_no, 8..8) extern fn copy_no_512_evex512(d: *u8, s: *const u8, n: usize) -> *void
 @kernel(copy_no, 9..63) extern fn copy_no_loop_evex512(d: *u8, s: *const u8, n: usize) -> *void
+@kernel(copy_no, 8..63) extern fn copy_no_nt_evex512(d: *u8, s: *const u8, n: usize) -> *void
 
 @kernel(copy_of, 6..6) extern fn copy_of_128_sse2(d: *u8, s: *const u8, n: usize) -> *void
 @kernel(copy_of, 7..63) extern fn copy_of_loop_sse2(d: *u8, s: *const u8, n: usize) -> *void
@@ -201,8 +206,10 @@ extern fn strcpy_long_evex512(d: *u8, s: *const u8, a: *const u8) -> *void
 @kernel(fill, 8..63) extern fn fill_nt_avx2(d: *u8, c: i32, n: usize) -> *void
 @kernel(fill, 8..63) extern fn fill_probe_avx2(d: *u8, c: i32, n: usize) -> *void
 @kernel(fill, 7..63) extern fn fill_loop_evex(d: *u8, c: i32, n: usize) -> *void
+@kernel(fill, 8..63) extern fn fill_nt_evex(d: *u8, c: i32, n: usize) -> *void
 @kernel(fill, 7..7) extern fn fill_256_evex512(d: *u8, c: i32, n: usize) -> *void
 @kernel(fill, 8..63) extern fn fill_loop_evex512(d: *u8, c: i32, n: usize) -> *void
+@kernel(fill, 8..63) extern fn fill_nt_evex512(d: *u8, c: i32, n: usize) -> *void
 
 @kernel(cmp, 7..63) extern fn cmp_loop_sse2(a: *const u8, b: *const u8, n: usize) -> i32
 @kernel(cmp, 7..63) extern fn cmp_loop_avx2(a: *const u8, b: *const u8, n: usize) -> i32
@@ -285,7 +292,7 @@ fn overlap_forth(d: *const void, s: *const void, n: usize) -> bool {
 @inline
 fn copy_small(d: *u8, s: *const u8, n: usize) {
     if n >= 8 {
-        if n >= 16 {
+        likely if n >= 16 {
             let x = v16.load(s)
             let y = v16.load(s + n - 16)
             store(d, x)
@@ -325,24 +332,25 @@ fn copy_33_64(d: *u8, s: *const u8, n: usize) {
 
 @inline
 fn fill_small(d: *u8, c: i32, n: usize) {
-    likely if n >= 16 {
-        let v = v16.splat(i8(c))
-        store(d, v)
-        store(d + n - 16, v)
-    } else if n >= 8 {
-        let w = u64(u8(c)) * 0x0101_0101_0101_0101u64
-        store(d, w)
-        store(d + n - 8, w)
+    if n >= 8 {
+        likely if n >= 16 {
+            let v = v16.splat(i8(c))
+            store(d, v)
+            store(d + n - 16, v)
+        } else {
+            let w = u64(u8(c)) * 0x0101_0101_0101_0101u64
+            store(d, w)
+            store(d + n - 8, w)
+        }
     } else if n >= 4 {
         let w = u32(u8(c)) * 0x0101_0101u32
         store(d, w)
         store(d + n - 4, w)
-    } else if n >= 2 {
-        let w = u16(u32(u8(c)) * 0x0101u32)
-        store(d, w)
-        d[n - 1] = u8(c)
     } else if n {
-        d[0] = u8(c)
+        let b = u8(c)
+        d[0] = b
+        d[n >> 1] = b
+        d[n - 1] = b
     }
 }
 

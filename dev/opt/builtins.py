@@ -58,6 +58,7 @@ add('_mm_cvtsi128_si32', INT, [V128], 'extract_low32')
 add('_mm_cvtsi32_si128', V128, [INT], 'insert_low32')
 add('_mm_storel_epi64', VOID, [VP, V128], 'store_low', memory='write', width=8)
 add('_mm_storeu_si32', VOID, [VP, V128], 'store_low', memory='write', width=4)
+add('_mm512_stream_si512', VOID, [VP, V512], 'stream', 'avx512', memory='write', width=64, alignment=64)
 add('_mm256_stream_si256', VOID, [VP, V256], 'stream', 'avx2', memory='write', width=32, alignment=32)
 add('_mm_stream_si128', VOID, [VP, V128], 'stream', memory='write', width=16, alignment=16)
 for stem in ('cmpistri', 'cmpistra', 'cmpistrc', 'cmpistrz', 'cmpistrm'):

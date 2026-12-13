@@ -146,7 +146,10 @@ class Facts:
         elif k == 'cttz':
             hi = op.args[0].ty.bits - (1 if op.attrs.get('zero_undef') else 0)
         elif k == 'bsr':
-            hi = op.args[0].ty.bits - 1
+            a, b = self.range(op.args[0])
+            if a >= 1:
+                lo = a.bit_length() - 1
+            hi = min(op.args[0].ty.bits - 1, max(0, b.bit_length() - 1))
         elif k == 'vop':
             name = op.attrs['name']
             if name in ('cmpistri',):
@@ -167,6 +170,11 @@ class Facts:
             a, b = self.range(op.args[0])
             c = op.args[1].const
             lo, hi = a >> c, b >> c
+        elif k == 'shl' and op.args[1].const is not None and op.args[1].const < ty.bits:
+            a, b = self.range(op.args[0])
+            c = op.args[1].const
+            if b << c <= mask:
+                lo, hi = a << c, b << c
         elif k == 'udiv' and op.args[1].const:
             a, b = self.range(op.args[0])
             lo, hi = a // op.args[1].const, b // op.args[1].const
@@ -175,6 +183,10 @@ class Facts:
             a2, b2 = self.range(op.args[1])
             if b1 + b2 <= mask:
                 lo, hi = a1 + a2, b1 + b2
+            elif a2 == b2 and a2 >= 1 << (ty.bits - 1):
+                neg = (1 << ty.bits) - a2
+                if a1 >= neg:
+                    lo, hi = a1 - neg, b1 - neg
         elif k == 'sub':
             a1, b1 = self.range(op.args[0])
             a2, b2 = self.range(op.args[1])

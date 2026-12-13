@@ -538,6 +538,10 @@ pub fn memcpy_evex512(dst: *void, src: *const void, n: usize) -> *void {
         return copy_256(d, s, n)
     }
 
+    if n <= 512 {
+        return copy_512(d, s, n)
+    }
+
     return str_table.copy_no[size_class(n)](d, s, n)
 }
 
@@ -564,6 +568,10 @@ pub fn memmove_evex512(dst: *void, src: *const void, n: usize) -> *void {
 
     if n <= 256 {
         return copy_256(d, s, n)
+    }
+
+    if n <= 512 {
+        return copy_512(d, s, n)
     }
 
     if overlap_back(d, s, n) {
@@ -698,6 +706,65 @@ pub fn fill_256_evex512(d: *u8, c: i32, n: usize) -> *void {
 @kernel(fill, 8..63)
 pub fn fill_loop_evex512(d: *u8, c: i32, n: usize) -> *void {
     return fill_loop_v(d, v64.splat(i8(c)), n)
+}
+
+@kernel(copy_no, 8..63)
+pub fn copy_no_nt_evex512(d: *u8, s: *const u8, n: usize) -> *void {
+    let head = v64.load(s)
+    let t0 = v64.load(s + n - 256)
+    let t1 = v64.load(s + n - 192)
+    let t2 = v64.load(s + n - 128)
+    let t3 = v64.load(s + n - 64)
+    let skew = 64 - (usize(d) & 63)
+    var dp = d + skew
+    let end = d + n - 256
+    var sp = s + skew
+
+    @unroll(1)
+    while dp < end {
+        let x0 = v64.load(sp)
+        let x1 = v64.load(sp + 64)
+        let x2 = v64.load(sp + 128)
+        let x3 = v64.load(sp + 192)
+        stream(dp, x0)
+        stream(dp + 64, x1)
+        stream(dp + 128, x2)
+        stream(dp + 192, x3)
+        dp += 256
+        sp += 256
+    }
+
+    sfence()
+    store(end, t0)
+    store(end + 64, t1)
+    store(end + 128, t2)
+    store(end + 192, t3)
+    store(d, head)
+    return pin(d)
+}
+
+@kernel(fill, 8..63)
+pub fn fill_nt_evex512(d: *u8, c: i32, n: usize) -> *void {
+    let v = v64.splat(i8(c))
+    let end = d + n - 256
+    var p: *u8 = align_down(d, 64) + 64
+    store(d, v)
+
+    @unroll(1)
+    while p < end {
+        stream(p, v)
+        stream(p + 64, v)
+        stream(p + 128, v)
+        stream(p + 192, v)
+        p += 256
+    }
+
+    sfence()
+    store(end, v)
+    store(end + 64, v)
+    store(end + 128, v)
+    store(end + 192, v)
+    return pin(d)
 }
 
 pub fn memset_evex512(dst: *void, c: i32, n: usize) -> *void {
@@ -1079,4 +1146,170 @@ last:
     let nul = a + ctz(m)
     store(d + (nul - s) - 63, v64.load(nul - 63))
     return pin(d)
+}
+
+pub fn strcmp_evex512(left: *const u8, right: *const u8) -> i32 {
+    var a = left
+    var b = right
+
+    loop {
+        likely if both_in_page(a, b, 64) {
+            var x = v64.load(a)
+            var k = x.eq_mask(v64.load(b), x.nonzero_mask()) + 1
+
+            likely if k {
+                return byte_diff(a, b, usize(ctz(k)))
+            }
+
+            if both_in_page(a, b, 256) {
+                x = v64.load(a + 64)
+                k = x.eq_mask(v64.load(b + 64), x.nonzero_mask()) + 1
+
+                if k {
+                    return byte_diff(a, b, 64 + usize(ctz(k)))
+                }
+
+                x = v64.load(a + 128)
+                k = x.eq_mask(v64.load(b + 128), x.nonzero_mask()) + 1
+
+                if k {
+                    return byte_diff(a, b, 128 + usize(ctz(k)))
+                }
+
+                x = v64.load(a + 192)
+                k = x.eq_mask(v64.load(b + 192), x.nonzero_mask()) + 1
+
+                if k {
+                    return byte_diff(a, b, 192 + usize(ctz(k)))
+                }
+
+                let next = align_down(a + 256, 64)
+                b += next - a
+                a = next
+            } else {
+                a += 64
+                b += 64
+            }
+
+            return str_table.strcmp_tail(a, b)
+        }
+
+        var n = page_left(a)
+        let nb = page_left(b)
+
+        if nb < n {
+            n = nb
+        }
+
+        if n > 64 {
+            n = 64
+        }
+
+        let km = low_mask64(n)
+        let x = v64.mload(a, km)
+        let m = x.eq_mask(v64.mload(b, km), x.nonzero_mask()) + 1
+
+        if m && usize(ctz(m)) < n {
+            return byte_diff(a, b, usize(ctz(m)))
+        }
+
+        a += n
+        b += n
+    }
+}
+
+@noinline
+fn strcpy_long_tail512(d: *u8, s: *const u8) -> *void {
+    let a = align_down(s, 16)
+    let m = zero_mask16(v16.loada(a)) >> (usize(s) & 15)
+
+    if m {
+        copy_small(d, s, usize(ctz(m)) + 1)
+        return pin(d)
+    }
+
+    return str_table.strcpy_long(d, s, a + 16)
+}
+
+pub fn strcpy_evex512(dst: *u8, src: *const u8) -> *u8 {
+    let s = src
+    let d = dst
+    let left = page_left(s)
+
+    likely if left >= 64 {
+        let v = v64.load(s)
+        var m = v.zero_mask()
+
+        likely if m {
+            var k: m64 = m ^ (m - 1)
+
+            likely if !window_out(d) {
+                mstore(d, k, v)
+            } else {
+                let n = ctz(m) + 1
+                k <<= 64 - n
+                mstore(d + n - 64, k, v64.mload(s + n - 64, k))
+            }
+
+            return dst
+        }
+
+        store(d, v)
+        var a = align_down(s, 64) + 64
+
+        for j in 0..3 {
+            let y = v64.loada(a)
+            m = y.testn_mask(y)
+
+            if m {
+                let n = usize(a - s) + usize(ctz(m)) + 1
+                store(d + n - 64, v64.load(s + n - 64))
+                return dst
+            }
+
+            store(d + (a - s), y)
+            a += 64
+        }
+
+        return str_table.strcpy_long(d, s, a)
+    }
+
+    return strcpy_long_tail512(d, s)
+}
+
+@noinline
+fn strcat_long512(dst: *u8, src: *const u8) -> *u8 {
+    str_strcpy(dst + str_strlen(dst), src)
+    return pin(dst)
+}
+
+pub fn strcat_evex512(dst: *u8, src: *const u8) -> *u8 {
+    let d: *const u8 = dst
+    let s = src
+
+    likely if both_in_page(d, s, 64) {
+        let md = v64.load(d).zero_mask()
+
+        likely if md {
+            let v = v64.load(s)
+            let ms = v.zero_mask()
+
+            likely if ms {
+                let e = dst + ctz(md)
+                var k: m64 = ms ^ (ms - 1)
+
+                likely if !window_out(e) {
+                    mstore(e, k, v)
+                } else {
+                    let n = ctz(ms) + 1
+                    k <<= 64 - n
+                    mstore(e + n - 64, k, v64.mload(s + n - 64, k))
+                }
+
+                return dst
+            }
+        }
+    }
+
+    return strcat_long512(dst, src)
 }

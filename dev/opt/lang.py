@@ -905,11 +905,13 @@ class SKParser:
                 tok.error('stream expects (dst, val)')
             p, v = args
             vty = v.type.plain
+            if vty == T.V512:
+                return builtin_expr('_mm512_stream_si512', tok, [p, v])
             if vty == T.V256:
                 return builtin_expr('_mm256_stream_si256', tok, [p, v])
             if vty == T.V128:
                 return builtin_expr('_mm_stream_si128', tok, [p, v])
-            tok.error('stream expects v16 or v32 value, got %s' % v.type)
+            tok.error('stream expects v16, v32, or v64 value, got %s' % v.type)
         if name == 'mstore':
             if len(args) != 3:
                 tok.error('mstore expects (dst, mask, val)')

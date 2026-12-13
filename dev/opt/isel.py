@@ -2,6 +2,7 @@ from . import ir, mir
 from .facts import Facts
 from .ir import I1, I8, I16, I32, I64, PTR, INVERT, SWAP
 from .mir import (MFunction, Ins, Reg, Imm, Mem, Label, Sym, VReg, FLAGS, VEC, MASK, FLAG_WRITERS, ZERO_FLAG)
+from .profile import normalize as normalize_profile
 
 CC_OF = {'eq': 'e', 'ne': 'ne', 'ult': 'b', 'ule': 'be', 'ugt': 'a', 'uge': 'ae', 'slt': 'l', 'sle': 'le', 'sgt': 'g', 'sge': 'ge'}
 ARITH = {'add': 'add', 'sub': 'sub', 'and': 'and', 'or': 'or', 'xor': 'xor'}
@@ -76,8 +77,9 @@ def permute_ternary(imm, perm):
 
 
 class ISel:
-    def __init__(self, fn, isa):
+    def __init__(self, fn, isa, profile=None):
         self.fn, self.isa = fn, isa
+        self.profile = normalize_profile(profile)
         self.vex = isa in ('avx2', 'evex', 'evex512')
         self.evex = isa in ('evex', 'evex512')
         self.bmi = isa in ('avx2', 'evex', 'evex512')
@@ -758,6 +760,10 @@ class ISel:
                 continue
             # Drop places already dominated by another placement of the same constant.
             places = [b for b in places if not any(o is not b and dom.dominates(o, b) for o in places)]
+            if self.profile['zero_lca'] and is_zero and len(places) >= 2:
+                lca = self.dom_lca(places)
+                if lca not in self.cold and self.all_paths_hit(lca, set(places)):
+                    places = [lca]
             for t in places:
                 at = self.const_at.setdefault(t, [])
                 if v not in at:
@@ -1943,9 +1949,22 @@ class ISel:
                     gpr_blocks.update(p for p, a in zip(u.preds, u.args) if a is op.result)
                 elif u.block is not None:
                     gpr_blocks.add(u.block)
-            defer = (has_zero_test and op.block not in gpr_blocks and gpr_blocks
-                     and self.loops.depth(op.block) > 0
-                     and all(self.loops.depth(ub) < self.loops.depth(op.block) for ub in gpr_blocks))
+            km = self.profile['kortest']
+            if km == 'off':
+                defer = False
+            elif km == 'all':
+                defer = (has_zero_test and op.block not in gpr_blocks and gpr_blocks
+                         and all(self.loops.depth(ub) <= self.loops.depth(op.block) for ub in gpr_blocks))
+                if defer and op.block.term.kind == 'br' and 'weights' in op.block.term.attrs and len(op.block.term.targets) == 2:
+                    w0, w1 = op.block.term.attrs['weights']
+                    if w0 != w1:
+                        hot = op.block.term.targets[0 if w0 > w1 else 1]
+                        if any(self.dom.dominates(hot, ub) for ub in gpr_blocks):
+                            defer = False
+            else:
+                defer = (has_zero_test and op.block not in gpr_blocks and gpr_blocks
+                         and self.loops.depth(op.block) > 0
+                         and all(self.loops.depth(ub) < self.loops.depth(op.block) for ub in gpr_blocks))
             if not defer:
                 r = self.new('gpr')
                 bits = op.ty.bits
@@ -1959,5 +1978,5 @@ class ISel:
 INVERT_CC = {'e': 'ne', 'ne': 'e', 'b': 'ae', 'ae': 'b', 'a': 'be', 'be': 'a', 'l': 'ge', 'ge': 'l', 'g': 'le', 'le': 'g'}
 
 
-def select(fn, isa):
-    return ISel(fn, isa).run()
+def select(fn, isa, profile=None):
+    return ISel(fn, isa, profile=profile).run()

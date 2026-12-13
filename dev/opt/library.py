@@ -10,6 +10,7 @@ from .ir import Function
 from .module import Module
 from .objmodel import Object, Reloc, Section, Symbol
 from .pipeline import cleanup, optimize
+from .profile import Profiles, load_profiles, normalize as normalize_profile
 from .simplify import dead_code
 
 UNITS = [('sse2', 'sse2'), ('sse42', 'sse42'), ('avx2', 'avx2'), ('evex', 'evex'), ('evex512', 'evex512'), ('dispatch', 'sse2'), ('derived', 'sse2')]
@@ -164,15 +165,21 @@ class Places(dict):
         return best[1] if best else default
 
 
-def phase_of(phases, name, configs, jcc):
+def profile_of(profiles, name, configs, jcc):
     key = ('jcc.' if jcc else '') + name
-    if key in phases:
-        return phases[key]
-    known = isinstance(phases, Places)
+    if key in profiles:
+        return normalize_profile(profiles[key])
+    known = isinstance(profiles, (Places, Profiles))
     want = name + JCC if jcc else name
-    seen = {phases.get('%s.%s' % (c.name, name)) if known else phases['%s.%s' % (c.name, name)]
-            for c in configs if want in c.slots.values() and (known or '%s.%s' % (c.name, name) in phases)} - {None}
-    return seen.pop() if len(seen) == 1 else 0
+    seen = {}
+    for c in configs:
+        cname = '%s.%s' % (c.name, name)
+        if want in c.slots.values() and (known or cname in profiles):
+            p = profiles.get(cname) if known else profiles[cname]
+            if p is not None:
+                p = normalize_profile(p)
+                seen[tuple(sorted(p.items()))] = p
+    return next(iter(seen.values())) if len(seen) == 1 else normalize_profile(None)
 
 
 class AllAt(dict):
@@ -182,13 +189,13 @@ class AllAt(dict):
         self.phase = phase
 
     def get(self, name, default=None):
-        return self.phase
+        return normalize_profile(self.phase)
 
 
-def compile_library(source, archive, out=None, defines=None, phases=None, abi='sysv'):
+def compile_library(source, archive, out=None, defines=None, phases=None, abi='sysv', variants=None):
     mir.use_abi(abi)
     try:
-        return build_library(source, archive, out, defines, phases, abi)
+        return build_library(source, archive, out, defines, phases, abi, variants=variants)
     finally:
         mir.use_abi('sysv')
 
@@ -252,7 +259,7 @@ def devirtualize_table(fn, config, table_fields):
     return changed
 
 
-def build_library(source, archive, out, defines, phases, abi):
+def build_library(source, archive, out, defines, phases, abi, variants=None):
     units = UNITS
     if abi == 'wasm2o':
         defines = {**(defines or {}), 'STR_SHARED': '1'}
@@ -261,8 +268,11 @@ def build_library(source, archive, out, defines, phases, abi):
     out.mkdir(parents=True, exist_ok=True)
     archive.parent.mkdir(parents=True, exist_ok=True)
     if phases is None:
-        path = source / 'dev/phases.json'
-        phases = Places(json.loads(path.read_text()) if path.exists() else {})
+        profiles = load_profiles(source)
+    elif isinstance(phases, (Profiles, AllAt)):
+        profiles = phases
+    else:
+        profiles = Profiles(phases)
     modules = {}
     for unit, isa in units:
         m = Module(source / (unit + '.sk'), isa, defines)
@@ -301,7 +311,7 @@ def build_library(source, archive, out, defines, phases, abi):
             copy = copy_function(fn, '%s.%s' % (config.name, name), {**rename, **local})
             if devirt:
                 devirtualize_table(copy, config, table_fields)
-            item = (unit, isa_of[unit], copy, phases.get('%s.%s' % (config.name, unpadded(name)), 0), jcc, group if entry else None)
+            item = (unit, isa_of[unit], copy, profiles.get('%s.%s' % (config.name, unpadded(name))), jcc, group if entry else None)
             (hot if entry else cold).append(item)
         report.append('%s: %d entries, %d of them padded for the JCC erratum, %d functions of theirs' % (
             config.name, len(names), sum(name.endswith(JCC) for name in names), len(copied) - len(names)))
@@ -324,26 +334,26 @@ def build_library(source, archive, out, defines, phases, abi):
         fn = modules[unit].functions[name]
         local = {t: 'jcc.' + t for t in statics_of(modules, unit, fn)}
         todo += [(unit, t) for t in local]
-        twins.append((unit, isa_of[unit], copy_function(fn, 'jcc.' + name, local), phase_of(phases, name, configs, True), True, None))
+        twins.append((unit, isa_of[unit], copy_function(fn, 'jcc.' + name, local), profile_of(profiles, name, configs, True), True, None))
     report.append('kernels: %d taken unpadded by the configurations, %d padded twins' % (len(taken), len(twins)))
     plain = [(unit, isa, fn) for unit, isa in units for fn in modules[unit].emitted()]
     trampolines = [x for x in plain if x[0] == 'dispatch' and x[2].name in entries]
     calls_first = sorted(trampolines, key=lambda x: slot_names.index(entries[x[2].name]))
-    first = [(unit, isa, fn, 0, False, 'entry points') for unit, isa, fn in calls_first]
+    first = [(unit, isa, fn, normalize_profile(None), False, 'entry points') for unit, isa, fn in calls_first]
     used, near = [], set()
     by_name = {(unit, fn.name): (unit, isa, fn) for unit, isa, fn in plain}
     for unit, isa, fn in plain:
         if fn.name not in taken:
             continue
-        used.append((unit, isa, fn, phase_of(phases, fn.name, configs, False), False, None))
+        used.append((unit, isa, fn, profile_of(profiles, fn.name, configs, False), False, None))
         todo = list(statics_of(modules, unit, fn))
         while todo:
             x = by_name.get((unit, todo.pop(0)))
             if x is not None and x[2].name not in taken and x not in near:
                 near.add(x)
-                used.append((*x, phases.get(x[2].name, 0), False, None))
+                used.append((*x, profiles.get(x[2].name), False, None))
                 todo += statics_of(modules, unit, x[2])
-    rest = [(unit, isa, fn, phases.get(fn.name, 0), False, None) for unit, isa, fn in plain
+    rest = [(unit, isa, fn, profiles.get(fn.name), False, None) for unit, isa, fn in plain
             if fn.name not in taken and (unit, isa, fn) not in trampolines and (unit, isa, fn) not in near]
     functions = first + hot + used + twins + cold + rest
     at = {(f[0], f[2].name): f for f in functions}
@@ -363,7 +373,7 @@ def build_library(source, archive, out, defines, phases, abi):
     functions = [f for f in functions if (f[0], f[2].name) in reached]
     for unit, _ in units:
         report.append('%s: %d functions' % (unit, sum(1 for f in functions if f[0] == unit)))
-    data, exported, groups = build_object(modules, functions, api_names(modules), abi)
+    data, exported, groups = build_object(modules, functions, api_names(modules), abi, variants=variants)
     for g, (start, size, pages) in groups.items():
         report.append('%s: %d bytes at %#x, %d pages' % (g, size, start, pages))
     name = 'libstr.o'
@@ -389,7 +399,7 @@ def api_names(modules):
     return out
 
 
-def build_object(modules, functions, api, abi='sysv'):
+def build_object(modules, functions, api, abi='sysv', variants=None):
     obj = Object()
     for unit, m in modules.items():
         for name, section in m.data.sections.items():
@@ -406,10 +416,29 @@ def build_object(modules, functions, api, abi='sysv'):
     pools, pool_offsets, pool_symbols = {}, {}, []
     strings = {}
     regions = []
-    prepared = [(unit, isa, fn, phase, jcc, group, prepare_function(fn, isa)) for unit, isa, fn, phase, jcc, group in functions]
+    prepared = [(unit, isa, fn, prof, jcc, group, prepare_function(fn, isa, profile=prof)) for unit, isa, fn, prof, jcc, group in functions]
     clean_tails = {fn.name for _, _, fn, _, _, _, mf in prepared if always_cleans_ymm(mf)}
-    compiled = [(unit, isa, fn, group, *finish_function(mf, phase=phase, jcc_align=jcc, clean_tails=clean_tails))
-                for unit, isa, fn, phase, jcc, group, mf in prepared]
+    compiled = [(unit, isa, fn, group, *finish_function(mf, jcc_align=jcc, clean_tails=clean_tails, profile=prof))
+                for unit, isa, fn, prof, jcc, group, mf in prepared]
+    if variants:
+        extra = []
+        for (unit, isa, fn, prof, jcc, group, _), (_, _, _, _, _, base_code, base_relocs) in zip(prepared, compiled):
+            vlist = variants.get(fn.name)
+            if not vlist:
+                continue
+            seen = {(base_code, tuple(base_relocs))}
+            for v in vlist:
+                vname = '%s__v__%s' % (fn.name, v['name'])
+                vprof = normalize_profile(v)
+                vfn = copy_function(fn, vname, {})
+                vmf = prepare_function(vfn, isa, profile=vprof)
+                vmf, vcode, vrelocs = finish_function(vmf, jcc_align=jcc, clean_tails=clean_tails, profile=vprof)
+                key = (vcode, tuple(vrelocs))
+                if key in seen:
+                    continue
+                seen.add(key)
+                extra.append((unit, isa, vfn, None, vmf, vcode, vrelocs))
+        compiled.extend(extra)
     sizes = {}
     for _, _, _, group, _, code, _ in compiled:
         if group is not None:

@@ -5,7 +5,7 @@ import build
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "dev"))
 
-SOURCES = [*build.glob("$(S)/*.sk"), "$(S)/dev/phases.json", "$(S)/dev/strcc.py",
+SOURCES = [*build.glob("$(S)/*.sk"), "$(S)/dev/phases.json", "$(S)/dev/profiles.json", "$(S)/dev/strcc.py",
            "$(S)/dev/encode.py", "$(S)/dev/x86.py", *build.glob("$(S)/dev/opt/*.py")]
 
 libstr = command(

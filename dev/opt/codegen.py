@@ -2,13 +2,14 @@ from .asm import assemble, order_blocks
 from .frame import frame, stack_changes, vzeroupper
 from .isel import select
 from .mir import GPR, Label, Reg, Imm, Mem, FLAGS, FLAG_WRITERS
+from .profile import normalize as normalize_profile
 from .regalloc import allocate, dead_code, liveness
 
 FLAG_READERS = {'cmov', 'set', 'adc', 'sbb', 'j'}
 CF_CC = {'b', 'ae', 'a', 'be'}
 
 
-def peephole(mf):
+def peephole(mf, inc_dec=True):
     for b in mf.blocks:
         live = b.flags_out
         cf_live = b.flags_out
@@ -32,9 +33,9 @@ def peephole(mf):
                 v = i.ops[1].value
                 if v == 128:
                     i.op, i.ops = 'sub', [i.ops[0], Imm(-128, 32)]
-                elif v == -1:
+                elif inc_dec and v == -1:
                     i.op, i.ops, i.acc = 'dec', [i.ops[0]], ['rw']
-                elif v == 1:
+                elif inc_dec and v == 1:
                     i.op, i.ops, i.acc = 'inc', [i.ops[0]], ['rw']
             if i.op in FLAG_WRITERS or FLAGS in i.imp_def:
                 if i.op not in ('inc', 'dec'):
@@ -223,28 +224,33 @@ def merge_cold_returns(mf):
     mf.blocks = [b for b in mf.blocks if b not in remap]
 
 
-def prepare_function(fn, isa):
-    mf = select(fn, isa)
+def prepare_function(fn, isa, profile=None):
+    p = normalize_profile(profile)
+    mf = select(fn, isa, profile=p)
     allocate(mf)
     dead_code(mf)
     hoist_latch_copies(mf)
     thread_jumps(mf)
     redundant_copies(mf)
-    peephole(mf)
+    peephole(mf, inc_dec=p['inc_dec'])
     frame(mf)
     return mf
 
 
-def finish_function(mf, phase=0, jcc_align=False, clean_tails=()):
+def finish_function(mf, phase=None, jcc_align=False, clean_tails=(), profile=None):
+    p = normalize_profile(profile)
+    if phase is not None:
+        p['phase'] = phase
     vzeroupper(mf, clean_tails=clean_tails)
-    merge_cold_returns(mf)
+    if p['merge_ret']:
+        merge_cold_returns(mf)
     order_blocks(mf)
-    code, relocs, labels = assemble(mf, phase=phase, jcc_align=jcc_align)
+    code, relocs, labels = assemble(mf, phase=p['phase'], jcc_align=jcc_align, loop_align=p['loop_align'], jcc64=p['jcc64'])
     mf.entry_offset = labels[mf.entry]
     mf.stack = stack_changes(mf)
     return mf, code, relocs
 
 
-def compile_function(fn, isa, phase=0, jcc_align=False, clean_tails=()):
-    mf = prepare_function(fn, isa)
-    return finish_function(mf, phase=phase, jcc_align=jcc_align, clean_tails=clean_tails)
+def compile_function(fn, isa, phase=None, jcc_align=False, clean_tails=(), profile=None):
+    mf = prepare_function(fn, isa, profile=profile)
+    return finish_function(mf, phase=phase, jcc_align=jcc_align, clean_tails=clean_tails, profile=profile)

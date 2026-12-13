@@ -2708,6 +2708,106 @@ static void phase_trace(unsigned host, char **only, int nonly) {
     run_parallel_phase(ntasks, run_slot_task, tasks, BG_TRACE, &base, 0);
 }
 
+static void phase_tune(unsigned host, char **only, int nonly) {
+    static struct slot_task tasks[SLOTS_MAX];
+    int ntasks = 0;
+    const struct str_config *cfg = str_choose();
+    const char *base_addr = (const char *)(const void *)str_memcpy - names_anchor;
+    struct spec base;
+    memset(&base, 0, sizeof base);
+    base.work = WORK_TRACE;
+    base.lib = ours;
+
+    for (unsigned i = 0; i < sizeof scalars / sizeof scalars[0]; i++) {
+        if (!wanted_slot(scalars[i].name, only, nonly)) {
+            continue;
+        }
+
+        void *base_fn = *(void *const *)((const char *)&cfg->table + scalars[i].off);
+
+        if (!base_fn) {
+            continue;
+        }
+
+        const char *base_name = name_of(base_fn);
+
+        if (!strcmp(base_name, "?")) {
+            continue;
+        }
+
+        char prefix[192];
+        snprintf(prefix, sizeof prefix, "%s__v__", base_name);
+        size_t plen = strlen(prefix);
+        struct cand cands[CANDS_MAX];
+        int n = 0;
+        n = add_cand(cands, n, base_name, base_fn);
+
+        for (unsigned k = 0; k < sizeof names / sizeof names[0]; k++) {
+            if (!strncmp(names[k].name, prefix, plen)) {
+                void *vfn = (void *)(base_addr + names[k].at);
+                n = add_cand(cands, n, names[k].name, vfn);
+            }
+        }
+
+        if (n < 2) {
+            continue;
+        }
+
+        struct spec s = base;
+        s.slot_kind = SLOT_SCALAR;
+        s.slot_off = scalars[i].off;
+        char segname[64];
+        snprintf(segname, sizeof segname, "prim.%s", scalars[i].name);
+        const struct segment *seg = segment_of(segname);
+        const char *where = "prim";
+
+        if (!seg) {
+            seg = segment_of(scalars[i].name);
+            where = seg ? "focus" : "trace";
+        }
+
+        if (seg) {
+            s.first = seg->first;
+            s.count = seg->count;
+            s.passes = seg->passes;
+            s.big = (seg->flags & SEG_BIG) != 0;
+        }
+
+        /* Quick correctness check against base variant on the target slice. */
+        struct spec chk = s;
+        chk.fn = cands[0].fn;
+        uint64_t want = trace_digest(&chk);
+        int ok = 1;
+
+        for (int j = 1; j < n; j++) {
+            chk.fn = cands[j].fn;
+
+            if (trace_digest(&chk) != want) {
+                out("V tune_bad slot=%s variant=%s", scalars[i].name, cands[j].name);
+                continue;
+            }
+
+            cands[ok++] = cands[j];
+        }
+
+        if (ok < 2) {
+            continue;
+        }
+
+        struct slot_task *t = &tasks[ntasks++];
+        snprintf(t->slot, sizeof t->slot, "%s", scalars[i].name);
+        t->where = where;
+        t->spec = s;
+        memcpy(t->cands, cands, (size_t)ok * sizeof cands[0]);
+        t->ncands = ok;
+    }
+
+    if (ntasks > 0) {
+        run_parallel_phase(ntasks, run_slot_task, tasks, BG_TRACE, &base, 0);
+    }
+    (void)host;
+}
+
 static void *kernel_named(const char *name, unsigned host) {
     char jcc_name[96];
     snprintf(jcc_name, sizeof jcc_name, "%s_jcc", name);
@@ -3575,7 +3675,7 @@ int main(int argc, char **argv) {
     const char *path = "workload.bin";
     char *only[64];
     int nonly = 0;
-    int do_list = 0, do_validate = 0, do_trace = 0, do_grid = 0, do_accept = 0, do_accept_prims = 0, do_diagnose = 0, do_aa = 0, probe = 0;
+    int do_list = 0, do_validate = 0, do_trace = 0, do_grid = 0, do_accept = 0, do_accept_prims = 0, do_diagnose = 0, do_aa = 0, do_tune = 0, probe = 0;
 
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -3619,6 +3719,8 @@ int main(int argc, char **argv) {
             do_accept_prims = 1;
         } else if (!strcmp(arg, "--diagnose")) {
             do_diagnose = 1;
+        } else if (!strcmp(arg, "--tune")) {
+            do_tune = 1;
         } else if (!strcmp(arg, "--selftest")) {
             self_test = 1;
         } else if (!strcmp(arg, "--aa")) {
@@ -3640,14 +3742,17 @@ int main(int argc, char **argv) {
     str_dispatch();
     unsigned host = host_facts();
 
-    if (!do_list && !do_validate && !do_trace && !do_grid && !do_accept && !do_accept_prims && !do_diagnose && !do_aa && !probe) {
+    if (!do_list && !do_validate && !do_trace && !do_grid && !do_accept && !do_accept_prims && !do_diagnose && !do_aa && !do_tune && !probe) {
         do_validate = do_trace = do_grid = do_accept = 1;
     }
 
     report_host();
     struct busy before;
     busy_read(&before);
-    phase_list(host);
+
+    if (!do_tune || do_list || do_trace || do_grid) {
+        phase_list(host);
+    }
 
     if (do_list) {
         return 0;
@@ -3663,6 +3768,10 @@ int main(int argc, char **argv) {
 
     if (do_aa) {
         phase_aa();
+    }
+
+    if (do_tune) {
+        phase_tune(host, only, nonly);
     }
 
     if (do_trace) {

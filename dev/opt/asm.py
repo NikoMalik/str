@@ -146,7 +146,7 @@ def structured(ins, isa):
     return j, target, reloc
 
 
-def assemble(mf, phase=0, jcc_align=False, loop_align=16):
+def assemble(mf, phase=0, jcc_align=False, loop_align=16, jcc64=False):
     order = mf.blocks
     position = {b: n for n, b in enumerate(order)}
     headers = set()
@@ -227,6 +227,18 @@ def assemble(mf, phase=0, jcc_align=False, loop_align=16):
                 if it.kind in ('jmp', 'jcc', 'call', 'tail', 'ret') or fused:
                     if unit <= 32 and (offset // 32 != (offset + unit - 1) // 32 or (offset + unit) % 32 == 0):
                         pad = (-offset) % 32
+            elif jcc64:
+                unit = it.size
+                fused = False
+                if it.j['mnemonic'] in FUSIBLE and n + 1 < len(items) and items[n + 1][0] == 'ins' and items[n + 1][1].kind == 'jcc':
+                    nxt = items[n + 1][1]
+                    unit += 2 if short[id(nxt)] else 6
+                    fused = True
+                if fused or it.kind in ('jmp', 'jcc', 'call', 'tail', 'ret'):
+                    if unit <= 64 and offset // 64 != (offset + unit - 1) // 64:
+                        p = (-offset) % 64
+                        if p <= 15:
+                            pad = p
             pads[id(it)] = pad
             offset += pad
             it.offset = offset

@@ -146,7 +146,10 @@ def build(args):
     glibc = unpack_glibc()
     archive = BUILD / 'libstr.a'
     print('library: %s' % archive)
-    shell([sys.executable, ROOT / 'dev/strcc.py', ROOT, '-D', 'STR_TEST', '-o', archive, '--out', BUILD / 'post'], stdout=subprocess.DEVNULL)
+    cmd_cc = [sys.executable, ROOT / 'dev/strcc.py', ROOT, '-D', 'STR_TEST', '-o', archive, '--out', BUILD / 'post']
+    if getattr(args, 'variants', ''):
+        cmd_cc += ['--variants', str(Path(args.variants).resolve())]
+    shell(cmd_cc, stdout=subprocess.DEVNULL)
     count = write_names(BUILD / 'names.inc', BUILD / 'post/libstr.o')
     print('names: %d functions of the library' % count)
     workload = BUILD / 'workload.bin'
@@ -343,6 +346,7 @@ def main():
     b = sub.add_parser('build')
     b.add_argument('--out', default='', help='where the bench and its workload go (default .build/lab)')
     b.add_argument('--workload', action='store_true', help='generate the workload again')
+    b.add_argument('--variants', default='', help='JSON file with extra compiler-profile variants for --tune')
     r = sub.add_parser('run')
     r.add_argument('--tag', required=True)
     r.add_argument('--cpu', type=int, default=LOCAL_CPU)

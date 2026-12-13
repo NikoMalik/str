@@ -19,6 +19,7 @@ def main():
     ap.add_argument('--abi', default='sysv', choices=['sysv', 'wasm2o'], help="the library's calling convention (dev/opt/mir.py)")
     ap.add_argument('--phase', type=int, choices=range(0, 64, 16), metavar='0|16|32|48',
                     help="every function's entry at this offset in its 64-byte line, not dev/phases.json's (strbench's variants)")
+    ap.add_argument('--variants', type=Path, default=None, help='JSON file mapping func names to extra compiler-profile variants for tuning')
     ap.add_argument('--dump', choices=['ir', 'mir', 'asm'])
     ap.add_argument('--function')
     ap.add_argument('--no-opt', action='store_true', help='dump the IR as lowered, before the passes')
@@ -28,7 +29,9 @@ def main():
         if args.output is None:
             ap.error('a library build needs -o ARCHIVE')
         from opt.library import AllAt, compile_library
-        result = compile_library(args.source, args.output, args.out, defines, phases=None if args.phase is None else AllAt(args.phase), abi=args.abi)
+        import json
+        variants = json.loads(args.variants.read_text()) if args.variants else None
+        result = compile_library(args.source, args.output, args.out, defines, phases=None if args.phase is None else AllAt(args.phase), abi=args.abi, variants=variants)
         print('%s: %d objects' % (result['archive'], len(result['objects'])))
         return
     from opt import mir

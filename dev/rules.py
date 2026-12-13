@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Generate configs.sk from fleet measurement runs in dev/lab/fleet/.
 
+Invoked automatically by ./build to produce .build/configs.sk.
+
 Usage:
     python3 dev/rules.py                     # print configs.sk to stdout
-    python3 dev/rules.py configs.sk          # write configs.sk
+    python3 dev/rules.py .build/configs.sk   # write configs.sk
     python3 dev/rules.py --why               # explain every slot pick across all kinds
     python3 dev/rules.py --fleet DIR ...     # use an alternate fleet directory
 """
@@ -317,7 +319,9 @@ def main():
     if args.why:
         sys.stdout.write(why(ROOT, fdir))
     elif args.out:
-        Path(args.out).write_text(make(ROOT, fdir))
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(make(ROOT, fdir))
     else:
         sys.stdout.write(make(ROOT, fdir))
     return 0

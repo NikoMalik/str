@@ -1,5 +1,6 @@
 """Kernel DSL (.sk) frontend producing the shared Unit/Decl/Stmt/Expr AST."""
 import re
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -97,9 +98,10 @@ def builtin_expr(name, tok, args):
 
 
 class SKParser:
-    def __init__(self, path, defines=None):
+    def __init__(self, path, defines=None, includes=None):
         self.path = Path(path).resolve()
         self.defines = set(k for k, v in (defines or {}).items() if str(v) not in ('0', ''))
+        self.includes = [Path(p).resolve() for p in (includes or ())]
         self.dependencies = {self.path}
         self.imported = {self.path}
         self.records = {}
@@ -173,14 +175,41 @@ class SKParser:
         self.parse_items()
         return Unit(str(self.path), self.declarations, self.records, self.dependencies, self.definitions)
 
-    def load_tokens(self, path):
-        toks = lex_sk(path.read_text(), str(path))
-        self.tokens = [*toks, Token('eof', '', str(path))]
+    def load_text(self, text, origin):
+        toks = lex_sk(text, origin)
+        self.tokens = [*toks, Token('eof', '', origin)]
         self.i = 0
 
+    def load_tokens(self, path):
+        self.load_text(path.read_text(), str(path))
+
+    def _find_module(self, name, base_dir):
+        fname = name + '.sk'
+        for entry in (*self.includes, base_dir, self.path.parent):
+            if entry.is_file() and entry.name == fname:
+                return entry.resolve()
+            cand = entry / fname
+            if cand.is_file():
+                return cand.resolve()
+        return None
+
     def import_module(self, name_tok, base_dir):
-        target = (base_dir / (name_tok.text + '.sk')).resolve()
-        if not target.exists():
+        target = self._find_module(name_tok.text, base_dir)
+        if target is None:
+            if name_tok.text == 'configs':
+                if 'configs' in self.imported:
+                    return
+                self.imported.add('configs')
+                dev_dir = str(Path(__file__).resolve().parent.parent)
+                if dev_dir not in sys.path:
+                    sys.path.insert(0, dev_dir)
+                import rules
+                text = rules.make(self.path.parent)
+                saved = (self.tokens, self.i)
+                self.load_text(text, str(self.path.parent / 'configs.sk'))
+                self.parse_items(base_dir=self.path.parent)
+                self.tokens, self.i = saved
+                return
             name_tok.error('cannot find module %s.sk' % name_tok.text)
         self.dependencies.add(target)
         if target in self.imported:
@@ -1116,5 +1145,5 @@ class SKParser:
         return Expr('binary', res, op, (lhs, rhs), op.text)
 
 
-def parse_file(path, defines=None):
-    return SKParser(path, defines).parse_file()
+def parse_file(path, defines=None, includes=None):
+    return SKParser(path, defines, includes).parse_file()

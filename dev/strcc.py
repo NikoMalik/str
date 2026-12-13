@@ -15,6 +15,8 @@ def main():
     ap.add_argument('-o', dest='output', type=Path)
     ap.add_argument('--out', type=Path, help='where the objects and the report go (default: next to the archive, post/)')
     ap.add_argument('-D', dest='defines', action='append', default=[])
+    ap.add_argument('-I', dest='includes', action='append', default=[], type=Path,
+                    help='extra module search directory or .sk file')
     ap.add_argument('--isa', default=None, choices=['sse2', 'sse42', 'avx2', 'evex', 'evex512'])
     ap.add_argument('--abi', default='sysv', choices=['sysv', 'wasm2o'], help="the library's calling convention (dev/opt/mir.py)")
     ap.add_argument('--phase', type=int, choices=range(0, 64, 16), metavar='0|16|32|48',
@@ -31,7 +33,7 @@ def main():
         from opt.library import AllAt, compile_library
         import json
         variants = json.loads(args.variants.read_text()) if args.variants else None
-        result = compile_library(args.source, args.output, args.out, defines, phases=None if args.phase is None else AllAt(args.phase), abi=args.abi, variants=variants)
+        result = compile_library(args.source, args.output, args.out, defines, phases=None if args.phase is None else AllAt(args.phase), abi=args.abi, variants=variants, includes=args.includes)
         print('%s: %d objects' % (result['archive'], len(result['objects'])))
         return
     from opt import mir
@@ -39,7 +41,7 @@ def main():
     from opt.pipeline import optimize
     mir.use_abi(args.abi)
     isa = args.isa or (args.source.stem if args.source.stem in ('sse42', 'avx2', 'evex', 'evex512') else 'sse2')
-    module = Module(args.source, isa, defines)
+    module = Module(args.source, isa, defines, includes=args.includes)
     if not args.no_opt:
         optimize(module)
     functions = module.emitted() if not args.function else [module.functions[args.function]]

@@ -147,6 +147,8 @@ def build(args):
     archive = BUILD / 'libstr.a'
     print('library: %s' % archive)
     cmd_cc = [sys.executable, ROOT / 'dev/strcc.py', ROOT, '-D', 'STR_TEST', '-o', archive, '--out', BUILD / 'post']
+    for inc in getattr(args, 'includes', ()):
+        cmd_cc += ['-I', str(Path(inc).resolve())]
     if getattr(args, 'variants', ''):
         cmd_cc += ['--variants', str(Path(args.variants).resolve())]
     shell(cmd_cc, stdout=subprocess.DEVNULL)
@@ -266,7 +268,11 @@ def report(args):
 def configs_of_inc():
     """The tables configs.sk holds, as {config: {slot: value}}: the scalars, the
     classes of the six arrays, and the thresholds."""
-    text = (ROOT / 'configs.sk').read_text()
+    dev_dir = str(ROOT / 'dev')
+    if dev_dir not in sys.path:
+        sys.path.insert(0, dev_dir)
+    import rules
+    text = rules.make(ROOT)
     start = text.index('const str_configs: []str_config = {')
     body = text[start:text.index('\n@internal\nconst str_kinds:', start)]
     out = {}
@@ -345,6 +351,7 @@ def main():
     sub = ap.add_subparsers(dest='cmd', required=True)
     b = sub.add_parser('build')
     b.add_argument('--out', default='', help='where the bench and its workload go (default .build/lab)')
+    b.add_argument('-I', dest='includes', action='append', default=[], help='extra module search directory or .sk file for strcc.py')
     b.add_argument('--workload', action='store_true', help='generate the workload again')
     b.add_argument('--variants', default='', help='JSON file with extra compiler-profile variants for --tune')
     r = sub.add_parser('run')

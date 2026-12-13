@@ -199,10 +199,10 @@ class AllAt(dict):
         return normalize_profile(self.phase)
 
 
-def compile_library(source, archive, out=None, defines=None, phases=None, abi='sysv', variants=None):
+def compile_library(source, archive, out=None, defines=None, phases=None, abi='sysv', variants=None, includes=None):
     mir.use_abi(abi)
     try:
-        return build_library(source, archive, out, defines, phases, abi, variants=variants)
+        return build_library(source, archive, out, defines, phases, abi, variants=variants, includes=includes)
     finally:
         mir.use_abi('sysv')
 
@@ -266,7 +266,7 @@ def devirtualize_table(fn, config, table_fields):
     return changed
 
 
-def build_library(source, archive, out, defines, phases, abi, variants=None):
+def build_library(source, archive, out, defines, phases, abi, variants=None, includes=None):
     units = UNITS
     if abi == 'wasm2o':
         defines = {**(defines or {}), 'STR_SHARED': '1'}
@@ -282,7 +282,7 @@ def build_library(source, archive, out, defines, phases, abi, variants=None):
         profiles = Profiles(phases)
     modules = {}
     for unit, isa in units:
-        m = Module(source / (unit + '.sk'), isa, defines)
+        m = Module(source / (unit + '.sk'), isa, defines, includes=includes)
         optimize(m)
         modules[unit] = m
     owner = {}

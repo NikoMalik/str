@@ -269,7 +269,7 @@ fn memcmp_answer(a: *const u8, b: *const u8, m: u64, n: usize) -> i32 {
 fn memcmp_answer2(a: *const u8, b: *const u8, lo: u64, hi: u64, n: usize) -> i32 {
     let lo_i = ctz(lo | (1u64 << 63)) as usize
     let hi_i = n - 64 + ctz(hi | (1u64 << 63)) as usize
-    return byte_diff(a, b, select(lo != 0, lo_i, hi_i))
+    return byte_diff(a, b, select(lo, lo_i, hi_i))
 }
 
 @inline
@@ -306,7 +306,7 @@ fn copy_small(d: *u8, s: *const u8, n: usize) {
         let y = s[n - 1]
         store(d, x)
         d[n - 1] = y
-    } else if n != 0 {
+    } else if n {
         d[0] = s[0]
     }
 }
@@ -341,7 +341,7 @@ fn fill_small(d: *u8, c: i32, n: usize) {
         let w = ((c as u8) as u32 * 0x0101u32) as u16
         store(d, w)
         d[n - 1] = c as u8
-    } else if n != 0 {
+    } else if n {
         d[0] = c as u8
     }
 }
@@ -396,7 +396,7 @@ fn strcmp_block16(pa: **const u8, pb: **const u8, result: *i32) -> bool {
 
     let m = diff_or_zero_mask16(v16.load(a), v16.load(b))
 
-    if m != 0 {
+    if m {
         *result = byte_diff(a, b, ctz(m) as usize)
         return true
     }
@@ -424,7 +424,7 @@ fn strcmp_to_page_end(pa: **const u8, pb: **const u8, result: *i32) -> bool {
         let y = u64.load(b + i)
         let stop = ((x - 0x0101_0101_0101_0101u64) & ~x & 0x8080_8080_8080_8080u64) | (x ^ y)
 
-        if stop != 0 {
+        if stop {
             let j = i + (ctz(stop) as usize) / 8
             *result = byte_diff(a, b, j)
             return true
@@ -439,7 +439,7 @@ fn strcmp_to_page_end(pa: **const u8, pb: **const u8, result: *i32) -> bool {
             return true
         }
 
-        if a[i] == 0 {
+        if !a[i] {
             *result = 0
             return true
         }
@@ -457,7 +457,7 @@ fn strlen_prefix64(s: *const u8, next: **const u8) -> usize {
     var a = align_down(s, 16)
     var m = zero_mask16(v16.loada(a)) >> (s as usize & 15)
 
-    if m != 0 {
+    if m {
         return ctz(m) as usize
     }
 
@@ -465,7 +465,7 @@ fn strlen_prefix64(s: *const u8, next: **const u8) -> usize {
         a += 16
         m = zero_mask16(v16.loada(a))
 
-        if m != 0 {
+        if m {
             return (a - s) as usize + ctz(m) as usize
         }
     }
@@ -480,7 +480,7 @@ fn strcpy_long16(d: *u8, s: *const u8) -> *void {
     var next = v16.loada(a)
     var m = zero_mask16(next)
 
-    if m != 0 {
+    if m {
         copy_small(d, s, (a - s) as usize + ctz(m) as usize + 1)
         return pin(d)
     }
@@ -496,7 +496,7 @@ fn strcpy_long16(d: *u8, s: *const u8) -> *void {
         store(d + off, blk)
         off += 16
 
-        if m != 0 {
+        if m {
             break
         }
     }

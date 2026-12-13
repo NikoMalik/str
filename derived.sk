@@ -31,7 +31,7 @@ pub fn str_strncat(d: *u8, s: *const u8, n: usize) -> *u8 {
 pub fn str_strlcpy(d: *u8, s: *const u8, n: usize) -> usize {
     let l = str_strlen(s)
 
-    if n != 0 {
+    if n {
         let k = select(l < n - 1, l, n - 1)
         str_memcpy(d, s, k)
         d[k] = 0
@@ -52,19 +52,19 @@ pub fn str_strlcat(d: *u8, s: *const u8, n: usize) -> usize {
 
 pub fn str_strpbrk(s: *const u8, set: *const u8) -> *u8 {
     let p = s + str_strcspn(s, set)
-    return select(*p != 0, p as *u8, null as *u8)
+    return select(*p, p as *u8, null as *u8)
 }
 
 pub fn str_strsep(sp: **u8, sep: *const u8) -> *u8 {
     let s = *sp
 
-    if s == null {
+    if !s {
         return null
     }
 
     let e = s + str_strcspn(s, sep)
 
-    if *e != 0 {
+    if *e {
         *e = 0
         *sp = e + 1
     } else {
@@ -77,24 +77,24 @@ pub fn str_strsep(sp: **u8, sep: *const u8) -> *u8 {
 pub fn str_strtok_r(src: *u8, sep: *const u8, last: **u8) -> *u8 {
     var s = src
 
-    if s == null {
+    if !s {
         s = *last
 
-        if s == null {
+        if !s {
             return null
         }
     }
 
     s += str_strspn(s, sep)
 
-    if *s == 0 {
+    if !*s {
         *last = null
         return null
     }
 
     let e = s + str_strcspn(s, sep)
 
-    if *e != 0 {
+    if *e {
         *e = 0
         *last = e + 1
     } else {
@@ -161,7 +161,7 @@ fn two_way(hay: *const u8, end_in: *const u8, n: *const u8, l: usize, grow_in: b
 
     var mem0: usize = 0
 
-    if str_memcmp(n, n + p, ms) == 0 {
+    if !str_memcmp(n, n + p, ms) {
         mem0 = l - p
     } else {
         p = select(ms > l - ms, ms, l - ms + 1)
@@ -185,7 +185,7 @@ fn two_way(hay: *const u8, end_in: *const u8, n: *const u8, l: usize, grow_in: b
 
             let z = str_memchr(end, 0, l | 63) as *const u8
 
-            if z != null {
+            if z {
                 end = z
                 grow = false
             } else {
@@ -195,7 +195,7 @@ fn two_way(hay: *const u8, end_in: *const u8, n: *const u8, l: usize, grow_in: b
 
         var k = shift[h[l - 1]] as usize
 
-        if k != 0 {
+        if k {
             h += k
             mem = 0
             continue
@@ -235,7 +235,7 @@ pub fn str_memmem(hay: *const void, hl: usize, needle: *const void, nl: usize) -
     var h: *const u8 = hay
     let n: *const u8 = needle
 
-    if nl == 0 {
+    if !nl {
         return h as *void
     }
 
@@ -255,12 +255,12 @@ pub fn str_memmem(hay: *const void, hl: usize, needle: *const void, nl: usize) -
     loop {
         let p = str_memchr(h, n[0] as i32, (last - h) as usize + 1) as *const u8
 
-        if p == null {
+        if !p {
             return null
         }
 
         if p[1] == n[1] {
-            if str_memcmp(p + 2, n + 2, nl - 2) == 0 {
+            if !str_memcmp(p + 2, n + 2, nl - 2) {
                 return p as *void
             }
 
@@ -289,10 +289,10 @@ fn strstr_short(hay: *const u8, nv: v16, n0: u8, need: u32, rest: **const u8) ->
         let z = zero_mask16(hv)
         var stop = eq_mask16(hv, first) | z
 
-        while stop != 0 {
+        while stop {
             let i = ctz(stop)
 
-            if ((z >> i) & 1) != 0 {
+            if (z >> i) & 1 {
                 return null
             }
 
@@ -319,7 +319,7 @@ pub fn str_strstr(hay: *const u8, needle: *const u8) -> *u8 {
     var h = hay
     let n = needle
 
-    if n[0] == 0 {
+    if !n[0] {
         return h as *u8
     }
 
@@ -327,11 +327,11 @@ pub fn str_strstr(hay: *const u8, needle: *const u8) -> *u8 {
         let nv = v16.load(n)
         let nz = zero_mask16(nv)
 
-        if nz != 0 {
+        if nz {
             var rest: *const u8 = null
             let p = strstr_short(h, nv, n[0], (1u32 << ctz(nz)) - 1, &rest)
 
-            if p != null || rest == null {
+            if p || !rest {
                 return p as *u8
             }
 
@@ -348,21 +348,21 @@ pub fn str_strstr(hay: *const u8, needle: *const u8) -> *u8 {
     loop {
         h += str_strcspn(h, first)
 
-        if *h == 0 {
+        if !*h {
             return null
         }
 
         var j: usize = 1
 
-        while n[j] != 0 && h[j] == n[j] {
+        while n[j] && h[j] == n[j] {
             j += 1
         }
 
-        if n[j] == 0 {
+        if !n[j] {
             return h as *u8
         }
 
-        if h[j] == 0 {
+        if !h[j] {
             return null
         }
 

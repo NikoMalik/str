@@ -23,7 +23,7 @@ _TOKEN = re.compile(
 )
 
 PRIMITIVES = {
-    'void': T.VOID, 'bool': T.INT,
+    'void': T.VOID, 'bool': T.BOOL,
     'i8': T.CHAR, 'u8': T.UCHAR, 'i16': T.SHORT, 'u16': T.USHORT,
     'i32': T.INT, 'u32': T.UINT, 'i64': T.LONG, 'u64': T.ULONG,
     'isize': T.LONG, 'usize': T.ULONG,
@@ -34,8 +34,8 @@ PRIMITIVES = {
 CONSTANTS = {
     'SIZE_MAX': (T.ULONG, 0xffffffffffffffff),
     'PTRDIFF_MAX': (T.ULONG, 0x7fffffffffffffff),
-    'true': (T.INT, 1),
-    'false': (T.INT, 0),
+    'true': (T.BOOL, 1),
+    'false': (T.BOOL, 0),
     'null': (T.pointer(T.VOID), 0),
 }
 
@@ -926,7 +926,9 @@ class SKParser:
             if not c.type.decay().scalar:
                 c.token.error('select condition must be scalar')
             a, b = yes.type.decay(), no.type.decay()
-            if a.kind == b.kind == 'int':
+            if a.is_bool and b.is_bool:
+                ty = T.BOOL
+            elif a.kind == b.kind == 'int':
                 ty = T.arithmetic(a, b)
             elif a == b or a.kind == 'ptr' and (b.kind == 'ptr' or const(no) == 0):
                 ty = a
@@ -1019,7 +1021,7 @@ class SKParser:
                 val = decay(val)
                 if not val.type.scalar:
                     t.error('! needs a scalar')
-                lhs = Expr('unary', T.INT, t, (val,), '!')
+                lhs = Expr('unary', T.BOOL, t, (val,), '!')
             else:
                 if val.type.kind != 'int':
                     t.error('unary arithmetic needs an integer')
@@ -1117,7 +1119,7 @@ class SKParser:
         if op.text in ('&&', '||'):
             if not a.scalar or not b.scalar:
                 op.error('logical operands must be scalar')
-            return Expr('binary', T.INT, op, (lhs, rhs), op.text)
+            return Expr('binary', T.BOOL, op, (lhs, rhs), op.text)
         if op.text in ('+', '-') and (a.kind == 'ptr' or b.kind == 'ptr'):
             if a.kind == 'ptr' and b.kind == 'int':
                 return Expr('binary', a, op, (lhs, cast(rhs, T.LONG)), op.text)
@@ -1131,7 +1133,7 @@ class SKParser:
                 rhs = cast(rhs, a)
             else:
                 lhs = cast(lhs, b)
-            return Expr('binary', T.INT, op, (lhs, rhs), op.text)
+            return Expr('binary', T.BOOL, op, (lhs, rhs), op.text)
         try:
             ty = T.arithmetic(a, b)
         except ValueError as e:
@@ -1141,7 +1143,7 @@ class SKParser:
             lhs, rhs = cast(lhs, res), cast(rhs, T.promote(b))
         else:
             lhs, rhs = cast(lhs, ty), cast(rhs, ty)
-            res = T.INT if op.text in ('==', '!=', '<', '>', '<=', '>=') else ty
+            res = T.BOOL if op.text in ('==', '!=', '<', '>', '<=', '>=') else ty
         return Expr('binary', res, op, (lhs, rhs), op.text)
 
 

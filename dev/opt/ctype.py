@@ -42,6 +42,7 @@ class Type:
     count: int | None = None
     params: tuple = ()
     qualifiers: frozenset = frozenset()
+    is_bool: bool = False
 
     @property
     def size(self):
@@ -80,7 +81,9 @@ class Type:
         return pointer(self.base) if self.kind == 'array' else pointer(self) if self.kind == 'function' else self.plain
 
     def __str__(self):
-        if self.kind == 'int':
+        if self.is_bool:
+            text = 'bool'
+        elif self.kind == 'int':
             text = ('i' if self.signed else 'u') + str(self.bits)
         elif self.kind == 'ptr':
             text = str(self.base) + '*'
@@ -98,6 +101,7 @@ class Type:
 
 
 VOID = Type('void')
+BOOL = Type('int', 32, False, 0, is_bool=True)
 CHAR = Type('int', 8, True, 1)
 UCHAR = Type('int', 8, False, 1)
 SHORT = Type('int', 16, True, 2)
@@ -158,6 +162,8 @@ def integer_type(text, value):
 
 
 def convert_integer(value, type_):
+    if type_.is_bool:
+        return int(bool(value))
     value &= (1 << type_.bits) - 1
     return value - (1 << type_.bits) if type_.signed and value >= 1 << (type_.bits - 1) else value
 

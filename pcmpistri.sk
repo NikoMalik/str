@@ -25,14 +25,14 @@ fn load_set16(set: *const u8, out: *v16) -> bool {
         var valid: usize
         v = load16_from(set, &valid)
 
-        if (zero_mask16(v) & ((1u32 << valid) - 1)) == 0 {
+        if !(zero_mask16(v) & ((1u32 << valid) - 1)) {
             let iota = v16.bytes(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
             let idx = iota - v16.splat(valid as i8)
             v = v | v16.loada(set + valid).shuffle(idx)
         }
     }
 
-    if zero_mask16(v) != 0 || set[16] == 0 {
+    if zero_mask16(v) || !set[16] {
         *out = v
         return true
     }
@@ -63,7 +63,7 @@ fn after_head(s: *const u8, valid: usize) -> *const u8 {
 fn cspn_index(set: v16, text: v16) -> u32 {
     var i = set.cmpistri(text, CSPN_MODE)
 
-    if i == 16 && set.cmpistrz(text, CSPN_MODE) != 0 {
+    if i == 16 && set.cmpistrz(text, CSPN_MODE) {
         i = ctz(zero_mask16(text))
     }
 
@@ -97,11 +97,11 @@ fn cspn2_index(set1: v16, set2: v16, text: v16) -> u32 {
     let m = set1.cmpistrm(text, CSPN_MASK_MODE).low32() |
             set2.cmpistrm(text, CSPN_MASK_MODE).low32()
 
-    if m != 0 {
+    if m {
         return ctz(m)
     }
 
-    if set1.cmpistrz(text, CSPN_MASK_MODE) != 0 {
+    if set1.cmpistrz(text, CSPN_MASK_MODE) {
         return ctz(zero_mask16(text))
     }
 

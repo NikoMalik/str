@@ -21,7 +21,7 @@ def ir_ty(t):
 
 def strip_casts(e):
     while e.kind == 'cast' and e.type.kind in ('int', 'ptr') and e.args[0].type.decay().kind in ('int', 'ptr') \
-            and (e.type.kind == 'ptr' and e.args[0].type.decay().kind == 'ptr' or ir_ty(e.type).bits >= ir_ty(e.args[0].type.decay()).bits):
+            and (e.type.is_bool or e.type.kind == 'ptr' and e.args[0].type.decay().kind == 'ptr' or ir_ty(e.type).bits >= ir_ty(e.args[0].type.decay()).bits):
         e = e.args[0]
     return e
 
@@ -95,6 +95,11 @@ class Lower:
         if target.kind == 'void':
             return None
         a, b = ir_ty(source), ir_ty(target)
+        if target.is_bool:
+            if source.is_bool:
+                return v
+            c = self.emit('icmp', [v, self.const(a, 0)], I1, pred='ne')
+            return self.emit('zext', [c], b)
         if a is b:
             return v
         if a.is_int and b.is_int:
@@ -381,7 +386,20 @@ class Lower:
             self.cond(e.args[1], yes, no, weights, unpredictable)
             return
         if k == 'unary' and e.value == '!':
-            self.cond(e.args[0], no, yes, weights[::-1] if weights else None, unpredictable)
+            inner = strip_casts(e.args[0])
+            if inner.type.kind in ('int', 'ptr'):
+                c = const(e.args[0])
+                if c is not None:
+                    self.jump(no if c else yes)
+                    return
+            is_logic = (inner.kind == 'unary' and inner.value == '!'
+                        or inner.kind == 'binary' and inner.value in ('&&', '||', '==', '!=', '<', '>', '<=', '>=', ',')
+                        or inner.kind == 'conditional'
+                        or inner.kind == 'call' and inner.value is not None and inner.value.op in ('expect', 'unpredictable'))
+            if is_logic:
+                self.cond(e.args[0], no, yes, weights[::-1] if weights else None, unpredictable)
+            else:
+                self.branch(self.test(e.args[0], zero=True), yes, no, weights, unpredictable)
             return
         if k == 'binary' and e.value == ',':
             self.expr(e.args[0])

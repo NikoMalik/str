@@ -105,6 +105,8 @@ def cast(expr, type_, explicit=False):
     if source == type_:
         return decay(expr)
     ok = source.kind == type_.kind == 'int' or T.compatible(source, type_)
+    if type_.is_bool:
+        ok |= source.scalar
     if type_.kind == 'ptr':
         ok |= source.kind == 'ptr' and (explicit or source.base.kind == 'void' or type_.base.kind == 'void' or T.compatible(source.base, type_.base))
         ok |= source.kind == 'int' and (explicit or const(expr) == 0)

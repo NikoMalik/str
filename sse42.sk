@@ -14,11 +14,11 @@ fn strspn_pcmpistri(s: *const u8, set: v16) -> usize {
     let z = zero_mask16(set)
     let w = set.low32()
 
-    if (z & 2) != 0 {
+    if z & 2 {
         return str_table.strspn_1(p, s, w as u8)
     }
 
-    if (z & 4) != 0 {
+    if z & 4 {
         return str_table.strspn_2(p, s, w as u8, (w >> 8) as u8)
     }
 
@@ -47,11 +47,11 @@ fn strcspn_pcmpistri(s: *const u8, set: v16) -> usize {
     let z = zero_mask16(set)
     let w = set.low32()
 
-    if (z & 2) != 0 {
+    if z & 2 {
         return str_table.strcspn_1(p, s, w as u8)
     }
 
-    if (z & 4) != 0 {
+    if z & 4 {
         return str_table.strcspn_2(p, s, w as u8, (w >> 8) as u8)
     }
 
@@ -71,7 +71,7 @@ fn strspn_pcmpistrm32(s: *const u8, set1: v16, set2: v16) -> usize {
     let head = load_head16(s, &valid)
     var m = spn2_misses(set1, set2, head)
 
-    if m != 0 && ctz(m) < valid {
+    if m && ctz(m) < valid {
         return ctz(m) as usize
     }
 
@@ -80,7 +80,7 @@ fn strspn_pcmpistrm32(s: *const u8, set1: v16, set2: v16) -> usize {
     loop {
         m = spn2_misses(set1, set2, v16.loada(p))
 
-        if m != 0 {
+        if m {
             return (p - s) as usize + ctz(m) as usize
         }
 
@@ -115,7 +115,7 @@ pub fn strspn_sse42(s: *const u8, set: *const u8) -> usize {
     var set1: v16
     var set2: v16
 
-    unlikely if set[0] == 0 {
+    unlikely if !set[0] {
         return 0
     }
 
@@ -137,7 +137,7 @@ fn cspn_sse42(s: *const u8, set: *const u8) -> usize {
     var set1: v16
     var set2: v16
 
-    unlikely if set[0] == 0 {
+    unlikely if !set[0] {
         return str_strlen(s)
     }
 

@@ -1,7 +1,3 @@
-import common
-import pcmpistri
-import simd
-
 @inline
 fn truffle_bits() -> v32 {
     return v16.bytes(1, 2, 4, 8, 16, 32, 64, -128, 0, 0, 0, 0, 0, 0, 0, 0).broadcast256()

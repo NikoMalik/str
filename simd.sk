@@ -1,5 +1,3 @@
-import common
-
 // Formal reference specifications (@spec) for SMT equivalence & page-safety proofs.
 
 @spec(strlen)
@@ -121,12 +119,12 @@ fn simd_found_before(r: *const u8, end: *const u8) -> *void {
 }
 
 @inline
-fn simd_low_mask(n: usize) -> mask {
+pub fn simd_low_mask(n: usize) -> mask {
     return mask(vec.MASK_ALL).keep_low(n)
 }
 
 @inline
-fn store_cstr_head(d: *u8, s: *const u8, v: vec, m: mask) {
+pub fn store_cstr_head(d: *u8, s: *const u8, v: vec, m: mask) {
     let k = m.through_first()
 
     likely if (usize(d) & PAGE_MASK) <= PAGE_SIZE - vec.BYTES {
@@ -139,7 +137,7 @@ fn store_cstr_head(d: *u8, s: *const u8, v: vec, m: mask) {
 }
 
 @inline
-fn simd_copy_forward(d: *u8, s: *const u8, n: usize) -> *void {
+pub fn simd_copy_forward(d: *u8, s: *const u8, n: usize) -> *void {
     let head = vec.load(s)
     let tail = pack4.load(s + n - pack4.BYTES)
     let skew = vec.BYTES - (usize(d) & (vec.BYTES - 1))
@@ -160,7 +158,7 @@ fn simd_copy_forward(d: *u8, s: *const u8, n: usize) -> *void {
 }
 
 @inline
-fn simd_copy_backward(d: *u8, s: *const u8, n: usize) -> *void {
+pub fn simd_copy_backward(d: *u8, s: *const u8, n: usize) -> *void {
     let head = pack4.load(s)
     let tail = vec.load(s + n - vec.BYTES)
     let end_al: *u8 = align_down(d + n - 1, vec.BYTES)
@@ -191,7 +189,7 @@ fn simd_copy_backward(d: *u8, s: *const u8, n: usize) -> *void {
 }
 
 @inline
-fn simd_fill_loop(d: *u8, v: vec, n: usize) -> *void {
+pub fn simd_fill_loop(d: *u8, v: vec, n: usize) -> *void {
     let p4 = pack4.splat(v)
     store(d, p4)
     let end = d + n - pack4.BYTES

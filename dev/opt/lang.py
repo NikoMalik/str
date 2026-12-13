@@ -112,7 +112,7 @@ class SKParser:
         self.defines = set(k for k, v in (defines or {}).items() if str(v) not in ('0', ''))
         self.includes = [Path(p).resolve() for p in (includes or ())]
         self.dependencies = {self.path}
-        self.imported = {self.path}
+        self.current_file = self.path
         self.records = {}
         self.types = dict(PRIMITIVES)
         self.active_isa = self.unit_isa
@@ -123,6 +123,10 @@ class SKParser:
         self.declarations = []
         self.definitions = []
         self.scopes = [{}]
+        self.file_scopes = {}
+        self.lazy_bodies = {}
+        self.parsed_bodies = set()
+        self.work_bodies = []
         self.func = None
         self.loops = 0
         self.labels = set()
@@ -174,17 +178,40 @@ class SKParser:
         self.i += 1
         return t
 
+    def _demand(self, decl):
+        if decl in self.lazy_bodies and decl not in self.parsed_bodies:
+            fpath, toks, body_idx, req_tok_groups = self.lazy_bodies[decl]
+            self.parsed_bodies.add(decl)
+            self.work_bodies.append((fpath, toks, body_idx, decl, self.unit_isa, None, req_tok_groups))
+
     def lookup(self, name):
-        for s in reversed(self.scopes):
+        for s in reversed(self.scopes[1:]):
             if name in s:
                 return s[name]
+        fscope = self.file_scopes.get(self.current_file)
+        if fscope is not None and name in fscope:
+            d = fscope[name]
+            self._demand(d)
+            return d
+        d = self.scopes[0].get(name)
+        if d is not None:
+            self._demand(d)
+            return d
+        if name.endswith('_jcc'):
+            base = self.scopes[0].get(name[:-4])
+            if base is not None and base.type.kind == 'function' and 'static' not in base.storage:
+                d = Decl(name, base.type, base.token, frozenset({'extern'}), dict(base.attrs), base.params)
+                self.scopes[0][name] = d
+                self.declarations.append(d)
+                return d
         return None
 
-    def bind(self, d, replace_ok=False):
-        scope = self.scopes[-1]
+    def bind(self, d, replace_ok=False, scope=None):
+        scope = self.scopes[-1] if scope is None else scope
         old = scope.get(d.name)
         if old is not None:
-            if len(self.scopes) != 1 or not T.compatible(old.type, d.type) or (old.body is not None and d.body is not None and not replace_ok):
+            in_local = (scope is self.scopes[-1] and len(self.scopes) != 1)
+            if in_local or not T.compatible(old.type, d.type) or (old.body is not None and d.body is not None and not replace_ok):
                 d.token.error('conflicting declaration of ' + d.name)
             if d.type.kind == 'array' and d.type.count is not None:
                 old.type = d.type
@@ -201,55 +228,224 @@ class SKParser:
         scope[d.name] = d
         return d
 
-    def parse_file(self):
-        self.load_tokens(self.path)
-        self.parse_items()
-        return Unit(str(self.path), self.declarations, self.records, self.dependencies, self.definitions)
+    def _collect_package(self):
+        pkg_dir = self.path.parent
+        paths = []
+        seen = set()
 
-    def load_text(self, text, origin):
-        toks = lex_sk(text, origin)
-        self.tokens = [*toks, Token('eof', '', origin)]
-        self.i = 0
+        def add(p):
+            rp = p.resolve()
+            if rp not in seen and rp.is_file() and rp.suffix == '.sk':
+                seen.add(rp)
+                paths.append(rp)
 
-    def load_tokens(self, path):
-        self.load_text(path.read_text(), str(path))
+        for p in sorted(pkg_dir.glob('*.sk')):
+            add(p)
+        for inc in self.includes:
+            if inc.is_file():
+                add(inc)
+            elif inc.is_dir():
+                for p in sorted(inc.glob('*.sk')):
+                    add(p)
+        add(self.path)
 
-    def _find_module(self, name, base_dir):
-        fname = name + '.sk'
-        for entry in (*self.includes, base_dir, self.path.parent):
-            if entry.is_file() and entry.name == fname:
-                return entry.resolve()
-            cand = entry / fname
-            if cand.is_file():
-                return cand.resolve()
-        return None
+        # Shared/template files before compilation units, configs.sk last.
+        def rank(p):
+            if p.stem == 'configs':
+                return (3, p.name)
+            if p.stem == 'common':
+                return (0, p.name)
+            if p.stem not in UNIT_STEMS:
+                return (1, p.name)
+            return (2, p.name)
 
-    def import_module(self, name_tok, base_dir):
-        target = self._find_module(name_tok.text, base_dir)
-        if target is None:
-            if name_tok.text == 'configs':
-                if 'configs' in self.imported:
-                    return
-                self.imported.add('configs')
+        paths.sort(key=rank)
+        for p in paths:
+            self.dependencies.add(p)
+        sources = [(p, [*lex_sk(p.read_text(), str(p)), Token('eof', '', str(p))]) for p in paths]
+        has_configs = any(p.stem == 'configs' for p, _ in sources)
+        owned = {self.path}
+        if self.path.stem == 'dispatch':
+            if has_configs:
+                for p, _ in sources:
+                    if p.stem == 'configs':
+                        owned.add(p)
+            elif any(p.stem == 'common' for p, _ in sources):
                 dev_dir = str(Path(__file__).resolve().parent.parent)
                 if dev_dir not in sys.path:
                     sys.path.insert(0, dev_dir)
                 import rules
-                text = rules.make(self.path.parent)
-                saved = (self.tokens, self.i)
-                self.load_text(text, str(self.path.parent / 'configs.sk'))
-                self.parse_items(base_dir=self.path.parent)
-                self.tokens, self.i = saved
-                return
-            name_tok.error('cannot find module %s.sk' % name_tok.text)
-        self.dependencies.add(target)
-        if target in self.imported:
-            return
-        self.imported.add(target)
-        saved = (self.tokens, self.i)
-        self.load_tokens(target)
-        self.parse_items(base_dir=target.parent)
-        self.tokens, self.i = saved
+                cfg_path = (pkg_dir / 'configs.sk').resolve()
+                text = rules.make(pkg_dir)
+                sources.append((cfg_path, [*lex_sk(text, str(cfg_path)), Token('eof', '', str(cfg_path))]))
+                owned.add(cfg_path)
+                has_configs = True
+        return sources, owned, has_configs
+
+    def _scan_file(self, fpath, toks):
+        self.current_file, self.tokens, self.i = fpath, toks, 0
+        items = []
+
+        def walk():
+            while self.token.kind != 'eof' and self.token.text != '}':
+                if self.take(';'):
+                    continue
+                if self.take('when'):
+                    neg = bool(self.take('!'))
+                    flag = self.ident().text
+                    active = (flag not in self.defines) if neg else (flag in self.defines)
+                    if not active:
+                        self.skip_balanced('{', '}')
+                    else:
+                        self.expect('{')
+                        walk()
+                        self.expect('}')
+                    continue
+                attrs = self.parse_attrs()
+                when = attrs.pop('when', None)
+                if not self.eval_when(when):
+                    self.skip_item()
+                    continue
+                is_pub = bool(self.take('pub'))
+                is_ext = bool(self.take('extern'))
+                is_internal = attrs.pop('internal', False)
+                if self.token.text not in ('struct', 'enum', 'type', 'fn', 'const', 'var'):
+                    self.token.error('unexpected token %r at top level' % self.token.text)
+                kind = self.token.text
+                self.i += 1
+                start = self.i
+                items.append((fpath, toks, attrs, is_pub, is_ext, is_internal, kind, start))
+                self.skip_item()
+
+        walk()
+        return items
+
+    def parse_file(self):
+        sources, owned, has_configs = self._collect_package()
+        items = []
+        for fpath, toks in sources:
+            items.extend(self._scan_file(fpath, toks))
+
+        # Pass 1A: forward struct names, enums, type aliases, compile-time scalar consts, and struct layouts.
+        pending_structs = []
+        pending_consts = []
+        for idx, (fpath, toks, attrs, is_pub, is_ext, is_internal, kind, start) in enumerate(items):
+            if kind == 'struct':
+                self.current_file, self.tokens, self.i = fpath, toks, start
+                sname = self.ident()
+                self.records.setdefault(sname.text, T.Record(sname.text))
+                if self.token.text == '{':
+                    pending_structs.append((fpath, toks, start))
+        for idx, (fpath, toks, attrs, is_pub, is_ext, is_internal, kind, start) in enumerate(items):
+            self.current_file, self.tokens, self.i = fpath, toks, start
+            if kind == 'enum':
+                self.parse_enum()
+            elif kind == 'type':
+                name = self.ident()
+                self.expect('=')
+                self.types[name.text] = self.parse_type()
+                self.take(';')
+            elif kind == 'const' and not is_pub and not is_ext and not is_internal:
+                pending_consts.append((idx, fpath, toks, start))
+
+        handled_consts = set()
+        while pending_consts:
+            remaining = []
+            progressed = False
+            for idx, fpath, toks, start in pending_consts:
+                self.current_file, self.tokens, self.i = fpath, toks, start
+                try:
+                    cname = self.ident()
+                    ty = self.parse_type() if self.take(':') else None
+                    if not self.take('=') or self.token.text == '{':
+                        continue
+                    init = self.initializer()
+                    if init.expr is not None and (ty is None or ty.kind in ('int', 'ptr')):
+                        val = const(init.expr)
+                        if val is not None:
+                            cty = ty if ty is not None else init.expr.type
+                            val = T.convert_integer(val, cty) if cty.kind == 'int' else val
+                            self.bind(Decl(cname.text, cty, cname, frozenset({'const_val'}), init=val))
+                            handled_consts.add(idx)
+                            progressed = True
+                            continue
+                except Error:
+                    remaining.append((idx, fpath, toks, start))
+            if not progressed:
+                break
+            pending_consts = remaining
+
+        while pending_structs:
+            remaining = []
+            progressed = False
+            last_err = None
+            for fpath, toks, start in pending_structs:
+                self.current_file, self.tokens, self.i = fpath, toks, start
+                try:
+                    self.parse_struct()
+                    progressed = True
+                except Error as e:
+                    last_err = e
+                    remaining.append((fpath, toks, start))
+            if not progressed:
+                raise last_err
+            pending_structs = remaining
+
+        # Pass 1B: function signatures & non-owned public/internal global declarations.
+        pending_globals = []
+        self.set_active_isa(self.unit_isa)
+        for idx, (fpath, toks, attrs, is_pub, is_ext, is_internal, kind, start) in enumerate(items):
+            if idx in handled_consts or kind in ('enum', 'type', 'struct'):
+                continue
+            self.current_file, self.tokens, self.i = fpath, toks, start
+            is_owned = fpath in owned
+            eff_pub = is_pub or (is_internal and 'STR_TEST' in self.defines)
+            storage = set()
+            if not eff_pub and not is_ext:
+                storage.add('static')
+            if is_ext:
+                storage.add('extern')
+            if attrs.get('always_inline'):
+                storage.add('static')
+                storage.add('inline')
+            if kind == 'fn':
+                self._pass1_fn(fpath, toks, start, dict(attrs), frozenset(storage), is_pub, is_internal, is_owned)
+            elif kind in ('const', 'var'):
+                readonly = (kind == 'const')
+                if is_owned:
+                    pending_globals.append((fpath, toks, start, frozenset(storage), dict(attrs), readonly))
+                elif is_pub or is_internal:
+                    gname = self.ident()
+                    if self.take(':'):
+                        ty = self.parse_type()
+                        if readonly:
+                            ty = self.qualify_const(ty)
+                        d = self.bind(Decl(gname.text, ty, gname, frozenset({'extern'}), dict(attrs)))
+                        if d not in self.declarations:
+                            self.declarations.append(d)
+
+        # Standalone compilation / dev/rules.py before configs.sk exists.
+        if not has_configs and self.path.stem != 'dispatch' and 'str_table' in self.records and 'str_table' not in self.scopes[0]:
+            ty = T.Type('struct', base=self.records['str_table'])
+            d = self.bind(Decl('str_table', ty, Token('ident', 'str_table', str(self.path)), frozenset({'extern'})))
+            if d not in self.declarations:
+                self.declarations.append(d)
+
+        # Pass 2A: owned global initializers (configs.sk first when owned by dispatch so section order is preserved).
+        pending_globals.sort(key=lambda g: (0 if g[0].stem == 'configs' else 1))
+        for fpath, toks, start, storage, attrs, readonly in pending_globals:
+            self.current_file, self.tokens, self.i = fpath, toks, start
+            self.parse_global(storage, attrs, readonly)
+
+        # Pass 2B: owned / matching @isa function bodies + demand-loaded shared helpers.
+        while self.work_bodies:
+            fpath, toks, body_idx, decl, target_isa, opt_w, req_tok_groups = self.work_bodies.pop(0)
+            self.current_file, self.tokens, self.i = fpath, toks, body_idx
+            self.set_active_isa(target_isa, opt_w)
+            self._parse_fn_body(decl, req_tok_groups)
+        self.set_active_isa(self.unit_isa)
+        self.current_file = self.path
+        return Unit(str(self.path), self.declarations, self.records, self.dependencies, self.definitions)
 
     def parse_attrs(self):
         attrs = {}
@@ -373,13 +569,24 @@ class SKParser:
         self.token.error('unterminated ' + open_tok)
 
     def skip_item(self):
+        start_i = self.i
         while self.token.kind != 'eof':
-            if self.token.text == '{':
-                self.skip_balanced('{', '}')
+            t = self.token.text
+            if t == '}':
                 return
+            if t == '{':
+                self.skip_balanced('{', '}')
+                self.take(';')
+                return
+            if t == '(':
+                self.skip_balanced('(', ')')
+                continue
+            if t == '[':
+                self.skip_balanced('[', ']')
+                continue
             if self.take(';'):
                 return
-            if self.token.text in ('fn', 'pub', 'extern', 'var', 'const', 'struct', 'enum', 'type', 'import', 'when', '@') and self.token.line != self.prev().line:
+            if self.i > start_i and t in ('fn', 'pub', 'extern', 'var', 'const', 'struct', 'enum', 'type', 'when', '@') and self.token.line != self.prev().line:
                 return
             self.i += 1
 
@@ -459,61 +666,6 @@ class SKParser:
             return T.Type('struct', base=self.records[t.text])
         t.error('unknown type ' + t.text)
 
-    def parse_items(self, base_dir=None):
-        base_dir = base_dir or self.path.parent
-        while self.token.kind != 'eof' and self.token.text != '}':
-            if self.take(';'):
-                continue
-            if self.take('import'):
-                self.import_module(self.ident(), base_dir)
-                self.take(';')
-                continue
-            if self.take('when'):
-                neg = bool(self.take('!'))
-                flag = self.ident().text
-                active = (flag not in self.defines) if neg else (flag in self.defines)
-                if not active:
-                    self.skip_balanced('{', '}')
-                else:
-                    self.expect('{')
-                    self.parse_items(base_dir)
-                    self.expect('}')
-                continue
-            attrs = self.parse_attrs()
-            when = attrs.pop('when', None)
-            if not self.eval_when(when):
-                self.skip_item()
-                continue
-            is_pub = bool(self.take('pub'))
-            is_ext = bool(self.take('extern'))
-            is_internal = attrs.pop('internal', False)
-            if is_internal and 'STR_TEST' in self.defines:
-                is_pub = True
-            storage = set()
-            if not is_pub and not is_ext:
-                storage.add('static')
-            if is_ext:
-                storage.add('extern')
-            if attrs.get('always_inline'):
-                storage.add('inline')
-            if self.take('struct'):
-                self.parse_struct()
-            elif self.take('enum'):
-                self.parse_enum()
-            elif self.take('type'):
-                name = self.ident()
-                self.expect('=')
-                self.types[name.text] = self.parse_type()
-                self.take(';')
-            elif self.take('fn'):
-                self.parse_fn(frozenset(storage), attrs)
-            elif self.take('const'):
-                self.parse_global(frozenset(storage), attrs, readonly=True)
-            elif self.take('var'):
-                self.parse_global(frozenset(storage), attrs, readonly=False)
-            else:
-                self.token.error('unexpected token %r at top level' % self.token.text)
-
     def parse_struct(self):
         name = self.ident()
         rec = self.records.setdefault(name.text, T.Record(name.text))
@@ -571,27 +723,91 @@ class SKParser:
             conds.append(e)
         return conds, disjoint, param_aligns
 
-    def parse_fn(self, storage, attrs):
+    def _pass1_fn(self, fpath, toks, start, attrs, storage, is_pub, is_internal, is_owned):
         isa_list = attrs.pop('isa_list', None)
         if isa_list:
-            start_i = self.i
             saved_isa = (self.active_isa, self.active_w)
-            end_i = None
             for target_isa, opt_w in isa_list:
-                self.i = start_i
+                self.i = start
                 self.set_active_isa(target_isa, opt_w)
-                want_body = (self.path.stem == target_isa) or (self.path.stem not in UNIT_STEMS and target_isa == self.unit_isa)
                 sub_attrs = dict(attrs)
                 if 'requires_toks' in attrs:
                     sub_attrs['requires_toks'] = list(attrs['requires_toks'])
-                self._parse_one_fn(storage, sub_attrs, isa_suffix=target_isa, emit_body=want_body)
-                end_i = self.i
-            self.i = end_i
+                fn_name, fn_ty, name, params, fn_attrs, req_tok_groups, has_body = self._parse_fn_sig(sub_attrs, isa_suffix=target_isa)
+                want_body = (self.path.stem == target_isa) or (self.path.stem not in UNIT_STEMS and target_isa == self.unit_isa)
+                if has_body and want_body:
+                    d = self.bind(Decl(fn_name, fn_ty, name, storage, fn_attrs, params))
+                    if d not in self.declarations:
+                        self.declarations.append(d)
+                    d.params = params
+                    self.parsed_bodies.add(d)
+                    self.work_bodies.append((fpath, toks, self.i, d, target_isa, opt_w, req_tok_groups))
+                else:
+                    ext_storage = (storage - {'static', 'inline'}) | {'extern'}
+                    d = self.bind(Decl(fn_name, fn_ty, name, frozenset(ext_storage), fn_attrs, params))
+                    if d not in self.declarations:
+                        self.declarations.append(d)
             self.set_active_isa(saved_isa[0])
             return
-        self._parse_one_fn(storage, attrs, isa_suffix=None, emit_body=True)
 
-    def _parse_one_fn(self, storage, attrs, isa_suffix=None, emit_body=True):
+        if attrs.get('spec'):
+            if self.path.stem != 'sse2' and not is_owned:
+                return
+            fn_name, fn_ty, name, params, fn_attrs, req_tok_groups, has_body = self._parse_fn_sig(attrs)
+            if has_body:
+                d = self.bind(Decl(fn_name, fn_ty, name, storage, fn_attrs, params), scope=self.file_scopes.setdefault(fpath, {}))
+                if d not in self.declarations:
+                    self.declarations.append(d)
+                d.params = params
+                self.parsed_bodies.add(d)
+                self.work_bodies.append((fpath, toks, self.i, d, self.unit_isa, None, req_tok_groups))
+            return
+
+        if not is_owned and not is_pub and not is_internal and fpath.stem in UNIT_STEMS:
+            return
+
+        fn_name, fn_ty, name, params, fn_attrs, req_tok_groups, has_body = self._parse_fn_sig(attrs)
+        if not has_body:
+            d = self.bind(Decl(fn_name, fn_ty, name, storage | {'extern'}, fn_attrs, params))
+            if d not in self.declarations:
+                self.declarations.append(d)
+            return
+
+        if attrs.get('always_inline') and is_pub:
+            d = self.bind(Decl(fn_name, fn_ty, name, storage, fn_attrs, params))
+            if d not in self.declarations:
+                self.declarations.append(d)
+            d.params = params
+            self.lazy_bodies[d] = (fpath, toks, self.i, req_tok_groups)
+            return
+
+        if is_pub or is_internal:
+            if is_owned:
+                d = self.bind(Decl(fn_name, fn_ty, name, storage, fn_attrs, params))
+                if d not in self.declarations:
+                    self.declarations.append(d)
+                d.params = params
+                self.parsed_bodies.add(d)
+                self.work_bodies.append((fpath, toks, self.i, d, self.unit_isa, None, req_tok_groups))
+            else:
+                ext_storage = (storage - {'static', 'inline'}) | {'extern'}
+                d = self.bind(Decl(fn_name, fn_ty, name, frozenset(ext_storage), fn_attrs, params))
+                if d not in self.declarations:
+                    self.declarations.append(d)
+            return
+
+        # File-private function (owned file or non-unit template file like simd.sk).
+        d = self.bind(Decl(fn_name, fn_ty, name, storage, fn_attrs, params), scope=self.file_scopes.setdefault(fpath, {}))
+        if d not in self.declarations:
+            self.declarations.append(d)
+        d.params = params
+        if is_owned:
+            self.parsed_bodies.add(d)
+            self.work_bodies.append((fpath, toks, self.i, d, self.unit_isa, None, req_tok_groups))
+        else:
+            self.lazy_bodies[d] = (fpath, toks, self.i, req_tok_groups)
+
+    def _parse_fn_sig(self, attrs, isa_suffix=None):
         name = self.ident()
         fn_name = name.text
         if isa_suffix and not fn_name.endswith('_' + isa_suffix):
@@ -639,23 +855,13 @@ class SKParser:
             inline_req_toks.append(self.tokens[start:self.i])
         req_tok_groups = attrs.pop('requires_toks', []) + inline_req_toks
         fn_ty = T.function(ret, [p.type for p in params])
-        if self.token.text != '{':
-            d = self.bind(Decl(fn_name, fn_ty, name, storage | {'extern'}, attrs, params))
-            if d not in self.declarations:
-                self.declarations.append(d)
+        has_body = (self.token.text == '{')
+        if not has_body:
             self.take(';')
-            return
-        if not emit_body:
-            ext_storage = (storage - {'static', 'inline'}) | {'extern'}
-            d = self.bind(Decl(fn_name, fn_ty, name, frozenset(ext_storage), attrs, params))
-            if d not in self.declarations:
-                self.declarations.append(d)
-            self.skip_balanced('{', '}')
-            return
-        d = self.bind(Decl(fn_name, fn_ty, name, storage, attrs, params))
-        if d not in self.declarations:
-            self.declarations.append(d)
-        d.params = params
+        return fn_name, fn_ty, name, params, attrs, req_tok_groups, has_body
+
+    def _parse_fn_body(self, d, req_tok_groups):
+        params = d.params
         self.func, self.labels, self.gotos = d, set(), []
         self.scopes.append({})
         for p in params:
@@ -667,7 +873,7 @@ class SKParser:
             if not tgroup:
                 continue
             saved_stream = (self.tokens, self.i)
-            self.tokens = [*tgroup, Token('eof', '', str(self.path))]
+            self.tokens = [*tgroup, Token('eof', '', str(self.current_file))]
             self.i = 0
             while self.token.kind != 'eof':
                 req_exprs.append(self.expr())

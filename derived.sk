@@ -1,5 +1,3 @@
-import common
-
 pub fn str_bcmp(a: *const void, b: *const void, n: usize) -> i32 {
     return str_memcmp(a, b, n)
 }
@@ -20,6 +18,7 @@ pub fn str_mempcpy(d: *void, s: *const void, n: usize) -> *void {
     return (*u8)(str_memcpy(d, s, n)) + n
 }
 
+@returns(d)
 pub fn str_strncat(d: *u8, s: *const u8, n: usize) -> *u8 {
     let e = d + str_strlen(d)
     let k = str_strnlen(s, n)

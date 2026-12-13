@@ -1,6 +1,3 @@
-import common
-import pcmpistri
-
 fn strspn_pcmpistri(s: *const u8, set: v16) -> usize {
     let (head, valid) = load_head16(s)
     var i = set.cmpistri(head, SPN_MODE)

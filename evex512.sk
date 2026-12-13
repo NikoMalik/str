@@ -1,6 +1,3 @@
-import common
-import simd
-
 @inline
 fn low_mask64(n: usize) -> m64 {
     return bzhi(~0u64, u32(n))

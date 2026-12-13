@@ -232,7 +232,7 @@ proof_oracle = command(
 
 PROOF_INPUTS = [
     "$(S)/dev/proof/prove.py", "$(S)/dev/proof/machine.py", "$(S)/dev/proof/smt.py",
-    "$(S)/dev/proof/targets.py", "$(S)/dev/x86.py", "$(S)/dev/elf.py", "$(S)/common.sk",
+    "$(S)/dev/proof/targets.py", "$(S)/dev/x86.py", "$(S)/dev/elf.py", *SK_SOURCES,
 ]
 
 proof_check_smt = command(

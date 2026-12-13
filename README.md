@@ -24,15 +24,16 @@ routines.
 python3 dev/style.py --check   # the formatting gate CI runs
 ```
 
-The library: `common.sk`, `dispatch_types.sk`, `dispatch.sk`, `derived.sk`,
-`sse2.sk`, `sse42.sk`, `avx2.sk`, `evex.sk`, `evex512.sk`, `pcmpistri.sk`.
+The library (a single `.sk` package, no `import`s): `common.sk`, `dispatch.sk`,
+`derived.sk`, `simd.sk`, `sse2.sk`, `sse42.sk`, `avx2.sk`, `evex.sk`,
+`evex512.sk`, `pcmpistri.sk`.
 The compiler: `dev/strcc.py`, `dev/opt/*`, `dev/x86.py`, `dev/encode.py`.
 Entry alignment is chosen statically by the compiler's hardware model
 (`auto_phase` in `dev/opt/asm.py`, with optional overrides in
 `dev/phases.json` and `dev/profiles.json`).
 
-`configs.sk`, the table `dispatch.sk` imports, is generated at build time into
-`.build/configs.sk` by `dev/rules.py` from fleet measurements
+`configs.sk`, the dispatch table part of the package, is generated at build time
+into `.build/configs.sk` by `dev/rules.py` from fleet measurements
 (`dev/lab/fleet/`). The bench that takes them is `dev/lab`, which needs a C
 compiler and a glibc to be taken against, so CI does not build it; see
 [dev/lab/README.md](dev/lab/README.md).

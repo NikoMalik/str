@@ -27,14 +27,7 @@ UNITS = {
     'evex': ('SSE42', 'AVX2', 'AVX512'),
     'evex512': ('SSE42', 'AVX2', 'AVX512'),
 }
-FAMILIES = {
-    'copy_no': ('d: *u8, s: *const u8, n: usize', '*void'),
-    'copy_of': ('d: *u8, s: *const u8, n: usize', '*void'),
-    'copy_ob': ('d: *u8, s: *const u8, n: usize', '*void'),
-    'fill': ('d: *u8, c: i32, n: usize', '*void'),
-    'cmp': ('a: *const u8, b: *const u8, n: usize', 'i32'),
-    'chr': ('s: *const u8, c: u8, n: usize', '*void'),
-}
+FAMILIES = ('copy_no', 'copy_of', 'copy_ob', 'fill', 'cmp', 'chr')
 ROWS = (4, 4, 4, 4, 4)
 SETTINGS = {
     'scan_tables': ['0', '256', '512', '1024', '2048', '4096', str(objective.NEVER)],
@@ -45,36 +38,27 @@ SETTING_DEFAULTS = {'scan_tables': str(objective.NEVER), 'fill_probe': '4096', '
 PROBE_DEFAULT = 4096
 
 
-def signature(params, ret):
-    p = re.sub(r'\s+', ' ', params).strip()
-    r = re.sub(r'\s+', ' ', ret).strip()
-    return p, r
-
-
 class Sources:
-    """Discover all declared slots, candidates, class kernels, and STR_* bits from .sk modules."""
+    """Discover all declared slots, candidates, class kernels, and STR_* bits from the .sk package."""
 
     def __init__(self, root):
         self.root = Path(root)
-        disp = (self.root / 'dispatch_types.sk').read_text()
+        disp = (self.root / 'dispatch.sk').read_text()
         self.bits = {k: int(v, 0) for k, v in re.findall(r'STR_(\w+)\s*=\s*(\d+|0x[0-9a-fA-F]+)', disp)}
         common = (self.root / 'common.sk').read_text()
         tbody = re.search(r'struct str_table \{(.*?)\n\}', common, re.S).group(1)
         self.slots = []
-        self.slot_sig = {}
         self.params = []
         for line in tbody.splitlines():
             m = re.match(r'\s*(\w+)\s*:\s*fn\((.*?)\)\s*->\s*([^,\n]+)', line)
             if m:
                 self.slots.append(m.group(1))
-                self.slot_sig[m.group(1)] = signature(m.group(2), m.group(3))
                 continue
             m = re.match(r'\s*(\w+)\s*:\s*usize\s*,?', line)
             if m:
                 self.params.append(m.group(1))
 
         self.unit = {}
-        self.prototype = {}
         self.candidates = {s: [] for s in self.slots}
         self.kernels = {f: [] for f in FAMILIES}
         longest = sorted(self.slots, key=len, reverse=True)
@@ -94,29 +78,11 @@ class Sources:
                         seen_kernels.add((fam, name))
                         self.kernels[fam].append((name, int(lo), int(hi)))
                         self.unit[name] = unit
-                        self.prototype[name] = FAMILIES[fam]
                 slot = next((s for s in longest if re.fullmatch(r'%s_(%s|rep)(_[a-z0-9]+)?' % (s, '|'.join(UNITS)), name)), None)
                 if slot and not name.endswith('_jcc') and (slot, name) not in seen_cands:
                     seen_cands.add((slot, name))
                     self.candidates[slot].append(name)
                     self.unit[name] = unit
-                    self.prototype[name] = self.slot_sig[slot]
-
-        # Also honor any @kernel(...) extern fn annotations still in common.sk if not annotated on pub fn
-        defined_units = {}
-        for unit in UNITS:
-            u_ast = parse_file(self.root / (unit + '.sk'), defines={'STR_TEST': '1'}, isa=unit)
-            for d in u_ast.definitions:
-                if d.body is not None and 'static' not in d.storage:
-                    defined_units[d.name] = unit
-        for fam, lo, hi, name in re.findall(
-            r'^@kernel\((\w+),\s*(\d+)\.\.(\d+)\)\s+extern fn (\w+)\(', common, re.M
-        ):
-            if (fam, name) not in seen_kernels and name in defined_units:
-                seen_kernels.add((fam, name))
-                self.kernels[fam].append((name, int(lo), int(hi)))
-                self.unit[name] = defined_units[name]
-                self.prototype[name] = FAMILIES[fam]
 
         # Every candidate & kernel has a _jcc twin (cloned by strcc.py when referenced)
         for fns in self.candidates.values():
@@ -124,13 +90,11 @@ class Sources:
                 tw = name + '_jcc'
                 fns.append(tw)
                 self.unit[tw] = self.unit[name]
-                self.prototype[tw] = self.prototype[name]
         for ks in self.kernels.values():
             for name, lo, hi in list(ks):
                 tw = name + '_jcc'
                 ks.append((tw, lo, hi))
                 self.unit[tw] = self.unit[name]
-                self.prototype[tw] = self.prototype[name]
 
         rank_u = list(UNITS)
         for slot, fns in self.candidates.items():
@@ -164,10 +128,6 @@ class Sources:
 
     def classes(self, facts):
         return [slot for slot in ('%s.%d' % (fam, k) for fam in FAMILIES for k in range(64)) if self.order(slot, facts)]
-
-    def declaration(self, name):
-        params, ret = self.prototype[name]
-        return 'extern fn %s(%s) -> %s' % (name, params, ret)
 
 
 def name_of(facts):
@@ -274,10 +234,8 @@ def make(root=ROOT, fleet_dir=None):
             out.append(indent + '.%s = %s,' % (s, 'SIZE_MAX' if str(v) in (str(objective.NEVER), 'SIZE_MAX', 'never') else int(v)))
         return '\n'.join(out)
 
-    text = ['import dispatch_types', '']
-    text += [src.declaration(fn) for fn in sorted(src.prototype)] + ['']
-    text += ['pub var str_table: str_table = {', fmt_table(configs[0], '    '), '}', '',
-             '@internal', 'const str_configs: []str_config = {']
+    text = ['pub var str_table: str_table = {', fmt_table(configs[0], '    '), '}', '',
+            '@internal', 'const str_configs: []str_config = {']
     for c in configs:
         text += ['    {"%s", %s, {' % (c['name'], mask(c['needs'])), fmt_table(c, '        '), '    }},']
     text += ['}', '', '@internal', 'const str_kinds: []str_kind = {']

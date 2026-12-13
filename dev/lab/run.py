@@ -183,7 +183,7 @@ def main():
 
     binary, workload = args.binary.resolve(), args.workload.resolve()
     if not binary.exists() or not workload.exists():
-        raise SystemExit('missing %s or %s: run dev/lab/lab.py build first' % (binary, workload))
+        raise SystemExit('missing %s or %s: run "./build lab" first' % (binary, workload))
 
     commit = subprocess.run(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
     dirty = bool(subprocess.run(['git', '-C', str(ROOT), 'status', '--short'], capture_output=True, text=True).stdout.strip())

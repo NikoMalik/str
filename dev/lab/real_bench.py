@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Out-of-lab real-program benchmark: stock glibc vs LD_PRELOAD=libstr.so.
+"""Out-of-lab real-program benchmark in a hermetic Arch Linux chroot.
 
-Builds a clean release PIC/RELRO libstr.so from libstr.a + preload.c and runs
-real dynamically-linked Linux binaries (from ../arch/root via dynlib ld.so)
-in paired, interleaved A/B trials at locked CPU frequency with exact SHA-256
+Builds clean release PIC/RELRO libstr.so and libstr_direct.so from libstr.a +
+preload.c and runs real dynamically-linked Arch Linux binaries inside the
+unprivileged user-namespace chroot ($(B)/lab/arch via $(B)/lab/arch_exec) in
+paired, interleaved A/B trials at locked CPU frequency with exact SHA-256
 output verification.
 
 Usage:
-    dev/lab/real_bench.py                 # build libstr.so + run all workloads
+    ./build lab_real                      # build Arch chroot, shims, corpora, and smoke-check
+    dev/lab/real_bench.py                 # build via ./build + run all workloads
     dev/lab/real_bench.py --pairs 20      # more pairs for tighter SE
     dev/lab/real_bench.py --only sqlite3,sort,xmllint
 """
@@ -16,18 +18,20 @@ import hashlib
 import math
 import os
 import random
+import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 BUILD = ROOT / '.build' / 'lab'
-DATA = BUILD / 'real_data'
-ARCH_ROOT = ROOT.parent / 'arch' / 'root'
-DYNLIB = BUILD / 'dynlib' / 'usr' / 'lib'
+DEFAULT_CHROOT = BUILD / 'arch'
+DEFAULT_EXEC = BUILD / 'arch_exec'
+DEFAULT_DATA = BUILD / 'real_data'
 
 sys.path.insert(0, str(HERE))
 import lab
@@ -40,30 +44,67 @@ EXPORT_SYMS = [
 ]
 
 
-def build_so(archive=None, out_so=None, direct_cfg=None):
+def detect_host_config():
+    try:
+        info = Path('/proc/cpuinfo').read_text(errors='replace')
+    except OSError:
+        return 'base'
+    vendor = ''
+    flags = set()
+    for line in info.splitlines():
+        if line.startswith('vendor_id') and ':' in line and not vendor:
+            vendor = line.split(':', 1)[1].strip()
+        elif line.startswith('flags') and ':' in line and not flags:
+            flags = set(line.split(':', 1)[1].split())
+    if {'sse4_2', 'avx2', 'avx512f', 'avx512bw', 'erms'} <= flags:
+        if vendor == 'AuthenticAMD':
+            return 'sse42_avx2_avx512_zmm_erms_amd'
+        return 'sse42_avx2_avx512_erms_jcc'
+    if {'sse4_2', 'avx2', 'erms'} <= flags:
+        return 'sse42_avx2_erms'
+    return 'base'
+
+
+def build_so(archive=None, out_so=None, direct_cfg=None, sysroot=None, configs_sk=None):
     if archive is None:
         subprocess.run([str(ROOT / 'build'), 'libstr'], cwd=ROOT, check=True)
         archive = ROOT / '.build' / 'libstr.a'
+    archive = Path(archive).resolve()
     if out_so is None:
         out_so = BUILD / ('libstr_direct.so' if direct_cfg else 'libstr.so')
+    out_so = Path(out_so).resolve()
     out_so.parent.mkdir(parents=True, exist_ok=True)
-    glibc = lab.unpack_glibc()
+    sysroot_dir = lab.resolve_sysroot(str(sysroot) if sysroot else '')
+
     if direct_cfg:
-        sys.path.insert(0, str(ROOT / 'dev'))
+        if direct_cfg == 'auto':
+            direct_cfg = detect_host_config()
+        dev_dir = str(ROOT / 'dev')
+        if dev_dir not in sys.path:
+            sys.path.insert(0, dev_dir)
         from opt.library import PUBLIC, read_configs, slot_target
         from opt.module import Module
-        m = Module(ROOT / 'dispatch.sk', 'sse2', None)
+        if configs_sk:
+            incs = [Path(configs_sk).resolve()]
+        elif (ROOT / '.build' / 'configs.sk').exists():
+            incs = [ROOT / '.build' / 'configs.sk']
+        else:
+            incs = ()
+        m = Module(ROOT / 'dispatch.sk', 'sse2', None, includes=incs)
         configs, _, _ = read_configs(m)
-        cfg = next(c for c in configs if c.name == direct_cfg)
+        cfg = next((c for c in configs if c.name == direct_cfg), configs[0])
         dmap = {slot: slot_target(cfg, slot) for slot in PUBLIC}
-        work = BUILD / 'so_work'
-        work.mkdir(parents=True, exist_ok=True)
-        subprocess.run(['llvm-ar', 'x', str(archive.resolve())], cwd=work, check=True)
-        gobj = work / 'libstr_g.o'
-        subprocess.run(['llvm-objcopy', *[a for s in set(dmap.values()) for a in ('--globalize-symbol', s)],
-                        str(work / 'libstr.o'), str(gobj)], check=True)
-        chk_c = work / 'preload_direct.c'
-        chk_c.write_text(f'''
+        work = Path(tempfile.mkdtemp(prefix='.so_work.', dir=str(out_so.parent)))
+        try:
+            subprocess.run([lab.clang_tool('llvm-ar'), 'x', str(archive)], cwd=work, check=True)
+            gobj = work / 'libstr_g.o'
+            subprocess.run([
+                lab.clang_tool('llvm-objcopy'),
+                *[a for s in sorted(set(dmap.values())) for a in ('--globalize-symbol', s)],
+                str(work / 'libstr.o'), str(gobj),
+            ], check=True)
+            chk_c = work / 'preload_direct.c'
+            chk_c.write_text(f'''
 #include <stddef.h>
 #include "str_abi.h"
 extern void __chk_fail(void) __attribute__((noreturn));
@@ -75,26 +116,29 @@ void *__memmove_chk(void *d, const void *s, size_t n, size_t dl) {{ if (__builti
 void *__memset_chk(void *d, int c, size_t n, size_t dl) {{ if (__builtin_expect(n > dl, 0)) __chk_fail(); return real_memset(d, c, n); }}
 void *__mempcpy_chk(void *d, const void *s, size_t n, size_t dl) {{ if (__builtin_expect(n > dl, 0)) __chk_fail(); return str_mempcpy(d, s, n); }}
 ''')
-        derived = [s for s in EXPORT_SYMS if s not in dmap and s != 'bcmp']
-        cmd = [
-            lab.clang(), '-O2', '-std=gnu11', '-fPIC', '-fno-builtin', '-fno-stack-protector',
-            '-Wall', '-Wextra', '-nostdinc',
-            '-isystem', str(lab.clang_includes()),
-            '-isystem', str(glibc / 'usr' / 'include'),
-            '-I', str(HERE),
-            '-shared', '-nostdlib', '-fuse-ld=lld',
-            '-Wl,-Bsymbolic', '-Wl,-z,relro', '-Wl,-z,now', '-Wl,--allow-shlib-undefined',
-            *[f'-Wl,--defsym={k}={v}' for k, v in dmap.items()],
-            f'-Wl,--defsym=bcmp={dmap["memcmp"]}',
-            *[f'-Wl,--defsym={s}=str_{s}' for s in derived],
-            str(chk_c), str(gobj), '-o', str(out_so),
-        ]
+            derived = [s for s in EXPORT_SYMS if s not in dmap and s != 'bcmp']
+            cmd = [
+                lab.clang(), '-O2', '-std=gnu11', '-fPIC', '-fno-builtin', '-fno-stack-protector',
+                '-Wall', '-Wextra', '-nostdinc',
+                '-isystem', str(lab.clang_includes()),
+                '-isystem', str(sysroot_dir / 'usr' / 'include'),
+                '-I', str(HERE),
+                '-shared', '-nostdlib', '-fuse-ld=lld',
+                '-Wl,-Bsymbolic', '-Wl,-z,relro', '-Wl,-z,now', '-Wl,--allow-shlib-undefined',
+                *[f'-Wl,--defsym={k}={v}' for k, v in dmap.items()],
+                f'-Wl,--defsym=bcmp={dmap["memcmp"]}',
+                *[f'-Wl,--defsym={s}=str_{s}' for s in derived],
+                str(chk_c), str(gobj), '-o', str(out_so),
+            ]
+            subprocess.run(cmd, check=True)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
     else:
         cmd = [
             lab.clang(), '-O2', '-std=gnu11', '-fPIC', '-fno-builtin', '-fno-stack-protector',
             '-Wall', '-Wextra', '-nostdinc',
             '-isystem', str(lab.clang_includes()),
-            '-isystem', str(glibc / 'usr' / 'include'),
+            '-isystem', str(sysroot_dir / 'usr' / 'include'),
             '-I', str(HERE),
             '-shared', '-nostdlib', '-fuse-ld=lld',
             '-Wl,-Bsymbolic', '-Wl,-z,relro', '-Wl,-z,now', '-Wl,--allow-shlib-undefined',
@@ -103,19 +147,20 @@ void *__mempcpy_chk(void *d, const void *s, size_t n, size_t dl) {{ if (__builti
             '-Wl,--whole-archive', str(archive), '-Wl,--no-whole-archive',
             '-o', str(out_so),
         ]
-    subprocess.run(cmd, check=True)
-    dyn = subprocess.check_output(['llvm-readelf', '-d', str(out_so)], text=True)
+        subprocess.run(cmd, check=True)
+
+    dyn = subprocess.check_output([lab.clang_tool('llvm-readelf'), '-d', str(out_so)], text=True)
     if 'TEXTREL' in dyn:
         raise RuntimeError(f'{out_so} unexpectedly contains TEXTREL!')
     return out_so
 
 
-def ensure_corpora():
-    DATA.mkdir(parents=True, exist_ok=True)
+def ensure_corpora(data_dir=DEFAULT_DATA, chroot_dir=DEFAULT_CHROOT, arch_exec=DEFAULT_EXEC):
+    data_dir = Path(data_dir)
+    data_dir.mkdir(parents=True, exist_ok=True)
     rng = random.Random(20261213)
 
-    # 1. SQLite script: 80k mixed-length realistic rows, B-tree index, ORDER BY, GROUP BY, LIKE, REPLACE
-    sql_path = DATA / 'bench.sql'
+    sql_path = data_dir / 'bench.sql'
     if not sql_path.exists():
         prefixes = [
             '/api/v2/users/', '/srv/storage/objects/', 'com.example.service.auth.',
@@ -152,8 +197,7 @@ def ensure_corpora():
         ]
         sql_path.write_text('\n'.join(lines) + '\n')
 
-    # 2. Sort corpus: 220k mixed-length realistic lines with shared prefixes
-    sort_path = DATA / 'sort.txt'
+    sort_path = data_dir / 'sort.txt'
     if not sort_path.exists():
         dirs = ['src/core/runtime/', 'src/net/http2/frame/', 'usr/lib/python3/site-packages/',
                 'var/log/nginx/access/', 'opt/db/shards/eu-central-1/', 'pkg/compiler/opt/pass/']
@@ -171,8 +215,7 @@ def ensure_corpora():
             out.append(f'{d}{t1}/{t2}_{num:06d}{extra}{e}\n')
         sort_path.write_text(''.join(out))
 
-    # 3. XML corpus: ~14 MB nested realistic XML for xmllint (libxml2) & xmlwf (libexpat)
-    xml_path = DATA / 'corpus.xml'
+    xml_path = data_dir / 'corpus.xml'
     if not xml_path.exists():
         cats = ['compute', 'storage', 'network', 'security', 'telemetry', 'compiler']
         toks = ['fast', 'aligned', 'branchless', 'vectorized', 'streaming', 'indexed', 'compact', 'robust']
@@ -191,8 +234,7 @@ def ensure_corpora():
         parts.append('</catalog>\n')
         xml_path.write_text(''.join(parts))
 
-    # 4. Bash string-heavy script (pure builtins, zero external forks!)
-    sh_path = DATA / 'bench.sh'
+    sh_path = data_dir / 'bench.sh'
     if not sh_path.exists():
         sh_path.write_text(r'''
 LC_ALL=C
@@ -214,21 +256,18 @@ done
 printf '%d %d\n' "$acc" "${#map[@]}"
 ''')
 
-    # 5. Zstd corpus: ~24 MB compressible mixed text/code (repeat XML + sort)
-    zstd_src = DATA / 'corpus.bin'
-    zstd_zst = DATA / 'corpus.bin.zst'
+    zstd_src = data_dir / 'corpus.bin'
+    zstd_zst = data_dir / 'corpus.bin.zst'
     if not zstd_src.exists():
-        raw = xml_path.read_bytes() + sort_path.read_bytes()
-        zstd_src.write_bytes(raw)
+        zstd_src.write_bytes(xml_path.read_bytes() + sort_path.read_bytes())
     if not zstd_zst.exists():
-        ld = str(DYNLIB / 'ld-linux-x86-64.so.2')
-        lp = f'{DYNLIB}:{ARCH_ROOT / "usr" / "lib"}'
-        subprocess.run([ld, '--library-path', lp, str(ARCH_ROOT / 'usr/bin/zstd'),
-                        '-1', '-T1', '-q', '-f', str(zstd_src), '-o', str(zstd_zst)], check=True)
+        subprocess.run([
+            str(arch_exec), '--root', str(chroot_dir), '--work', str(data_dir),
+            '--', '/usr/bin/zstd', '-1', '-T1', '-q', '-f', '/work/corpus.bin', '-o', '/work/corpus.bin.zst',
+        ], check=True)
 
-    # 6. Join corpus: two 180k-line sorted TSV tables
-    j1_path = DATA / 'join_a.tsv'
-    j2_path = DATA / 'join_b.tsv'
+    j1_path = data_dir / 'join_a.tsv'
+    j2_path = data_dir / 'join_b.tsv'
     if not j1_path.exists() or not j2_path.exists():
         a_lines, b_lines = [], []
         for i in range(180000):
@@ -246,45 +285,45 @@ printf '%d %d\n' "$acc" "${#map[@]}"
     }
 
 
-def make_workloads(c):
-    b = ARCH_ROOT / 'usr' / 'bin'
+def make_workloads(data_dir):
+    data_dir = Path(data_dir)
     return [
-        ('sqlite3', [str(b / 'sqlite3'), ':memory:'], c['sql'], None),
-        ('sort', [str(b / 'sort'), str(c['sort'])], None, {'LC_ALL': 'C'}),
-        ('xmllint', [str(b / 'xmllint'), '--noout', str(c['xml'])], None, {'LC_ALL': 'C'}),
-        ('xmlwf', [str(b / 'xmlwf'), str(c['xml'])], None, {'LC_ALL': 'C'}),
-        ('bash', [str(b / 'bash'), str(c['sh'])], None, {'LC_ALL': 'C'}),
-        ('zstd_c', [str(b / 'zstd'), '-1', '-T1', '-c', str(c['zstd_src'])], None, {'LC_ALL': 'C'}),
-        ('zstd_d', [str(b / 'zstd'), '-d', '-T1', '-c', str(c['zstd_zst'])], None, {'LC_ALL': 'C'}),
-        ('join', [str(b / 'join'), '-t', '\t', str(c['j1']), str(c['j2'])], None, {'LC_ALL': 'C'}),
+        ('sqlite3', ['/usr/bin/sqlite3', ':memory:'], data_dir / 'bench.sql', None),
+        ('sort', ['/usr/bin/sort', '/work/sort.txt'], None, {'LC_ALL': 'C'}),
+        ('xmllint', ['/usr/bin/xmllint', '--noout', '/work/corpus.xml'], None, {'LC_ALL': 'C'}),
+        ('xmlwf', ['/usr/bin/xmlwf', '/work/corpus.xml'], None, {'LC_ALL': 'C'}),
+        ('bash', ['/usr/bin/bash', '/work/bench.sh'], None, {'LC_ALL': 'C'}),
+        ('zstd_c', ['/usr/bin/zstd', '-1', '-T1', '-f', '-c', '/work/corpus.bin'], None, {'LC_ALL': 'C'}),
+        ('zstd_d', ['/usr/bin/zstd', '-d', '-T1', '-f', '-c', '/work/corpus.bin.zst'], None, {'LC_ALL': 'C'}),
+        ('join', ['/usr/bin/join', '-t', '\t', '/work/join_a.tsv', '/work/join_b.tsv'], None, {'LC_ALL': 'C'}),
     ]
 
 
-def run_once(argv, stdin_path, extra_env, preload_so, capture_hash=False, cpu=None):
-    ld = str(DYNLIB / 'ld-linux-x86-64.so.2')
-    lp = f'{DYNLIB}:{ARCH_ROOT / "usr" / "lib"}'
-    full_cmd = [ld, '--library-path', lp, *argv]
-    env = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'}
-    if extra_env:
-        env.update(extra_env)
+def chroot_cmd(chroot_dir, arch_exec, data_dir, argv, extra_env=None, preload_so=None, cpu=None):
+    cmd = [str(arch_exec), '--root', str(chroot_dir), '--work', str(data_dir)]
     if preload_so is not None:
-        env['LD_PRELOAD'] = str(preload_so)
+        cmd += ['--preload', str(preload_so)]
+    if cpu is not None:
+        cmd += ['--cpu', str(cpu)]
+    if extra_env:
+        for k, v in sorted(extra_env.items()):
+            cmd += ['--env', f'{k}={v}']
+    cmd += ['--', *argv]
+    return cmd
 
+
+def run_once(chroot_dir, arch_exec, data_dir, argv, stdin_path, extra_env, preload_so, capture_hash=False, cpu=None):
+    full_cmd = chroot_cmd(chroot_dir, arch_exec, data_dir, argv, extra_env=extra_env, preload_so=preload_so, cpu=cpu)
     fin = open(stdin_path, 'rb') if stdin_path is not None else subprocess.DEVNULL
     try:
         if capture_hash:
-            p = subprocess.run(full_cmd, stdin=fin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            p = subprocess.run(full_cmd, stdin=fin, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             if p.returncode != 0:
                 raise RuntimeError(f'cmd failed rc={p.returncode}: {p.stderr.decode(errors="replace")[:400]}')
             return hashlib.sha256(p.stdout).hexdigest(), len(p.stdout)
 
-        def preexec():
-            if cpu is not None:
-                os.sched_setaffinity(0, {cpu})
-
         t0 = time.perf_counter_ns()
-        p = subprocess.Popen(full_cmd, stdin=fin, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                             env=env, preexec_fn=preexec)
+        p = subprocess.Popen(full_cmd, stdin=fin, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         _, status, ru = os.wait4(p.pid, 0)
         t1 = time.perf_counter_ns()
         stderr = p.stderr.read()
@@ -297,6 +336,33 @@ def run_once(argv, stdin_path, extra_env, preload_so, capture_hash=False, cpu=No
     finally:
         if fin is not subprocess.DEVNULL:
             fin.close()
+
+
+def smoke_check(chroot_dir, arch_exec, data_dir, so_tramp, so_direct, out_report):
+    workloads = list(make_workloads(data_dir))
+    # Add a multi-process fork+exec pipeline test inside the Arch chroot
+    workloads.append((
+        'pipeline',
+        ['/usr/bin/bash', '-c', '/usr/bin/sort /work/join_b.tsv | /usr/bin/zstd -1 -T1 -c | /usr/bin/zstd -d -T1 -c | /usr/bin/brotli -q 1 -c | /usr/bin/brotli -d -c | /usr/bin/tail -n 500'],
+        None,
+        {'LC_ALL': 'C'},
+    ))
+    lines = []
+    for name, argv, stdin_path, extra_env in workloads:
+        h_g, n_g = run_once(chroot_dir, arch_exec, data_dir, argv, stdin_path, extra_env, None, capture_hash=True)
+        h_t, n_t = run_once(chroot_dir, arch_exec, data_dir, argv, stdin_path, extra_env, so_tramp, capture_hash=True)
+        h_d, n_d = run_once(chroot_dir, arch_exec, data_dir, argv, stdin_path, extra_env, so_direct, capture_hash=True)
+        if (h_t, n_t) != (h_g, n_g) or (h_d, n_d) != (h_g, n_g):
+            raise RuntimeError(
+                f'{name}: SHA-256 mismatch! glibc=({n_g},{h_g[:12]}) '
+                f'trampoline=({n_t},{h_t[:12]}) direct=({n_d},{h_d[:12]})'
+            )
+        line = f'{name:10s} bytes={n_g:10d} sha256={h_g} OK'
+        print(line)
+        lines.append(line)
+    out = Path(out_report)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text('\n'.join(lines) + '\n')
 
 
 def signflip_p(diffs, n_mc=50000):
@@ -322,33 +388,75 @@ def signflip_p(diffs, n_mc=50000):
 
 
 def pick_quiet_cpu():
-    # Default to CPU 2 (same physical core 2 used by lab on local)
     return 2
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--build-preload', action='store_true', help='build libstr.so and libstr_direct.so and exit')
+    ap.add_argument('--build-corpora', action='store_true', help='generate deterministic real_data corpora and exit')
+    ap.add_argument('--smoke-check', action='store_true', help='verify SHA-256 output parity across all chroot apps and exit')
+    ap.add_argument('--archive', default='', help='path to libstr.a for --build-preload')
+    ap.add_argument('--configs', default='', help='path to configs.sk for --build-preload')
+    ap.add_argument('--sysroot', default='', help='path to Arch glibc sysroot for --build-preload')
+    ap.add_argument('--out', default='', help='primary output path for build submodes')
+    ap.add_argument('--out-direct', default='', help='direct .so output path for --build-preload')
+    ap.add_argument('--chroot', default=str(DEFAULT_CHROOT), help='path to Arch chroot rootfs')
+    ap.add_argument('--exec', dest='arch_exec', default=str(DEFAULT_EXEC), help='path to arch_exec chroot launcher')
+    ap.add_argument('--corpora', default=str(DEFAULT_DATA), help='path to real_data corpora directory')
+    ap.add_argument('--so', default='', help='trampoline libstr.so path for --smoke-check')
+    ap.add_argument('--direct-so', default='', help='direct libstr_direct.so path for --smoke-check')
     ap.add_argument('--pairs', type=int, default=15, help='paired A/B trials per workload (default 15)')
     ap.add_argument('--only', default='', help='comma-separated subset of workloads')
     ap.add_argument('--cpu', type=int, default=pick_quiet_cpu(), help='CPU core to pin child processes to')
     ap.add_argument('--mode', choices=['direct', 'trampoline'], default='direct',
                     help='direct exports host config kernels directly (parity with glibc IFUNC); trampoline dispatches via str_table')
-    ap.add_argument('--config', default='sse42_avx2_avx512_zmm_erms_amd', help='config name for --mode direct')
+    ap.add_argument('--config', default='auto', help='config name for --mode direct (default: auto)')
     ap.add_argument('--no-lock', action='store_true', help='do not lock CPU frequency via freq.py')
-    ap.add_argument('--no-build', action='store_true', help='reuse existing .build/lab/libstr*.so')
+    ap.add_argument('--no-build', action='store_true', help='reuse existing .build/lab Arch chroot, shims, and corpora')
     args = ap.parse_args()
 
-    direct_cfg = args.config if args.mode == 'direct' else None
-    so = (BUILD / ('libstr_direct.so' if direct_cfg else 'libstr.so')) if args.no_build else build_so(direct_cfg=direct_cfg)
-    corpora = ensure_corpora()
-    workloads = make_workloads(corpora)
+    if args.build_preload:
+        build_so(archive=args.archive, out_so=args.out, direct_cfg=None,
+                 sysroot=args.sysroot, configs_sk=args.configs)
+        if args.out_direct:
+            build_so(archive=args.archive, out_so=args.out_direct, direct_cfg=args.config,
+                     sysroot=args.sysroot, configs_sk=args.configs)
+        return 0
+
+    if args.build_corpora:
+        out_dir = Path(args.out) if args.out else Path(args.corpora)
+        ensure_corpora(data_dir=out_dir, chroot_dir=Path(args.chroot), arch_exec=Path(args.arch_exec))
+        return 0
+
+    if args.smoke_check:
+        so_tramp = Path(args.so) if args.so else (BUILD / 'libstr.so')
+        so_direct = Path(args.direct_so) if args.direct_so else (BUILD / 'libstr_direct.so')
+        smoke_check(Path(args.chroot), Path(args.arch_exec), Path(args.corpora),
+                    so_tramp, so_direct, Path(args.out))
+        return 0
+
+    if not args.no_build:
+        subprocess.run([str(ROOT / 'build'), 'lab_arch', 'lab_arch_exec', 'lab_preload', 'lab_real_data'],
+                       cwd=ROOT, check=True)
+
+    chroot_dir = Path(args.chroot)
+    arch_exec = Path(args.arch_exec)
+    data_dir = Path(args.corpora)
+    if args.config != 'auto' and args.mode == 'direct' and not args.no_build:
+        so = build_so(direct_cfg=args.config)
+    else:
+        so = BUILD / ('libstr_direct.so' if args.mode == 'direct' else 'libstr.so')
+
+    workloads = make_workloads(data_dir)
     if args.only:
         want = {x.strip() for x in args.only.split(',') if x.strip()}
         workloads = [w for w in workloads if w[0] in want]
 
-    state_file = BUILD / 'freq_state.json'
+    state_file = ROOT / '.lab' / 'real_freq.state'
     locked = False
     if not args.no_lock:
+        state_file.parent.mkdir(parents=True, exist_ok=True)
         r = subprocess.run(['sudo', sys.executable, str(HERE / 'freq.py'), 'fix', '--state', str(state_file)],
                            capture_output=True, text=True)
         locked = (r.returncode == 0)
@@ -356,34 +464,31 @@ def main():
             print(f'freq: {r.stdout.strip()}')
 
     try:
-        print(f'\n=== Real-world LD_PRELOAD benchmark ({args.mode}: {so.name} vs glibc 2.43, cpu={args.cpu}, pairs={args.pairs}) ===')
+        print(f'\n=== Real-world Arch chroot LD_PRELOAD benchmark ({args.mode}: {so.name} vs glibc 2.43, cpu={args.cpu}, pairs={args.pairs}) ===')
         print(f'{"workload":10s} {"glibc_ms":>9s} {"ours_ms":>9s} {"wall_%":>8s} {"se_%":>6s} {"cpu_%":>8s} {"p_val":>7s} {"sha256":>7s}')
         print('-' * 74)
         wall_deltas = []
         cpu_deltas = []
         rng = random.Random(1337)
         for name, argv, stdin_path, extra_env in workloads:
-            # 1. Exact correctness check (SHA-256 of stdout)
-            h_g, n_g = run_once(argv, stdin_path, extra_env, None, capture_hash=True)
-            h_o, n_o = run_once(argv, stdin_path, extra_env, so, capture_hash=True)
+            h_g, n_g = run_once(chroot_dir, arch_exec, data_dir, argv, stdin_path, extra_env, None, capture_hash=True)
+            h_o, n_o = run_once(chroot_dir, arch_exec, data_dir, argv, stdin_path, extra_env, so, capture_hash=True)
             if h_g != h_o or n_g != n_o:
                 raise RuntimeError(f'{name}: OUTPUT MISMATCH! glibc=({n_g},{h_g[:12]}) ours=({n_o},{h_o[:12]})')
 
-            # Warmup 1 pair
-            run_once(argv, stdin_path, extra_env, None, cpu=args.cpu)
-            run_once(argv, stdin_path, extra_env, so, cpu=args.cpu)
+            run_once(chroot_dir, arch_exec, data_dir, argv, stdin_path, extra_env, None, cpu=args.cpu)
+            run_once(chroot_dir, arch_exec, data_dir, argv, stdin_path, extra_env, so, cpu=args.cpu)
 
-            # 2. Paired interleaved A/B trials
             g_wall, o_wall = [], []
             g_cpu, o_cpu = [], []
             w_ratios, c_ratios = [], []
             for _ in range(args.pairs):
                 if rng.getrandbits(1):
-                    wg, cg = run_once(argv, stdin_path, extra_env, None, cpu=args.cpu)
-                    wo, co = run_once(argv, stdin_path, extra_env, so, cpu=args.cpu)
+                    wg, cg = run_once(chroot_dir, arch_exec, data_dir, argv, stdin_path, extra_env, None, cpu=args.cpu)
+                    wo, co = run_once(chroot_dir, arch_exec, data_dir, argv, stdin_path, extra_env, so, cpu=args.cpu)
                 else:
-                    wo, co = run_once(argv, stdin_path, extra_env, so, cpu=args.cpu)
-                    wg, cg = run_once(argv, stdin_path, extra_env, None, cpu=args.cpu)
+                    wo, co = run_once(chroot_dir, arch_exec, data_dir, argv, stdin_path, extra_env, so, cpu=args.cpu)
+                    wg, cg = run_once(chroot_dir, arch_exec, data_dir, argv, stdin_path, extra_env, None, cpu=args.cpu)
                 g_wall.append(wg); o_wall.append(wo)
                 g_cpu.append(cg); o_cpu.append(co)
                 w_ratios.append((wo - wg) / wg * 100.0)
@@ -405,7 +510,8 @@ def main():
     finally:
         if locked:
             subprocess.run(['sudo', sys.executable, str(HERE / 'freq.py'), 'restore', '--state', str(state_file)], check=False)
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

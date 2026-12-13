@@ -28,15 +28,6 @@ ROOT = HERE.parent.parent
 BUILD = ROOT / '.build/lab'
 RUNS = ROOT / '.lab'
 
-# Debian's libc.a was what the bench that was removed measured against; here it
-# is Arch's package of glibc 2.43, which the store this machine builds from
-# already holds. Pinned by content: a measurement against another glibc is
-# another measurement.
-GLIBC_SHA256 = '2c20828b3a571b272697671c90b1e3a8c426d6a7e7fb99a242099373f2710fe1'
-GLIBC_NAME = 'glibc-2.43+r22+g8362e8ce10b2-2-x86_64.pkg.tar.zst'
-GLIBC_WANTS = ['usr/include', 'usr/lib/libc.a', 'usr/lib/libm-2.43.a', 'usr/lib/libmvec.a', 'usr/lib/crt1.o', 'usr/lib/crti.o',
-                'usr/lib/crtn.o']
-
 # Default CPU on local; workers default to 'auto' (every physical core of the
 # same cache/core type plus its SMT sibling).
 LOCAL_CPU = 2
@@ -70,37 +61,22 @@ def clang_includes():
     return share
 
 
-def glibc_package():
-    named = os.environ.get('STR_GLIBC_PKG')
-    found = [Path(named)] if named else sorted(Path('/ix/store').glob('*/' + GLIBC_NAME))
-
-    for path in found:
-        if path.exists() and hashlib.sha256(path.read_bytes()).hexdigest() == GLIBC_SHA256:
-            return path
-    raise SystemExit('cannot find %s with sha256 %s; point STR_GLIBC_PKG at it' % (GLIBC_NAME, GLIBC_SHA256))
-
-
-def unpack_glibc():
-    out = BUILD / 'glibc'
-
-    if (out / 'usr/lib/libc.a').exists():
-        return out
-    package = glibc_package()
-    out.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(package) as tar:
-        members = [m for m in tar.getmembers() if any(m.name == w or m.name.startswith(w + '/') for w in GLIBC_WANTS)]
-        tar.extractall(out, members=members, filter='data')
-    print('glibc: %s -> %s' % (package.name, out))
-    return out
+def resolve_sysroot(explicit=''):
+    if explicit:
+        path = Path(explicit).resolve()
+        if not (path / 'usr/lib/libc.a').exists():
+            raise SystemExit('%s has no usr/lib/libc.a' % path)
+        return path
+    sys.path.insert(0, str(HERE))
+    import arch
+    return arch.ensure_sysroot(BUILD / 'sysroot', BUILD / 'pkgs')
 
 
-def linux_headers():
-    """glibc's own headers include the kernel's for errno and the like. Which set
-    of them is used changes no measurement, unlike which glibc is, so this one
-    is taken from the store as it is found and the path goes into run.json."""
+def extra_linux_headers(sysroot):
+    if (sysroot / 'usr/include/linux/errno.h').exists():
+        return None
     named = os.environ.get('STR_LINUX_HEADERS')
     found = [Path(named)] if named else sorted(Path('/ix/store').glob('*-lib-linux-headers/include'))
-
     for path in found:
         if (path / 'linux/errno.h').exists() and (path / 'asm/errno.h').exists():
             return path
@@ -143,11 +119,17 @@ def build(args):
     global BUILD
     BUILD = Path(args.out).resolve() if args.out else BUILD
     BUILD.mkdir(parents=True, exist_ok=True)
-    glibc = unpack_glibc()
+    sysroot = resolve_sysroot(getattr(args, 'sysroot', ''))
+    extra_hdr = extra_linux_headers(sysroot)
     archive = BUILD / 'libstr.a'
     print('library: %s' % archive)
     cmd_cc = [sys.executable, ROOT / 'dev/strcc.py', ROOT, '-D', 'STR_TEST', '-o', archive, '--out', BUILD / 'post']
-    for inc in getattr(args, 'includes', ()):
+    includes = list(getattr(args, 'includes', ()))
+    if not includes and not (ROOT / 'configs.sk').exists():
+        cfg_sk = BUILD / 'configs.sk'
+        shell([sys.executable, ROOT / 'dev/rules.py', cfg_sk])
+        includes.append(str(cfg_sk))
+    for inc in includes:
         cmd_cc += ['-I', str(Path(inc).resolve())]
     if getattr(args, 'variants', ''):
         cmd_cc += ['--variants', str(Path(args.variants).resolve())]
@@ -159,11 +141,14 @@ def build(args):
     if args.workload or not workload.exists():
         shell([sys.executable, HERE / 'workload.py', workload])
     binary = BUILD / 'bench'
+    inc_flags = ['-isystem', clang_includes(), '-isystem', sysroot / 'usr/include']
+    if extra_hdr is not None:
+        inc_flags += ['-isystem', extra_hdr]
     cmd = [clang(), '-O2', '-std=gnu11', '-march=x86-64', '-fno-builtin', '-fno-stack-protector', '-fno-strict-aliasing', '-Wall', '-Wextra',
-           '-Wno-unused-parameter', '-Wno-cast-function-type', '-nostdinc', '-isystem', clang_includes(), '-isystem', glibc / 'usr/include', '-isystem', linux_headers(),
+           '-Wno-unused-parameter', '-Wno-cast-function-type', '-nostdinc', *inc_flags,
            '-I', ROOT, '-I', BUILD, '-D', 'STR_TEST', '-static', '-nostdlib', '-fuse-ld=lld',
-           glibc / 'usr/lib/crt1.o', glibc / 'usr/lib/crti.o', HERE / 'bench.c', HERE / 'stubs.c', archive,
-           glibc / 'usr/lib/libc.a', glibc / 'usr/lib/libm-2.43.a', glibc / 'usr/lib/crtn.o', '-o', binary]
+           sysroot / 'usr/lib/crt1.o', sysroot / 'usr/lib/crti.o', HERE / 'bench.c', HERE / 'stubs.c', archive,
+           sysroot / 'usr/lib/libc.a', sysroot / 'usr/lib/libm-2.43.a', sysroot / 'usr/lib/crtn.o', '-o', binary]
     shell(cmd)
     print('bench: %s' % binary)
     return 0
@@ -194,8 +179,6 @@ def run(args):
         'dirty': bool(subprocess.run(['git', '-C', str(ROOT), 'status', '--short'], capture_output=True, text=True).stdout.strip()),
         'bench': hashlib.sha256(binary.read_bytes()).hexdigest(),
         'workload': hashlib.sha256((BUILD / 'workload.bin').read_bytes()).hexdigest(),
-        'glibc': str(glibc_package()),
-        'linux_headers': str(linux_headers()),
         'command': [str(x) for x in cmd],
         'started': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
     }, indent=2) + '\n')
@@ -351,6 +334,7 @@ def main():
     sub = ap.add_subparsers(dest='cmd', required=True)
     b = sub.add_parser('build')
     b.add_argument('--out', default='', help='where the bench and its workload go (default .build/lab)')
+    b.add_argument('--sysroot', default='', help='unpacked Arch glibc + linux-api-headers sysroot')
     b.add_argument('-I', dest='includes', action='append', default=[], help='extra module search directory or .sk file for strcc.py')
     b.add_argument('--workload', action='store_true', help='generate the workload again')
     b.add_argument('--variants', default='', help='JSON file with extra compiler-profile variants for --tune')

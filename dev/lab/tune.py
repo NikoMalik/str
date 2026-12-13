@@ -32,8 +32,17 @@ HOST_CONFIG = {
 }
 
 
+def ensure_configs_include():
+    p = ROOT / '.build' / 'configs.sk'
+    if not p.exists():
+        import rules
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(rules.make(ROOT))
+    return [p]
+
+
 def load_config_map():
-    m = Module(ROOT / 'dispatch.sk', 'sse2', {'STR_TEST': '1'})
+    m = Module(ROOT / 'dispatch.sk', 'sse2', {'STR_TEST': '1'}, includes=ensure_configs_include())
     configs, _, _ = read_configs(m)
     return {c.name: c for c in configs}
 

@@ -8,13 +8,18 @@ on one machine, the workstation, and nothing else yet: no ssh, no fleet, no
 other libraries beside glibc.
 
 ```sh
-dev/lab/lab.py build                        # .build/lab/bench and its workload
-dev/lab/lab.py run --tag t1                 # validation, trace, grid, acceptance
-dev/lab/lab.py run --tag q --only trace --slots memcpy,strlen,copy_no.8
-dev/lab/lab.py run --tag aa --only aa       # the table against itself
-dev/lab/lab.py run --tag s --only trace --selftest --slots memcpy,chr.5
+./build lab                                 # .build/lab/bench, workload.bin, and Arch glibc sysroot
+./build lab_real                            # Arch chroot, arch_exec, libstr.so, corpora, SHA-256 smoke check
+./build lab_traces                          # record 7 real dynamic Arch apps via record.so -> real_calls.bin.xz
+./build lab_all                             # every lab and Arch chroot target
+
+dev/lab/lab.py run --tag t1                 # validation, trace, grid, acceptance on local
+dev/lab/run.py --tag r1 --hosts local,lab1,lab2 --runs 3 --only accept,accept-prims
+dev/lab/real_bench.py --pairs 15            # paired A/B LD_PRELOAD benchmark inside .build/lab/arch chroot
+dev/lab/tune.py --hosts local,lab1,lab2     # multi-variant compiler-profile tournament -> dev/profiles.json
+dev/lab/invariance.py --hosts local,lab1,lab2 --mode cold
 dev/lab/lab.py report .lab/t1/out.txt       # the host, the validation, the acceptance
-dev/lab/lab.py solve .lab/t1/out.txt        # the slots it decided, against configs.inc
+dev/lab/lab.py solve .lab/t1/out.txt        # the slots it decided, against configs.sk
 ```
 
 What it is made of: `workload.py` draws the calls — the mixed trace and a block

@@ -24,7 +24,7 @@ from opt.library import PUBLIC, read_configs, slot_target
 from opt.module import Module
 from opt.profile import DEFAULT
 sys.path.insert(0, str(HERE))
-from tune import HOST_CONFIG, parse_tune_run
+from tune import HOST_CONFIG, ensure_configs_include, parse_tune_run
 
 
 def main():
@@ -39,7 +39,7 @@ def main():
 
     hosts = [h.strip() for h in args.hosts.split(',') if h.strip()]
     slots = [s.strip() for s in args.slots.split(',') if s.strip()]
-    m = Module(ROOT / 'dispatch.sk', 'sse2', {'STR_TEST': '1'})
+    m = Module(ROOT / 'dispatch.sk', 'sse2', {'STR_TEST': '1'}, includes=ensure_configs_include())
     configs, _, _ = read_configs(m)
     cmap = {c.name: c for c in configs}
 

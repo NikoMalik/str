@@ -26,8 +26,8 @@ fn str_cpuid_read(c: *str_cpuid) {
     var brand: [4]u32
     cpuid(0x8000_0000u32, 0, ext)
     cpuid(0x8000_0002u32, 0, brand)
-    c.translated = ((ext[0] >= 0x8000_0004u32) & (brand[0] == 0x7472_6956u32) &
-                    (brand[1] == 0x416c_6175u32) & (brand[2] == 0x656c_7070u32)) as u32
+    c.translated = u32((ext[0] >= 0x8000_0004u32) & (brand[0] == 0x7472_6956u32) &
+                    (brand[1] == 0x416c_6175u32) & (brand[2] == 0x656c_7070u32))
 
     if bit(c.ecx1, 27) {
         c.xcr0 = xgetbv(0)
@@ -58,7 +58,7 @@ const jcc_erratum: []u32 = {
 
 @internal
 fn str_host_of(c: *const str_cpuid) -> u32 {
-    var have: u32 = select(is_amd(c), STR_AMD as u32, 0u32)
+    var have: u32 = select(is_amd(c), u32(STR_AMD), 0u32)
 
     if c.max_leaf < 7 {
         return have
@@ -72,13 +72,13 @@ fn str_host_of(c: *const str_cpuid) -> u32 {
     let ecx81 = c.ecx81
 
     if bit(ebx7, 9) {
-        have |= STR_ERMS as u32
+        have |= u32(STR_ERMS)
     }
 
     if intel {
-        for var i: u32 = 0; i < len(jcc_erratum) as u32; i += 1 {
+        for var i: u32 = 0; i < u32(len(jcc_erratum)); i += 1 {
             if (c.eax1 & 0xfff0fffu32) == jcc_erratum[i] {
-                have |= STR_JCC as u32
+                have |= u32(STR_JCC)
             }
         }
     }
@@ -87,7 +87,7 @@ fn str_host_of(c: *const str_cpuid) -> u32 {
         return have
     }
 
-    have |= STR_SSE42 as u32
+    have |= u32(STR_SSE42)
 
     if !(bit(ecx1, 27) && bit(ecx1, 28) && bit(ecx1, 29) && bit(ecx1, 12) && bit(ecx1, 22) &&
          bit(ebx7, 5) && bit(ebx7, 3) && bit(ebx7, 8) && bit(ecx81, 5)) {
@@ -98,16 +98,16 @@ fn str_host_of(c: *const str_cpuid) -> u32 {
         return have
     }
 
-    have |= STR_AVX2 as u32
+    have |= u32(STR_AVX2)
 
     if !(bit(ebx7, 16) && bit(ebx7, 30) && bit(ebx7, 28) && bit(ebx7, 17) && bit(ebx7, 31) && (c.xcr0 & 0xe0) == 0xe0) {
         return have
     }
 
-    have |= STR_AVX512 as u32
+    have |= u32(STR_AVX512)
 
     if !(intel && family == 6 && model == 0x55) {
-        have |= STR_ZMM as u32
+        have |= u32(STR_ZMM)
     }
 
     return have
@@ -123,7 +123,7 @@ when STR_TEST {
 
 @internal
 fn str_choose_for(host: u32) -> *const str_config {
-    let facts = (STR_SSE42 | STR_AVX2 | STR_AVX512 | STR_ZMM | STR_ERMS | STR_AMD | STR_JCC) as u32
+    let facts = u32(STR_SSE42 | STR_AVX2 | STR_AVX512 | STR_ZMM | STR_ERMS | STR_AMD | STR_JCC)
     var best = &str_kinds[0]
     var most: u32 = 0
 
@@ -150,7 +150,7 @@ fn str_select(c: *const str_cpuid) -> *const str_config {
     var host = str_host_of(c)
 
     if c.translated {
-        host &= ~(STR_SSE42 as u32)
+        host &= ~u32(STR_SSE42)
     }
 
     return str_choose_for(host)

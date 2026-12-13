@@ -217,17 +217,17 @@ extern fn strcpy_long_evex512(d: *u8, s: *const u8, a: *const u8) -> *void
 // shared helpers
 @inline
 fn page_left(p: *const void) -> usize {
-    return PAGE_SIZE - (p as usize & PAGE_MASK)
+    return PAGE_SIZE - (usize(p) & PAGE_MASK)
 }
 
 @inline
 fn align_down(p: *const void, a: usize) -> *const u8 {
-    return (p as usize & ~(a - 1)) as *const u8
+    return (*const u8)(usize(p) & ~(a - 1))
 }
 
 @inline
 fn both_in_page(a: *const void, b: *const void, bytes: usize) -> bool {
-    return ((a as usize | b as usize) & PAGE_MASK) <= PAGE_SIZE - bytes
+    return ((usize(a) | usize(b)) & PAGE_MASK) <= PAGE_SIZE - bytes
 }
 
 @inline
@@ -257,29 +257,29 @@ fn diff_or_zero_mask16(a: v16, b: v16) -> u32 {
 
 @inline
 fn byte_diff(a: *const u8, b: *const u8, i: usize) -> i32 {
-    return a[i] as i32 - b[i] as i32
+    return i32(a[i]) - i32(b[i])
 }
 
 @inline
 fn memcmp_answer(a: *const u8, b: *const u8, m: u64, n: usize) -> i32 {
-    return byte_diff(a, b, ctz(m | (1u64 << (n - 1))) as usize)
+    return byte_diff(a, b, usize(ctz(m | (1u64 << (n - 1)))))
 }
 
 @inline
 fn memcmp_answer2(a: *const u8, b: *const u8, lo: u64, hi: u64, n: usize) -> i32 {
-    let lo_i = ctz(lo | (1u64 << 63)) as usize
-    let hi_i = n - 64 + ctz(hi | (1u64 << 63)) as usize
+    let lo_i = usize(ctz(lo | (1u64 << 63)))
+    let hi_i = n - 64 + usize(ctz(hi | (1u64 << 63)))
     return byte_diff(a, b, select(lo, lo_i, hi_i))
 }
 
 @inline
 fn overlap_back(d: *const void, s: *const void, n: usize) -> bool {
-    return d as usize - s as usize < n
+    return usize(d) - usize(s) < n
 }
 
 @inline
 fn overlap_forth(d: *const void, s: *const void, n: usize) -> bool {
-    return s as usize - d as usize < n
+    return usize(s) - usize(d) < n
 }
 
 @inline
@@ -326,23 +326,23 @@ fn copy_33_64(d: *u8, s: *const u8, n: usize) {
 @inline
 fn fill_small(d: *u8, c: i32, n: usize) {
     likely if n >= 16 {
-        let v = v16.splat(c as i8)
+        let v = v16.splat(i8(c))
         store(d, v)
         store(d + n - 16, v)
     } else if n >= 8 {
-        let w = (c as u8) as u64 * 0x0101_0101_0101_0101u64
+        let w = u64(u8(c)) * 0x0101_0101_0101_0101u64
         store(d, w)
         store(d + n - 8, w)
     } else if n >= 4 {
-        let w = (c as u8) as u32 * 0x0101_0101u32
+        let w = u32(u8(c)) * 0x0101_0101u32
         store(d, w)
         store(d + n - 4, w)
     } else if n >= 2 {
-        let w = ((c as u8) as u32 * 0x0101u32) as u16
+        let w = u16(u32(u8(c)) * 0x0101u32)
         store(d, w)
-        d[n - 1] = c as u8
+        d[n - 1] = u8(c)
     } else if n {
-        d[0] = c as u8
+        d[0] = u8(c)
     }
 }
 
@@ -357,7 +357,7 @@ fn fill_33_64(d: *u8, v: v16, n: usize) {
 @inline
 fn memcmp_le16(a: *const u8, b: *const u8, n: usize) -> i32 {
     if both_in_page(a, b, 16) {
-        return memcmp_answer(a, b, ne_mask16(v16.load(a), v16.load(b)) as u64, n)
+        return memcmp_answer(a, b, u64(ne_mask16(v16.load(a), v16.load(b))), n)
     }
 
     for var i: usize = 0; i < n; i += 1 {
@@ -371,17 +371,17 @@ fn memcmp_le16(a: *const u8, b: *const u8, n: usize) -> i32 {
 
 @inline
 fn memcmp_17_32(a: *const u8, b: *const u8, n: usize) -> i32 {
-    let m = ne_mask16(v16.load(a), v16.load(b)) as u64 |
-            (ne_mask16(v16.load(a + n - 16), v16.load(b + n - 16)) as u64 << (n - 16))
+    let m = u64(ne_mask16(v16.load(a), v16.load(b))) |
+            (u64(ne_mask16(v16.load(a + n - 16), v16.load(b + n - 16))) << (n - 16))
     return memcmp_answer(a, b, m, n)
 }
 
 @inline
 fn memcmp_33_64(a: *const u8, b: *const u8, n: usize) -> i32 {
-    let m = ne_mask16(v16.load(a), v16.load(b)) as u64 |
-            (ne_mask16(v16.load(a + 16), v16.load(b + 16)) as u64 << 16) |
-            (ne_mask16(v16.load(a + n - 32), v16.load(b + n - 32)) as u64 << (n - 32)) |
-            (ne_mask16(v16.load(a + n - 16), v16.load(b + n - 16)) as u64 << (n - 16))
+    let m = u64(ne_mask16(v16.load(a), v16.load(b))) |
+            (u64(ne_mask16(v16.load(a + 16), v16.load(b + 16))) << 16) |
+            (u64(ne_mask16(v16.load(a + n - 32), v16.load(b + n - 32))) << (n - 32)) |
+            (u64(ne_mask16(v16.load(a + n - 16), v16.load(b + n - 16))) << (n - 16))
     return memcmp_answer(a, b, m, n)
 }
 
@@ -397,7 +397,7 @@ fn strcmp_block16(pa: **const u8, pb: **const u8, result: *i32) -> bool {
     let m = diff_or_zero_mask16(v16.load(a), v16.load(b))
 
     if m {
-        *result = byte_diff(a, b, ctz(m) as usize)
+        *result = byte_diff(a, b, usize(ctz(m)))
         return true
     }
 
@@ -425,7 +425,7 @@ fn strcmp_to_page_end(pa: **const u8, pb: **const u8, result: *i32) -> bool {
         let stop = ((x - 0x0101_0101_0101_0101u64) & ~x & 0x8080_8080_8080_8080u64) | (x ^ y)
 
         if stop {
-            let j = i + (ctz(stop) as usize) / 8
+            let j = i + usize(ctz(stop)) / 8
             *result = byte_diff(a, b, j)
             return true
         }
@@ -455,10 +455,10 @@ fn strcmp_to_page_end(pa: **const u8, pb: **const u8, result: *i32) -> bool {
 @inline
 fn strlen_prefix64(s: *const u8, next: **const u8) -> usize {
     var a = align_down(s, 16)
-    var m = zero_mask16(v16.loada(a)) >> (s as usize & 15)
+    var m = zero_mask16(v16.loada(a)) >> (usize(s) & 15)
 
     if m {
-        return ctz(m) as usize
+        return usize(ctz(m))
     }
 
     for k in 1..4 {
@@ -466,7 +466,7 @@ fn strlen_prefix64(s: *const u8, next: **const u8) -> usize {
         m = zero_mask16(v16.loada(a))
 
         if m {
-            return (a - s) as usize + ctz(m) as usize
+            return usize(a - s) + usize(ctz(m))
         }
     }
 
@@ -481,12 +481,12 @@ fn strcpy_long16(d: *u8, s: *const u8) -> *void {
     var m = zero_mask16(next)
 
     if m {
-        copy_small(d, s, (a - s) as usize + ctz(m) as usize + 1)
+        copy_small(d, s, usize(a - s) + usize(ctz(m)) + 1)
         return pin(d)
     }
 
     store(d, v16.load(s))
-    var off = (a - s) as usize
+    var off = usize(a - s)
 
     loop {
         let blk = next

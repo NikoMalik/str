@@ -7,9 +7,9 @@ const CSPN_MASK_MODE: i32 = 0
 
 @inline
 fn load16_from(p: *const u8, valid: *usize) -> v16 {
-    let k = p as usize & 15
+    let k = usize(p) & 15
     let iota = v16.bytes(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
-    var idx = iota + v16.splat(k as i8)
+    var idx = iota + v16.splat(i8(k))
     idx = idx | idx.gt(v16.splat(15))
     *valid = 16 - k
     return v16.loada(align_down(p, 16)).shuffle(idx)
@@ -27,7 +27,7 @@ fn load_set16(set: *const u8, out: *v16) -> bool {
 
         if !(zero_mask16(v) & ((1u32 << valid) - 1)) {
             let iota = v16.bytes(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
-            let idx = iota - v16.splat(valid as i8)
+            let idx = iota - v16.splat(i8(valid))
             v = v | v16.loada(set + valid).shuffle(idx)
         }
     }

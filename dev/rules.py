@@ -267,9 +267,9 @@ def make(root=ROOT, fleet_dir=None):
     for i, c in enumerate(configs):
         for kind in c['kinds']:
             text.append('    {%s, %d},' % (mask(kind['facts']), i))
-    text += ['}', '', '@internal', 'const str_nkinds: u32 = len(str_kinds) as u32', '',
+    text += ['}', '', '@internal', 'const str_nkinds: u32 = u32(len(str_kinds))', '',
              'when STR_TEST {',
-             '    pub const str_nconfigs: u32 = len(str_configs) as u32', '',
+             '    pub const str_nconfigs: u32 = u32(len(str_configs))', '',
              '    pub const str_candidates: []str_config = {']
     for unit, facts in UNITS.items():
         mine = {slot: [fn for fn in fns if src.unit[fn] == unit] for slot, fns in src.candidates.items()}
@@ -277,13 +277,13 @@ def make(root=ROOT, fleet_dir=None):
             row = ['.%s = %s,' % (slot, fns[r]) for slot, fns in mine.items() if len(fns) > r]
             lines = [' '.join(row[i:i + 4]) for i in range(0, len(row), 4)]
             text += ['        {"%s", %s, {' % (unit, mask(facts))] + ['            ' + line for line in lines] + ['        }},']
-    text += ['    }', '', '    pub const str_ncandidates: u32 = len(str_candidates) as u32', '',
+    text += ['    }', '', '    pub const str_ncandidates: u32 = u32(len(str_candidates))', '',
              '    pub const str_kernels: []str_kernel = {']
     for i, fam in enumerate(FAMILIES):
         for name, lo, hi in src.kernels[fam]:
             fns = ', '.join(name if f == ('copy' if fam.startswith('copy') else fam) else 'null' for f in ('copy', 'fill', 'cmp', 'chr'))
             text.append('        {"%s", %s, %d, %d, %d, %s},' % (name, mask(UNITS[src.unit[name]]), lo, hi, i, fns))
-    text += ['    }', '', '    pub const str_nkernels: u32 = len(str_kernels) as u32', '}']
+    text += ['    }', '', '    pub const str_nkernels: u32 = u32(len(str_kernels))', '}']
     return '\n'.join(text + [''])
 
 

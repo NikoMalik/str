@@ -984,6 +984,19 @@ class SKParser:
             return Expr('mach', T.VOID, tok, (cast(args[0], T.UINT), cast(args[1], T.UINT), cast(args[2], T.pointer(T.UINT))), 'cpuid')
         tok.error('unknown intrinsic ' + name)
 
+    def is_ptr_cast(self):
+        k = self.i
+        if k >= len(self.tokens) or self.tokens[k].text != '*':
+            return False
+        while k < len(self.tokens) and self.tokens[k].text == '*':
+            k += 1
+            if k < len(self.tokens) and self.tokens[k].text == 'const':
+                k += 1
+        return (k + 2 < len(self.tokens)
+                and self.tokens[k].text in self.types
+                and self.tokens[k + 1].text == ')'
+                and self.tokens[k + 2].text == '(')
+
     def expr(self, prec=1):
         t = self.token
         self.i += 1
@@ -1004,8 +1017,16 @@ class SKParser:
             self.expect(')')
             lhs = Expr('int', T.ULONG, t, value=ty.size)
         elif t.text == '(':
-            lhs = self.expr()
-            self.expect(')')
+            if self.is_ptr_cast():
+                ty = self.parse_type()
+                self.expect(')')
+                args = self.arg_list()
+                if len(args) != 1:
+                    t.error('pointer cast expects 1 argument')
+                lhs = cast(args[0], ty, explicit=True)
+            else:
+                lhs = self.expr()
+                self.expect(')')
         elif t.text in ('+', '-', '~', '!', '*', '&'):
             val = self.expr(15)
             if t.text == '&':
@@ -1029,6 +1050,11 @@ class SKParser:
                 lhs = Expr('unary', ty, t, (cast(val, ty),), t.text)
         elif t.text in PRIMITIVES and t.text != 'void' and self.token.text == '.':
             lhs = self.type_assoc(t)
+        elif t.text in PRIMITIVES and t.text != 'void' and self.token.text == '(':
+            args = self.arg_list()
+            if len(args) != 1:
+                t.error('%s(...) cast expects 1 argument' % t.text)
+            lhs = cast(args[0], PRIMITIVES[t.text], explicit=True)
         elif t.text in ('store', 'storea', 'stream', 'mstore',
                         'select', 'pin', 'ctz', 'tzcnt', 'clz', 'bzhi', 'len',
                         'rep_movsb', 'rep_stosb', 'sfence', 'mfence', 'lfence', 'rdtsc', 'xgetbv', 'cpuid') and self.token.text == '(':
@@ -1083,10 +1109,6 @@ class SKParser:
                 except ValueError as e:
                     name.error(str(e))
                 lhs = Expr('member', member[1].qualify(*lhs.type.qualifiers), op, (lhs,), member)
-            elif op.text == 'as' and 14 >= prec:
-                self.i += 1
-                ty = self.parse_type()
-                lhs = cast(lhs, ty, explicit=True)
             elif _PREC.get(op.text, -1) >= prec:
                 if op.text in ('+', '-', '*', '&') and not same_line:
                     break

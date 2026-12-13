@@ -17,7 +17,7 @@ pub fn str_explicit_bzero(d: *void, n: usize) {
 }
 
 pub fn str_mempcpy(d: *void, s: *const void, n: usize) -> *void {
-    return str_memcpy(d, s, n) as *u8 + n
+    return (*u8)(str_memcpy(d, s, n)) + n
 }
 
 pub fn str_strncat(d: *u8, s: *const u8, n: usize) -> *u8 {
@@ -52,7 +52,7 @@ pub fn str_strlcat(d: *u8, s: *const u8, n: usize) -> usize {
 
 pub fn str_strpbrk(s: *const u8, set: *const u8) -> *u8 {
     let p = s + str_strcspn(s, set)
-    return select(*p, p as *u8, null as *u8)
+    return select(*p, p, null)
 }
 
 pub fn str_strsep(sp: **u8, sep: *const u8) -> *u8 {
@@ -168,22 +168,22 @@ fn two_way(hay: *const u8, end_in: *const u8, n: *const u8, l: usize, grow_in: b
     }
 
     var shift: [256]u8
-    str_memset(shift, select(l < 255, l as i32, 255), 256)
+    str_memset(shift, select(l < 255, i32(l), 255), 256)
 
     for var i: usize = 0; i < l; i += 1 {
         let s = l - 1 - i
-        shift[n[i]] = select(s < 255, s as u8, 255u8)
+        shift[n[i]] = select(s < 255, u8(s), 255u8)
     }
 
     var mem: usize = 0
 
     loop {
-        while (end - h) as usize < l {
+        while usize(end - h) < l {
             if !grow {
                 return null
             }
 
-            let z = str_memchr(end, 0, l | 63) as *const u8
+            let z: *const u8 = str_memchr(end, 0, l | 63)
 
             if z {
                 end = z
@@ -193,7 +193,7 @@ fn two_way(hay: *const u8, end_in: *const u8, n: *const u8, l: usize, grow_in: b
             }
         }
 
-        var k = shift[h[l - 1]] as usize
+        var k = usize(shift[h[l - 1]])
 
         if k {
             h += k
@@ -236,7 +236,7 @@ pub fn str_memmem(hay: *const void, hl: usize, needle: *const void, nl: usize) -
     let n: *const u8 = needle
 
     if !nl {
-        return h as *void
+        return h
     }
 
     if hl < nl {
@@ -244,7 +244,7 @@ pub fn str_memmem(hay: *const void, hl: usize, needle: *const void, nl: usize) -
     }
 
     if nl == 1 {
-        return str_memchr(h, n[0] as i32, hl)
+        return str_memchr(h, i32(n[0]), hl)
     }
 
     let start = h
@@ -253,7 +253,7 @@ pub fn str_memmem(hay: *const void, hl: usize, needle: *const void, nl: usize) -
     var work: usize = 0
 
     loop {
-        let p = str_memchr(h, n[0] as i32, (last - h) as usize + 1) as *const u8
+        let p: *const u8 = str_memchr(h, i32(n[0]), usize(last - h) + 1)
 
         if !p {
             return null
@@ -261,7 +261,7 @@ pub fn str_memmem(hay: *const void, hl: usize, needle: *const void, nl: usize) -
 
         if p[1] == n[1] {
             if !str_memcmp(p + 2, n + 2, nl - 2) {
-                return p as *void
+                return p
             }
 
             work += nl
@@ -274,15 +274,15 @@ pub fn str_memmem(hay: *const void, hl: usize, needle: *const void, nl: usize) -
         h = p + 1
         work += CANDIDATE
 
-        if work > (h - start) as usize + 2 * nl + BUDGET {
-            return two_way(h, end, n, nl, false) as *void
+        if work > usize(h - start) + 2 * nl + BUDGET {
+            return two_way(h, end, n, nl, false)
         }
     }
 }
 
 fn strstr_short(hay: *const u8, nv: v16, n0: u8, need: u32, rest: **const u8) -> *const u8 {
     var h = hay
-    let first = v16.splat(n0 as i8)
+    let first = v16.splat(i8(n0))
 
     while page_left(h) >= 16 {
         let hv = v16.load(h)
@@ -320,7 +320,7 @@ pub fn str_strstr(hay: *const u8, needle: *const u8) -> *u8 {
     let n = needle
 
     if !n[0] {
-        return h as *u8
+        return h
     }
 
     if page_left(n) >= 16 {
@@ -332,7 +332,7 @@ pub fn str_strstr(hay: *const u8, needle: *const u8) -> *u8 {
             let p = strstr_short(h, nv, n[0], (1u32 << ctz(nz)) - 1, &rest)
 
             if p || !rest {
-                return p as *u8
+                return p
             }
 
             h = rest
@@ -359,7 +359,7 @@ pub fn str_strstr(hay: *const u8, needle: *const u8) -> *u8 {
         }
 
         if !n[j] {
-            return h as *u8
+            return h
         }
 
         if !h[j] {
@@ -369,8 +369,8 @@ pub fn str_strstr(hay: *const u8, needle: *const u8) -> *u8 {
         h += 1
         work += CANDIDATE + j
 
-        if work > (h - start) as usize + BUDGET {
-            return two_way(h, h, n, str_strlen(needle), true) as *u8
+        if work > usize(h - start) + BUDGET {
+            return two_way(h, h, n, str_strlen(needle), true)
         }
     }
 }

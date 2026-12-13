@@ -7,7 +7,7 @@ fn strspn_pcmpistri(s: *const u8, set: v16) -> usize {
     var i = set.cmpistri(head, SPN_MODE)
 
     if i < valid {
-        return i as usize
+        return usize(i)
     }
 
     var p = after_head(s, valid)
@@ -15,18 +15,18 @@ fn strspn_pcmpistri(s: *const u8, set: v16) -> usize {
     let w = set.low32()
 
     if z & 2 {
-        return str_table.strspn_1(p, s, w as u8)
+        return str_table.strspn_1(p, s, u8(w))
     }
 
     if z & 4 {
-        return str_table.strspn_2(p, s, w as u8, (w >> 8) as u8)
+        return str_table.strspn_2(p, s, u8(w), u8(w >> 8))
     }
 
     loop {
         i = set.cmpistri(v16.loada(p), SPN_MODE)
 
         if i < 16 {
-            return (p - s) as usize + i as usize
+            return usize(p - s) + usize(i)
         }
 
         p += 16
@@ -40,7 +40,7 @@ fn strcspn_pcmpistri(s: *const u8, set: v16) -> usize {
     var i = cspn_index(set, head)
 
     if i < valid {
-        return i as usize
+        return usize(i)
     }
 
     var p = after_head(s, valid)
@@ -48,18 +48,18 @@ fn strcspn_pcmpistri(s: *const u8, set: v16) -> usize {
     let w = set.low32()
 
     if z & 2 {
-        return str_table.strcspn_1(p, s, w as u8)
+        return str_table.strcspn_1(p, s, u8(w))
     }
 
     if z & 4 {
-        return str_table.strcspn_2(p, s, w as u8, (w >> 8) as u8)
+        return str_table.strcspn_2(p, s, u8(w), u8(w >> 8))
     }
 
     loop {
         i = cspn_index(set, v16.loada(p))
 
         if i < 16 {
-            return (p - s) as usize + i as usize
+            return usize(p - s) + usize(i)
         }
 
         p += 16
@@ -72,7 +72,7 @@ fn strspn_pcmpistrm32(s: *const u8, set1: v16, set2: v16) -> usize {
     var m = spn2_misses(set1, set2, head)
 
     if m && ctz(m) < valid {
-        return ctz(m) as usize
+        return usize(ctz(m))
     }
 
     var p = after_head(s, valid)
@@ -81,7 +81,7 @@ fn strspn_pcmpistrm32(s: *const u8, set1: v16, set2: v16) -> usize {
         m = spn2_misses(set1, set2, v16.loada(p))
 
         if m {
-            return (p - s) as usize + ctz(m) as usize
+            return usize(p - s) + usize(ctz(m))
         }
 
         p += 16
@@ -95,7 +95,7 @@ fn strcspn_pcmpistrm32(s: *const u8, set1: v16, set2: v16) -> usize {
     var i = cspn2_index(set1, set2, head)
 
     if i < valid {
-        return i as usize
+        return usize(i)
     }
 
     var p = after_head(s, valid)
@@ -104,7 +104,7 @@ fn strcspn_pcmpistrm32(s: *const u8, set1: v16, set2: v16) -> usize {
         i = cspn2_index(set1, set2, v16.loada(p))
 
         if i < 16 {
-            return (p - s) as usize + i as usize
+            return usize(p - s) + usize(i)
         }
 
         p += 16

@@ -12,7 +12,7 @@ fn load16_from(p: *const u8, valid: *usize) -> v16 {
     var idx = iota + v16.splat(k as i8)
     idx = idx | idx.gt(v16.splat(15))
     *valid = 16 - k
-    return loada<v16>(align_down(p, 16)).shuffle(idx)
+    return v16.loada(align_down(p, 16)).shuffle(idx)
 }
 
 @inline
@@ -20,7 +20,7 @@ fn load_set16(set: *const u8, out: *v16) -> bool {
     var v: v16
 
     if page_left(set) >= 16 {
-        v = load<v16>(set)
+        v = v16.load(set)
     } else {
         var valid: usize
         v = load16_from(set, &valid)
@@ -28,7 +28,7 @@ fn load_set16(set: *const u8, out: *v16) -> bool {
         if (zero_mask16(v) & ((1u32 << valid) - 1)) == 0 {
             let iota = v16.bytes(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
             let idx = iota - v16.splat(valid as i8)
-            v = v | loada<v16>(set + valid).shuffle(idx)
+            v = v | v16.loada(set + valid).shuffle(idx)
         }
     }
 
@@ -44,7 +44,7 @@ fn load_set16(set: *const u8, out: *v16) -> bool {
 fn load_head16(s: *const u8, valid: *usize) -> v16 {
     if page_left(s) >= 16 {
         *valid = 16
-        return load<v16>(s)
+        return v16.load(s)
     }
 
     return load16_from(s, valid)

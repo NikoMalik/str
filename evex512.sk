@@ -14,10 +14,10 @@ fn window_out(p: *const void) -> bool {
 fn copy_le64(d: *u8, s: *const u8, n: usize) {
     likely if !window_out(d) {
         let k = low_mask64(n)
-        mstore<v64>(d, k, mload<v64>(k, s))
+        mstore(d, k, v64.mload(s, k))
     } else {
         let k = ~low_mask64(64 - n)
-        mstore<v64>(d + n - 64, k, mload<v64>(k, s + n - 64))
+        mstore(d + n - 64, k, v64.mload(s + n - 64, k))
     }
 }
 
@@ -38,7 +38,7 @@ pub fn chr_loop_evex512(s: *const u8, c: u8, n: usize) -> *void {
     let end = s + lim
     let from = align_down(s + 32, 16)
     var a = align_down(from, 64)
-    var m: m64 = loada<v64>(a).eq_mask(v) >> (from - a) << (from - a)
+    var m: m64 = v64.loada(a).eq_mask(v) >> (from - a) << (from - a)
 
     if m != 0 {
         return found_before(a + ctz(m), end)
@@ -47,7 +47,7 @@ pub fn chr_loop_evex512(s: *const u8, c: u8, n: usize) -> *void {
     a += 64
 
     while (a as usize & 255) != 0 && a < end {
-        m = loada<v64>(a).eq_mask(v)
+        m = v64.loada(a).eq_mask(v)
 
         if m != 0 {
             return found_before(a + ctz(m), end)
@@ -57,10 +57,10 @@ pub fn chr_loop_evex512(s: *const u8, c: u8, n: usize) -> *void {
     }
 
     while a < end {
-        let x0 = loada<v64>(a) ^ v
-        let x1 = loada<v64>(a + 64) ^ v
-        let x2 = loada<v64>(a + 128) ^ v
-        let x3 = loada<v64>(a + 192) ^ v
+        let x0 = v64.loada(a) ^ v
+        let x1 = v64.loada(a + 64) ^ v
+        let x2 = v64.loada(a + 128) ^ v
+        let x3 = v64.loada(a + 192) ^ v
 
         if x0.min_u8(x1).min_u8(x2.min_u8(x3)).zero_mask() != 0 {
             m = x0.zero_mask()
@@ -92,7 +92,7 @@ pub fn chr_loop_evex512(s: *const u8, c: u8, n: usize) -> *void {
 
 pub fn strlen_tail_evex512(a: *const u8, s: *const u8) -> usize {
     let start = align_down(a, 64)
-    let first: m64 = loada<v64>(start).zero_mask() >> (a - start)
+    let first: m64 = v64.loada(start).zero_mask() >> (a - start)
 
     if first != 0 {
         return (a - s) as usize + ctz(first) as usize
@@ -101,7 +101,7 @@ pub fn strlen_tail_evex512(a: *const u8, s: *const u8) -> usize {
     var p = start + 64
 
     while (p as usize & 255) != 0 {
-        let m = loada<v64>(p).zero_mask()
+        let m = v64.loada(p).zero_mask()
 
         if m != 0 {
             return (p - s) as usize + ctz(m) as usize
@@ -111,10 +111,10 @@ pub fn strlen_tail_evex512(a: *const u8, s: *const u8) -> usize {
     }
 
     loop {
-        let x0 = loada<v64>(p)
-        let x1 = loada<v64>(p + 64)
-        let x2 = loada<v64>(p + 128)
-        let x3 = loada<v64>(p + 192)
+        let x0 = v64.loada(p)
+        let x1 = v64.loada(p + 64)
+        let x2 = v64.loada(p + 128)
+        let x3 = v64.loada(p + 192)
         let lo = x0.min_u8(x1).min_u8(x2.min_u8(x3))
 
         if lo.testn_mask(lo) != 0 {
@@ -148,9 +148,9 @@ pub fn strlen_evex512(str: *const u8) -> usize {
     var m: m64
 
     likely if page_left(s) >= 64 {
-        m = load<v64>(s).zero_mask()
+        m = v64.load(s).zero_mask()
     } else {
-        m = loada<v64>(align_down(s, 64)).zero_mask() >> (s as usize & 63)
+        m = v64.loada(align_down(s, 64)).zero_mask() >> (s as usize & 63)
     }
 
     likely if m != 0 {
@@ -160,7 +160,7 @@ pub fn strlen_evex512(str: *const u8) -> usize {
     var a = align_down(s, 64) + 64
 
     for k in 0..3 {
-        m = loada<v64>(a).zero_mask()
+        m = v64.loada(a).zero_mask()
 
         if m != 0 {
             return (a - s) as usize + ctz(m) as usize
@@ -185,7 +185,7 @@ pub fn memchr_evex512(p: *const void, c: i32, n: usize) -> *void {
     var a: *const u8
 
     likely if left >= 64 {
-        m = load<v64>(s).eq_mask(v)
+        m = v64.load(s).eq_mask(v)
 
         likely if n <= 64 {
             let bm = bzhi(m, n as u32)
@@ -199,7 +199,7 @@ pub fn memchr_evex512(p: *const void, c: i32, n: usize) -> *void {
 
         a = align_down(s, 64) + 64
     } else {
-        m = loada<v64>(align_down(s, 64)).eq_mask(v) >> (s as usize & 63)
+        m = v64.loada(align_down(s, 64)).eq_mask(v) >> (s as usize & 63)
 
         if m != 0 {
             let i = ctz(m) as usize
@@ -210,7 +210,7 @@ pub fn memchr_evex512(p: *const void, c: i32, n: usize) -> *void {
             return null
         }
 
-        m = loada<v64>(s + left).eq_mask(v)
+        m = v64.loada(s + left).eq_mask(v)
 
         if m != 0 {
             let i = left + ctz(m) as usize
@@ -227,7 +227,7 @@ pub fn memchr_evex512(p: *const void, c: i32, n: usize) -> *void {
     var rem = n - (a - s) as usize
 
     for k in 0..2 {
-        m = loada<v64>(a).eq_mask(v)
+        m = v64.loada(a).eq_mask(v)
 
         if m != 0 {
             let i = ctz(m) as usize
@@ -259,7 +259,7 @@ pub fn strnlen_evex512(str: *const u8, n: usize) -> usize {
     var a: *const u8
 
     likely if left >= 64 {
-        m = load<v64>(s).zero_mask()
+        m = v64.load(s).zero_mask()
 
         if n < 64 {
             return tzcnt(m | (1 as u64 << n)) as usize
@@ -275,7 +275,7 @@ pub fn strnlen_evex512(str: *const u8, n: usize) -> usize {
 
         a = align_down(s, 64) + 64
     } else {
-        m = loada<v64>(align_down(s, 64)).zero_mask() >> (s as usize & 63)
+        m = v64.loada(align_down(s, 64)).zero_mask() >> (s as usize & 63)
 
         if m != 0 {
             let i = ctz(m) as usize
@@ -286,7 +286,7 @@ pub fn strnlen_evex512(str: *const u8, n: usize) -> usize {
             return n
         }
 
-        m = loada<v64>(s + left).zero_mask()
+        m = v64.loada(s + left).zero_mask()
 
         if m != 0 {
             let i = left + ctz(m) as usize
@@ -304,7 +304,7 @@ pub fn strnlen_evex512(str: *const u8, n: usize) -> usize {
 
     likely if n - off > 256 {
         for k in 0..4 {
-            m = loada<v64>(a).zero_mask()
+            m = v64.loada(a).zero_mask()
 
             if m != 0 {
                 return (a - s) as usize + ctz(m) as usize
@@ -318,7 +318,7 @@ pub fn strnlen_evex512(str: *const u8, n: usize) -> usize {
     }
 
     for k in 0..4 {
-        m = loada<v64>(a).zero_mask()
+        m = v64.loada(a).zero_mask()
 
         if m != 0 {
             let i = (a - s) as usize + ctz(m) as usize
@@ -347,7 +347,7 @@ pub fn strnlen_large_evex512(s: *const u8, from: *const u8, n_in: usize) -> usiz
     var a = align_down(start, 64)
 
     if start > a {
-        let first: m64 = loada<v64>(a).zero_mask() >> (start - a)
+        let first: m64 = v64.loada(a).zero_mask() >> (start - a)
 
         if first != 0 {
             let i = (start - s) as usize + ctz(first) as usize
@@ -362,7 +362,7 @@ pub fn strnlen_large_evex512(s: *const u8, from: *const u8, n_in: usize) -> usiz
     }
 
     while (a as usize & 255) != 0 && end - a >= 64 {
-        let m = loada<v64>(a).zero_mask()
+        let m = v64.loada(a).zero_mask()
 
         if m != 0 {
             return (a - s) as usize + ctz(m) as usize
@@ -372,10 +372,10 @@ pub fn strnlen_large_evex512(s: *const u8, from: *const u8, n_in: usize) -> usiz
     }
 
     while end - a >= 256 {
-        let x0 = loada<v64>(a)
-        let x1 = loada<v64>(a + 64)
-        let x2 = loada<v64>(a + 128)
-        let x3 = loada<v64>(a + 192)
+        let x0 = v64.loada(a)
+        let x1 = v64.loada(a + 64)
+        let x2 = v64.loada(a + 128)
+        let x3 = v64.loada(a + 192)
         let lo = x0.min_u8(x1).min_u8(x2.min_u8(x3))
 
         if lo.testn_mask(lo) != 0 {
@@ -404,7 +404,7 @@ pub fn strnlen_large_evex512(s: *const u8, from: *const u8, n_in: usize) -> usiz
     }
 
     while end - a >= 64 {
-        let m = loada<v64>(a).zero_mask()
+        let m = v64.loada(a).zero_mask()
 
         if m != 0 {
             return (a - s) as usize + ctz(m) as usize
@@ -414,7 +414,7 @@ pub fn strnlen_large_evex512(s: *const u8, from: *const u8, n_in: usize) -> usiz
     }
 
     if a < end {
-        let m = loada<v64>(a).zero_mask()
+        let m = v64.loada(a).zero_mask()
 
         if m != 0 {
             let i = (a - s) as usize + ctz(m) as usize
@@ -427,44 +427,44 @@ pub fn strnlen_large_evex512(s: *const u8, from: *const u8, n_in: usize) -> usiz
 
 @inline
 fn copy_128(d: *u8, s: *const u8, n: usize) -> *void {
-    let x = load<v64>(s)
-    let y = load<v64>(s + n - 64)
-    store<v64>(d, x)
-    store<v64>(d + n - 64, y)
+    let x = v64.load(s)
+    let y = v64.load(s + n - 64)
+    store(d, x)
+    store(d + n - 64, y)
     return d
 }
 
 @inline
 fn copy_256(d: *u8, s: *const u8, n: usize) -> *void {
-    let x0 = load<v64>(s)
-    let x1 = load<v64>(s + 64)
-    let y0 = load<v64>(s + n - 128)
-    let y1 = load<v64>(s + n - 64)
-    store<v64>(d, x0)
-    store<v64>(d + 64, x1)
-    store<v64>(d + n - 128, y0)
-    store<v64>(d + n - 64, y1)
+    let x0 = v64.load(s)
+    let x1 = v64.load(s + 64)
+    let y0 = v64.load(s + n - 128)
+    let y1 = v64.load(s + n - 64)
+    store(d, x0)
+    store(d + 64, x1)
+    store(d + n - 128, y0)
+    store(d + n - 64, y1)
     return d
 }
 
 @inline
 fn copy_512(d: *u8, s: *const u8, n: usize) -> *void {
-    let x0 = load<v64>(s)
-    let x1 = load<v64>(s + 64)
-    let x2 = load<v64>(s + 128)
-    let x3 = load<v64>(s + 192)
-    let y0 = load<v64>(s + n - 256)
-    let y1 = load<v64>(s + n - 192)
-    let y2 = load<v64>(s + n - 128)
-    let y3 = load<v64>(s + n - 64)
-    store<v64>(d, x0)
-    store<v64>(d + 64, x1)
-    store<v64>(d + 128, x2)
-    store<v64>(d + 192, x3)
-    store<v64>(d + n - 256, y0)
-    store<v64>(d + n - 192, y1)
-    store<v64>(d + n - 128, y2)
-    store<v64>(d + n - 64, y3)
+    let x0 = v64.load(s)
+    let x1 = v64.load(s + 64)
+    let x2 = v64.load(s + 128)
+    let x3 = v64.load(s + 192)
+    let y0 = v64.load(s + n - 256)
+    let y1 = v64.load(s + n - 192)
+    let y2 = v64.load(s + n - 128)
+    let y3 = v64.load(s + n - 64)
+    store(d, x0)
+    store(d + 64, x1)
+    store(d + 128, x2)
+    store(d + 192, x3)
+    store(d + n - 256, y0)
+    store(d + n - 192, y1)
+    store(d + n - 128, y2)
+    store(d + n - 64, y3)
     return d
 }
 
@@ -523,10 +523,10 @@ pub fn memcpy_evex512(dst: *void, src: *const void, n: usize) -> *void {
     }
 
     if n <= 64 {
-        let x = load<v32>(s)
-        let y = load<v32>(s + n - 32)
-        store<v32>(d, x)
-        store<v32>(d + n - 32, y)
+        let x = v32.load(s)
+        let y = v32.load(s + n - 32)
+        store(d, x)
+        store(d + n - 32, y)
         return dst
     }
 
@@ -551,10 +551,10 @@ pub fn memmove_evex512(dst: *void, src: *const void, n: usize) -> *void {
     }
 
     if n <= 64 {
-        let x = load<v32>(s)
-        let y = load<v32>(s + n - 32)
-        store<v32>(d, x)
-        store<v32>(d + n - 32, y)
+        let x = v32.load(s)
+        let y = v32.load(s + n - 32)
+        store(d, x)
+        store(d + n - 32, y)
         return dst
     }
 
@@ -579,11 +579,11 @@ pub fn memmove_evex512(dst: *void, src: *const void, n: usize) -> *void {
 
 @inline
 fn copy_forward_body(d: *u8, s: *const u8, n: usize) -> *void {
-    let head = load<v64>(s)
-    let t0 = load<v64>(s + n - 256)
-    let t1 = load<v64>(s + n - 192)
-    let t2 = load<v64>(s + n - 128)
-    let t3 = load<v64>(s + n - 64)
+    let head = v64.load(s)
+    let t0 = v64.load(s + n - 256)
+    let t1 = v64.load(s + n - 192)
+    let t2 = v64.load(s + n - 128)
+    let t3 = v64.load(s + n - 64)
     let skew = 64 - (d as usize & 63)
     var dp = d + skew
     var sp = s + skew
@@ -591,33 +591,33 @@ fn copy_forward_body(d: *u8, s: *const u8, n: usize) -> *void {
 
     @unroll(1)
     while dp < end {
-        let x0 = load<v64>(sp)
-        let x1 = load<v64>(sp + 64)
-        let x2 = load<v64>(sp + 128)
-        let x3 = load<v64>(sp + 192)
-        storea<v64>(dp, x0)
-        storea<v64>(dp + 64, x1)
-        storea<v64>(dp + 128, x2)
-        storea<v64>(dp + 192, x3)
+        let x0 = v64.load(sp)
+        let x1 = v64.load(sp + 64)
+        let x2 = v64.load(sp + 128)
+        let x3 = v64.load(sp + 192)
+        storea(dp, x0)
+        storea(dp + 64, x1)
+        storea(dp + 128, x2)
+        storea(dp + 192, x3)
         dp += 256
         sp += 256
     }
 
-    store<v64>(end, t0)
-    store<v64>(end + 64, t1)
-    store<v64>(end + 128, t2)
-    store<v64>(end + 192, t3)
-    store<v64>(d, head)
+    store(end, t0)
+    store(end + 64, t1)
+    store(end + 128, t2)
+    store(end + 192, t3)
+    store(d, head)
     return pin(d)
 }
 
 @inline
 fn copy_backward_body(d: *u8, s: *const u8, n: usize) -> *void {
-    let h0 = load<v64>(s)
-    let h1 = load<v64>(s + 64)
-    let h2 = load<v64>(s + 128)
-    let h3 = load<v64>(s + 192)
-    let tail = load<v64>(s + n - 64)
+    let h0 = v64.load(s)
+    let h1 = v64.load(s + 64)
+    let h2 = v64.load(s + 128)
+    let h3 = v64.load(s + 192)
+    let tail = v64.load(s + n - 64)
     let end_al = align_down(d + n - 1, 64) as *u8
     var dp = end_al
     var sp = s + (end_al - d)
@@ -627,21 +627,21 @@ fn copy_backward_body(d: *u8, s: *const u8, n: usize) -> *void {
     while dp > stop {
         dp -= 256
         sp -= 256
-        let x3 = load<v64>(sp + 192)
-        let x2 = load<v64>(sp + 128)
-        let x1 = load<v64>(sp + 64)
-        let x0 = load<v64>(sp)
-        storea<v64>(dp + 192, x3)
-        storea<v64>(dp + 128, x2)
-        storea<v64>(dp + 64, x1)
-        storea<v64>(dp, x0)
+        let x3 = v64.load(sp + 192)
+        let x2 = v64.load(sp + 128)
+        let x1 = v64.load(sp + 64)
+        let x0 = v64.load(sp)
+        storea(dp + 192, x3)
+        storea(dp + 128, x2)
+        storea(dp + 64, x1)
+        storea(dp, x0)
     }
 
-    store<v64>(d + n - 64, tail)
-    store<v64>(d + 192, h3)
-    store<v64>(d + 128, h2)
-    store<v64>(d + 64, h1)
-    store<v64>(d, h0)
+    store(d + n - 64, tail)
+    store(d + 192, h3)
+    store(d + 128, h2)
+    store(d + 64, h1)
+    store(d, h0)
     return pin(d)
 }
 
@@ -662,36 +662,36 @@ pub fn copy_ob_loop_evex512(d: *u8, s: *const u8, n: usize) -> *void {
 
 @inline
 fn fill_loop_v(d: *u8, v: v64, n: usize) -> *void {
-    store<v64>(d, v)
-    store<v64>(d + 64, v)
-    store<v64>(d + 128, v)
-    store<v64>(d + 192, v)
+    store(d, v)
+    store(d + 64, v)
+    store(d + 128, v)
+    store(d + 192, v)
     let end = d + n - 256
     var dp = align_down(d + 256, 64) as *u8
 
     @unroll(1)
     while dp < end {
-        storea<v64>(dp, v)
-        storea<v64>(dp + 64, v)
-        storea<v64>(dp + 128, v)
-        storea<v64>(dp + 192, v)
+        storea(dp, v)
+        storea(dp + 64, v)
+        storea(dp + 128, v)
+        storea(dp + 192, v)
         dp += 256
     }
 
-    store<v64>(end, v)
-    store<v64>(end + 64, v)
-    store<v64>(end + 128, v)
-    store<v64>(end + 192, v)
+    store(end, v)
+    store(end + 64, v)
+    store(end + 128, v)
+    store(end + 192, v)
     return pin(d)
 }
 
 @kernel(fill, 7..7)
 pub fn fill_256_evex512(d: *u8, c: i32, n: usize) -> *void {
     let v = v64.splat(c as i8)
-    store<v64>(d, v)
-    store<v64>(d + 64, v)
-    store<v64>(d + n - 128, v)
-    store<v64>(d + n - 64, v)
+    store(d, v)
+    store(d + 64, v)
+    store(d + n - 128, v)
+    store(d + n - 64, v)
     return pin(d)
 }
 
@@ -711,9 +711,9 @@ pub fn memset_evex512(dst: *void, c: i32, n: usize) -> *void {
         let v = v64.splat(c as i8)
 
         likely if !window_out(d) {
-            mstore<v64>(d, low_mask64(n), v)
+            mstore(d, low_mask64(n), v)
         } else {
-            mstore<v64>(d + n - 64, ~low_mask64(64 - n), v)
+            mstore(d + n - 64, ~low_mask64(64 - n), v)
         }
 
         return dst
@@ -722,16 +722,16 @@ pub fn memset_evex512(dst: *void, c: i32, n: usize) -> *void {
     let v = v64.splat(c as i8)
 
     if n <= 128 {
-        store<v64>(d, v)
-        store<v64>(d + n - 64, v)
+        store(d, v)
+        store(d + n - 64, v)
         return dst
     }
 
     if n <= 256 {
-        store<v64>(d, v)
-        store<v64>(d + 64, v)
-        store<v64>(d + n - 128, v)
-        store<v64>(d + n - 64, v)
+        store(d, v)
+        store(d + 64, v)
+        store(d + n - 128, v)
+        store(d + n - 64, v)
         return dst
     }
 
@@ -770,19 +770,19 @@ pub fn cmp_loop_evex512(a: *const u8, b: *const u8, n: usize) -> i32 {
     var m: m64
 
     if n <= 256 {
-        m = load<v64>(a + 64).ne_mask(load<v64>(b + 64))
+        m = v64.load(a + 64).ne_mask(v64.load(b + 64))
 
         if m != 0 {
             return byte_diff(a, b, 64 + ctz(m) as usize)
         }
 
-        m = load<v64>(a + n - 128).ne_mask(load<v64>(b + n - 128))
+        m = v64.load(a + n - 128).ne_mask(v64.load(b + n - 128))
 
         if m != 0 {
             return byte_diff(a, b, n - 128 + ctz(m) as usize)
         }
 
-        m = load<v64>(a + n - 64).ne_mask(load<v64>(b + n - 64))
+        m = v64.load(a + n - 64).ne_mask(v64.load(b + n - 64))
 
         if m != 0 {
             return byte_diff(a, b, n - 64 + ctz(m) as usize)
@@ -797,10 +797,10 @@ pub fn cmp_loop_evex512(a: *const u8, b: *const u8, n: usize) -> i32 {
     var x3: v64
 
     for var i: usize = 64 - (a as usize & 63); i + 256 < n; i += 256 {
-        x0 = loada<v64>(a + i) ^ load<v64>(b + i)
-        x1 = loada<v64>(a + i + 64) ^ load<v64>(b + i + 64)
-        x2 = loada<v64>(a + i + 128) ^ load<v64>(b + i + 128)
-        x3 = loada<v64>(a + i + 192) ^ load<v64>(b + i + 192)
+        x0 = v64.loada(a + i) ^ v64.load(b + i)
+        x1 = v64.loada(a + i + 64) ^ v64.load(b + i + 64)
+        x2 = v64.loada(a + i + 128) ^ v64.load(b + i + 128)
+        x3 = v64.loada(a + i + 192) ^ v64.load(b + i + 192)
 
         if (x0.ternlog(x1, x2, 0xfe) | x3).nonzero_mask() != 0 {
             return diff4(a, b, i, x0, x1, x2, x3)
@@ -808,10 +808,10 @@ pub fn cmp_loop_evex512(a: *const u8, b: *const u8, n: usize) -> i32 {
     }
 
     let tail = n - 256
-    x0 = load<v64>(a + tail) ^ load<v64>(b + tail)
-    x1 = load<v64>(a + tail + 64) ^ load<v64>(b + tail + 64)
-    x2 = load<v64>(a + tail + 128) ^ load<v64>(b + tail + 128)
-    x3 = load<v64>(a + tail + 192) ^ load<v64>(b + tail + 192)
+    x0 = v64.load(a + tail) ^ v64.load(b + tail)
+    x1 = v64.load(a + tail + 64) ^ v64.load(b + tail + 64)
+    x2 = v64.load(a + tail + 128) ^ v64.load(b + tail + 128)
+    x3 = v64.load(a + tail + 192) ^ v64.load(b + tail + 192)
 
     if (x0.ternlog(x1, x2, 0xfe) | x3).nonzero_mask() != 0 {
         return diff4(a, b, tail, x0, x1, x2, x3)
@@ -830,7 +830,7 @@ pub fn memcmp_evex512(pa: *const void, pb: *const void, n: usize) -> i32 {
         }
 
         likely if both_in_page(a, b, 32) {
-            return memcmp_answer(a, b, load<v32>(a).ne_mask(load<v32>(b)) as u64, n)
+            return memcmp_answer(a, b, v32.load(a).ne_mask(v32.load(b)) as u64, n)
         }
 
         if n <= 16 {
@@ -841,20 +841,20 @@ pub fn memcmp_evex512(pa: *const void, pb: *const void, n: usize) -> i32 {
     }
 
     if n <= 64 {
-        let lo = load<v32>(a).ne_mask(load<v32>(b)) as u64
+        let lo = v32.load(a).ne_mask(v32.load(b)) as u64
 
         if lo != 0 {
             return byte_diff(a, b, ctz(lo) as usize)
         }
 
-        let hi = load<v32>(a + n - 32).ne_mask(load<v32>(b + n - 32)) as u64
+        let hi = v32.load(a + n - 32).ne_mask(v32.load(b + n - 32)) as u64
         return memcmp_answer(a + n - 32, b + n - 32, hi, 32)
     }
 
-    let m = load<v64>(a).ne_mask(load<v64>(b))
+    let m = v64.load(a).ne_mask(v64.load(b))
 
     if n <= 128 {
-        return memcmp_answer2(a, b, m, load<v64>(a + n - 64).ne_mask(load<v64>(b + n - 64)), n)
+        return memcmp_answer2(a, b, m, v64.load(a + n - 64).ne_mask(v64.load(b + n - 64)), n)
     }
 
     if m != 0 {
@@ -874,13 +874,13 @@ pub fn strcmp_tail_evex512(pa: *const u8, pb: *const u8) -> i32 {
     var b = pb
 
     if page_left(a) >= 128 && page_left(b) >= 128 {
-        var m = stop_mask64(load<v64>(a), load<v64>(b))
+        var m = stop_mask64(v64.load(a), v64.load(b))
 
         if m != 0 {
             return byte_diff(a, b, ctz(m) as usize)
         }
 
-        m = stop_mask64(load<v64>(a + 64), load<v64>(b + 64))
+        m = stop_mask64(v64.load(a + 64), v64.load(b + 64))
 
         if m != 0 {
             return byte_diff(a, b, 64 + ctz(m) as usize)
@@ -901,14 +901,14 @@ pub fn strcmp_tail_evex512(pa: *const u8, pb: *const u8) -> i32 {
                 var groups = left / 256
 
                 do {
-                    let x0 = loada<v64>(a)
-                    let x1 = loada<v64>(a + 64)
-                    let x2 = loada<v64>(a + 128)
-                    let x3 = loada<v64>(a + 192)
-                    let d0 = x0 ^ load<v64>(b)
-                    let d1 = x1 ^ load<v64>(b + 64)
-                    let d2 = x2 ^ load<v64>(b + 128)
-                    let d3 = x3 ^ load<v64>(b + 192)
+                    let x0 = v64.loada(a)
+                    let x1 = v64.loada(a + 64)
+                    let x2 = v64.loada(a + 128)
+                    let x3 = v64.loada(a + 192)
+                    let d0 = x0 ^ v64.load(b)
+                    let d1 = x1 ^ v64.load(b + 64)
+                    let d2 = x2 ^ v64.load(b + 128)
+                    let d3 = x3 ^ v64.load(b + 192)
                     let lo = x0.min_u8(x1).min_u8(x2.min_u8(x3))
                     let d = d0.ternlog(d1, d2.ternlog(d3, d0, 0xfe), 0xfe)
                     let k = d.zero_mask(lo.nonzero_mask()) + 1
@@ -952,7 +952,7 @@ pub fn strcmp_tail_evex512(pa: *const u8, pb: *const u8) -> i32 {
         }
 
         let km = low_mask64(n)
-        let m = stop_mask64(mload<v64>(km, a), mload<v64>(km, b))
+        let m = stop_mask64(v64.mload(a, km), v64.mload(b, km))
 
         if m != 0 {
             let i = ctz(m) as usize
@@ -972,16 +972,16 @@ fn copy_le128(d: *u8, s: *const u8, n: usize) {
     if n <= 64 {
         copy_le64(d, s, n)
     } else {
-        let x = load<v64>(s)
-        let y = load<v64>(s + n - 64)
-        store<v64>(d, x)
-        store<v64>(d + n - 64, y)
+        let x = v64.load(s)
+        let y = v64.load(s + n - 64)
+        store(d, x)
+        store(d + n - 64, y)
     }
 }
 
 pub fn strcpy_long_evex512(d: *u8, s: *const u8, known: *const u8) -> *void {
     var a = align_down(known, 64)
-    var x = loada<v64>(a)
+    var x = v64.loada(a)
     var m: m64 = x.zero_mask() >> (known - a)
 
     if m != 0 {
@@ -990,9 +990,9 @@ pub fn strcpy_long_evex512(d: *u8, s: *const u8, known: *const u8) -> *void {
         if n <= 128 {
             copy_le128(d, s, n)
         } else {
-            store<v64>(d, load<v64>(s))
-            store<v64>(d + 64, load<v64>(s + 64))
-            store<v64>(d + n - 64, load<v64>(s + n - 64))
+            store(d, v64.load(s))
+            store(d + 64, v64.load(s + 64))
+            store(d + n - 64, v64.load(s + n - 64))
         }
 
         return pin(d)
@@ -1000,7 +1000,7 @@ pub fn strcpy_long_evex512(d: *u8, s: *const u8, known: *const u8) -> *void {
 
     if a < s {
         a += 64
-        x = loada<v64>(a)
+        x = v64.loada(a)
         m = x.zero_mask()
 
         if m != 0 {
@@ -1008,33 +1008,33 @@ pub fn strcpy_long_evex512(d: *u8, s: *const u8, known: *const u8) -> *void {
             return pin(d)
         }
 
-        store<v64>(d, load<v64>(s))
+        store(d, v64.load(s))
     } else {
         for var off: usize = 0; off < (a - s) as usize; off += 64 {
-            store<v64>(d + off, load<v64>(s + off))
+            store(d + off, v64.load(s + off))
         }
     }
 
-    store<v64>(d + (a - s), x)
+    store(d + (a - s), x)
     a += 64
 
     while (a as usize & 255) != 0 {
-        x = loada<v64>(a)
+        x = v64.loada(a)
         m = x.zero_mask()
 
         if m != 0 {
             goto last
         }
 
-        store<v64>(d + (a - s), x)
+        store(d + (a - s), x)
         a += 64
     }
 
     loop {
-        let x0 = loada<v64>(a)
-        let x1 = loada<v64>(a + 64)
-        let x2 = loada<v64>(a + 128)
-        let x3 = loada<v64>(a + 192)
+        let x0 = v64.loada(a)
+        let x1 = v64.loada(a + 64)
+        let x2 = v64.loada(a + 128)
+        let x3 = v64.loada(a + 192)
         let lo = x0.min_u8(x1).min_u8(x2.min_u8(x3))
 
         if lo.testn_mask(lo) != 0 {
@@ -1045,7 +1045,7 @@ pub fn strcpy_long_evex512(d: *u8, s: *const u8, known: *const u8) -> *void {
                 goto last
             }
 
-            store<v64>(o, x0)
+            store(o, x0)
             a += 64
             m = x1.zero_mask()
 
@@ -1053,7 +1053,7 @@ pub fn strcpy_long_evex512(d: *u8, s: *const u8, known: *const u8) -> *void {
                 goto last
             }
 
-            store<v64>(o + 64, x1)
+            store(o + 64, x1)
             a += 64
             m = x2.zero_mask()
 
@@ -1061,22 +1061,22 @@ pub fn strcpy_long_evex512(d: *u8, s: *const u8, known: *const u8) -> *void {
                 goto last
             }
 
-            store<v64>(o + 128, x2)
+            store(o + 128, x2)
             a += 64
             m = x3.zero_mask()
             goto last
         }
 
         let o = d + (a - s)
-        store<v64>(o, x0)
-        store<v64>(o + 64, x1)
-        store<v64>(o + 128, x2)
-        store<v64>(o + 192, x3)
+        store(o, x0)
+        store(o + 64, x1)
+        store(o + 128, x2)
+        store(o + 192, x3)
         a += 256
     }
 
 last:
     let nul = a + ctz(m)
-    store<v64>(d + (nul - s) - 63, load<v64>(nul - 63))
+    store(d + (nul - s) - 63, v64.load(nul - 63))
     return pin(d)
 }

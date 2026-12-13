@@ -285,7 +285,7 @@ fn strstr_short(hay: *const u8, nv: v16, n0: u8, need: u32, rest: **const u8) ->
     let first = v16.splat(n0 as i8)
 
     while page_left(h) >= 16 {
-        let hv = load<v16>(h)
+        let hv = v16.load(h)
         let z = zero_mask16(hv)
         var stop = eq_mask16(hv, first) | z
 
@@ -301,7 +301,7 @@ fn strstr_short(hay: *const u8, nv: v16, n0: u8, need: u32, rest: **const u8) ->
                 return null
             }
 
-            if (eq_mask16(load<v16>(h + i), nv) & need) == need {
+            if (eq_mask16(v16.load(h + i), nv) & need) == need {
                 return h + i
             }
 
@@ -324,7 +324,7 @@ pub fn str_strstr(hay: *const u8, needle: *const u8) -> *u8 {
     }
 
     if page_left(n) >= 16 {
-        let nv = load<v16>(n)
+        let nv = v16.load(n)
         let nz = zero_mask16(nv)
 
         if nz != 0 {

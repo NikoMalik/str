@@ -23,7 +23,7 @@ fn strspn_pcmpistri(s: *const u8, set: v16) -> usize {
     }
 
     loop {
-        i = set.cmpistri(loada<v16>(p), SPN_MODE)
+        i = set.cmpistri(v16.loada(p), SPN_MODE)
 
         if i < 16 {
             return (p - s) as usize + i as usize
@@ -56,7 +56,7 @@ fn strcspn_pcmpistri(s: *const u8, set: v16) -> usize {
     }
 
     loop {
-        i = cspn_index(set, loada<v16>(p))
+        i = cspn_index(set, v16.loada(p))
 
         if i < 16 {
             return (p - s) as usize + i as usize
@@ -78,7 +78,7 @@ fn strspn_pcmpistrm32(s: *const u8, set1: v16, set2: v16) -> usize {
     var p = after_head(s, valid)
 
     loop {
-        m = spn2_misses(set1, set2, loada<v16>(p))
+        m = spn2_misses(set1, set2, v16.loada(p))
 
         if m != 0 {
             return (p - s) as usize + ctz(m) as usize
@@ -101,7 +101,7 @@ fn strcspn_pcmpistrm32(s: *const u8, set1: v16, set2: v16) -> usize {
     var p = after_head(s, valid)
 
     loop {
-        i = cspn2_index(set1, set2, loada<v16>(p))
+        i = cspn2_index(set1, set2, v16.loada(p))
 
         if i < 16 {
             return (p - s) as usize + i as usize
@@ -123,7 +123,7 @@ pub fn strspn_sse42(s: *const u8, set: *const u8) -> usize {
         return strspn_pcmpistri(s, set1)
     }
 
-    set1 = load<v16>(set)
+    set1 = v16.load(set)
 
     if load_set_second16(set, &set2) {
         return strspn_pcmpistrm32(s, set1, set2)
@@ -145,7 +145,7 @@ fn cspn_sse42(s: *const u8, set: *const u8) -> usize {
         return strcspn_pcmpistri(s, set1)
     }
 
-    set1 = load<v16>(set)
+    set1 = v16.load(set)
 
     if load_set_second16(set, &set2) {
         return strcspn_pcmpistrm32(s, set1, set2)

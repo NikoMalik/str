@@ -754,25 +754,43 @@ class SKParser:
                 self.expect(',')
         return args
 
-    def vec_ctor(self, vtok):
-        vty = PRIMITIVES[vtok.text]
-        pfx, sfx = VEC_PFX[vty.bits]
+    def type_assoc(self, ttok):
+        ty = PRIMITIVES[ttok.text]
         self.expect('.')
         m = self.ident()
         args = self.arg_list()
-        if m.text == 'zero':
-            return builtin_expr(pfx + '_setzero_' + sfx, m, args)
-        if m.text == 'splat':
-            return builtin_expr(pfx + '_set1_epi8', m, args)
-        if m.text == 'bytes':
-            return builtin_expr(pfx + '_setr_epi8', m, args)
-        if m.text == 'from_u64' and vty is T.V128:
+        if m.text in ('load', 'loada'):
+            if len(args) != 1:
+                m.error('%s.%s expects 1 argument' % (ttok.text, m.text))
+            align = ty.size if m.text == 'loada' else 1
+            return Expr('memload', ty, m, (cast(args[0], T.pointer(T.VOID.qualify('const'))),), align)
+        if m.text in ('store', 'storea'):
             if len(args) != 2:
-                m.error('v16.from_u64 expects (lo, hi)')
-            return builtin_expr('_mm_set_epi64x', m, [args[1], args[0]])
-        if m.text == 'from_u32' and vty is T.V128:
-            return builtin_expr('_mm_cvtsi32_si128', m, args)
-        m.error('unknown vector constructor %s.%s' % (vtok.text, m.text))
+                m.error('%s.%s expects 2 arguments' % (ttok.text, m.text))
+            p, v = args
+            if v.type.plain == T.V128 and ty.kind == 'int' and ty.bits in (32, 64):
+                return builtin_expr('_mm_storeu_si32' if ty.bits == 32 else '_mm_storel_epi64', m, [p, v])
+            align = ty.size if m.text == 'storea' else 1
+            return Expr('memstore', T.VOID, m, (cast(p, T.pointer(T.VOID)), cast(v, ty)), align)
+        if ty.kind == 'vector':
+            pfx, sfx = VEC_PFX[ty.bits]
+            if m.text == 'mload':
+                if len(args) != 2:
+                    m.error('%s.mload expects (ptr, mask)' % ttok.text)
+                return builtin_expr(pfx + '_maskz_loadu_epi8', m, [args[1], args[0]])
+            if m.text == 'zero':
+                return builtin_expr(pfx + '_setzero_' + sfx, m, args)
+            if m.text == 'splat':
+                return builtin_expr(pfx + '_set1_epi8', m, args)
+            if m.text == 'bytes':
+                return builtin_expr(pfx + '_setr_epi8', m, args)
+            if m.text == 'from_u64' and ty is T.V128:
+                if len(args) != 2:
+                    m.error('v16.from_u64 expects (lo, hi)')
+                return builtin_expr('_mm_set_epi64x', m, [args[1], args[0]])
+            if m.text == 'from_u32' and ty is T.V128:
+                return builtin_expr('_mm_cvtsi32_si128', m, args)
+        m.error('unknown associated function %s.%s' % (ttok.text, m.text))
 
     def vec_method(self, lhs, m):
         vty = lhs.type
@@ -841,42 +859,37 @@ class SKParser:
                 return builtin_expr('_mm256_testz_si256', m, [lhs, args[0]])
         m.error('unknown vector method .%s on %s' % (name, vty))
 
-    def parse_memop(self, tok):
-        self.expect('<')
-        ty = self.parse_type()
-        self.expect('>')
-        args = self.arg_list()
-        op = tok.text
-        if op in ('load', 'loada'):
-            if len(args) != 1:
-                tok.error(op + ' expects 1 argument')
-            align = ty.size if op == 'loada' else 1
-            return Expr('memload', ty, tok, (cast(args[0], T.pointer(T.VOID.qualify('const'))),), align)
-        if op in ('store', 'storea'):
-            if len(args) != 2:
-                tok.error(op + ' expects 2 arguments')
-            p, v = args
-            if v.type is T.V128 and ty.kind == 'int' and ty.bits in (32, 64):
-                return builtin_expr('_mm_storeu_si32' if ty.bits == 32 else '_mm_storel_epi64', tok, [p, v])
-            align = ty.size if op == 'storea' else 1
-            return Expr('memstore', T.VOID, tok, (cast(p, T.pointer(T.VOID)), cast(v, ty)), align)
-        if op == 'stream':
-            if ty is T.V256:
-                return builtin_expr('_mm256_stream_si256', tok, args)
-            if ty is T.V128:
-                return builtin_expr('_mm_stream_si128', tok, args)
-            tok.error('stream supports v16 and v32')
-        if op == 'mload':
-            pfx, _ = VEC_PFX[ty.bits]
-            return builtin_expr(pfx + '_maskz_loadu_epi8', tok, args)
-        if op == 'mstore':
-            pfx, _ = VEC_PFX[ty.bits]
-            return builtin_expr(pfx + '_mask_storeu_epi8', tok, args)
-        tok.error('unknown memop ' + op)
-
     def parse_special_call(self, tok):
         name = tok.text
         args = self.arg_list()
+        if name in ('store', 'storea'):
+            if len(args) != 2:
+                tok.error(name + ' expects (dst, val)')
+            p, v = args
+            ty = v.type.plain
+            if ty.kind not in ('int', 'vector', 'ptr'):
+                tok.error('%s value must be scalar or vector, got %s' % (name, ty))
+            align = ty.size if name == 'storea' else 1
+            return Expr('memstore', T.VOID, tok, (cast(p, T.pointer(T.VOID)), cast(v, ty)), align)
+        if name == 'stream':
+            if len(args) != 2:
+                tok.error('stream expects (dst, val)')
+            p, v = args
+            vty = v.type.plain
+            if vty == T.V256:
+                return builtin_expr('_mm256_stream_si256', tok, [p, v])
+            if vty == T.V128:
+                return builtin_expr('_mm_stream_si128', tok, [p, v])
+            tok.error('stream expects v16 or v32 value, got %s' % v.type)
+        if name == 'mstore':
+            if len(args) != 3:
+                tok.error('mstore expects (dst, mask, val)')
+            p, k, v = args
+            vty = v.type.plain
+            if vty.kind != 'vector':
+                tok.error('mstore expects a vector value, got %s' % v.type)
+            pfx, _ = VEC_PFX[vty.bits]
+            return builtin_expr(pfx + '_mask_storeu_epi8', tok, [p, k, v])
         if name == 'select':
             if len(args) != 3:
                 tok.error('select expects (cond, a, b)')
@@ -983,11 +996,10 @@ class SKParser:
                     t.error('unary arithmetic needs an integer')
                 ty = T.promote(val.type)
                 lhs = Expr('unary', ty, t, (cast(val, ty),), t.text)
-        elif t.text in ('v16', 'v32', 'v64') and self.token.text == '.':
-            lhs = self.vec_ctor(t)
-        elif t.text in ('load', 'loada', 'store', 'storea', 'stream', 'mload', 'mstore') and self.token.text == '<':
-            lhs = self.parse_memop(t)
-        elif t.text in ('select', 'pin', 'ctz', 'tzcnt', 'clz', 'bzhi', 'len',
+        elif t.text in PRIMITIVES and t.text != 'void' and self.token.text == '.':
+            lhs = self.type_assoc(t)
+        elif t.text in ('store', 'storea', 'stream', 'mstore',
+                        'select', 'pin', 'ctz', 'tzcnt', 'clz', 'bzhi', 'len',
                         'rep_movsb', 'rep_stosb', 'sfence', 'mfence', 'lfence', 'rdtsc', 'xgetbv', 'cpuid') and self.token.text == '(':
             lhs = self.parse_special_call(t)
         elif t.text in CONSTANTS:

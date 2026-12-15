@@ -167,6 +167,23 @@ fn str_cpuid_read(c: *str_cpuid) {
     } else if c.max_leaf >= 4 {
         read_caches(c, 4u32)
     }
+
+    if !c.l1d_kb && ext[0] >= 0x8000_0005u32 {
+        cpuid(0x8000_0005u32, 0, r)
+        c.l1d_kb = r[2] >> 24
+    }
+
+    if (!c.l2_kb || !c.l3_kb) && ext[0] >= 0x8000_0006u32 {
+        cpuid(0x8000_0006u32, 0, r)
+
+        if !c.l2_kb {
+            c.l2_kb = (r[2] >> 16) & 0xffffu32
+        }
+
+        if !c.l3_kb {
+            c.l3_kb = (r[3] >> 18) * 512u32
+        }
+    }
 }
 
 fn is_intel(c: *const str_cpuid) -> bool {

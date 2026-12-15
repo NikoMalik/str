@@ -335,11 +335,21 @@ fn select_table() {
 
 @returns(d)
 pub fn str_memcpy(d: *void, s: *const void, n: usize) -> *void {
+    likely if n <= 32 {
+        copy_small(d, s, n)
+        return d
+    }
+
     return str_table.memcpy(d, s, n)
 }
 
 @returns(d)
 pub fn str_memmove(d: *void, s: *const void, n: usize) -> *void {
+    likely if n <= 32 {
+        copy_small(d, s, n)
+        return d
+    }
+
     return str_table.memmove(d, s, n)
 }
 

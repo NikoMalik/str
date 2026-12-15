@@ -519,7 +519,7 @@ def build_library(source, archive, out, defines, phases, abi, variants=None, inc
     plain = [(unit, isa, fn) for unit, isa in units for fn in modules[unit].emitted()]
     trampolines = [x for x in plain if x[0] == 'dispatch' and x[2].name in entries]
     calls_first = sorted(trampolines, key=lambda x: slot_names.index(entries[x[2].name]))
-    first = [(unit, isa, fn, resolve_phase(normalize_profile(0)), False, 'entry points') for unit, isa, fn in calls_first]
+    first = [(unit, isa, fn, resolve_phase(normalize_profile(0)), True, 'entry points') for unit, isa, fn in calls_first]
     used, near = [], set()
     by_name = {(unit, fn.name): (unit, isa, fn) for unit, isa, fn in plain}
     for unit, isa, fn in plain:

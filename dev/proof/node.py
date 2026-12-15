@@ -40,13 +40,42 @@ def slot_implementations(img, slot):
         yield img.names[target]
 
 
-def entry_slot(img, addr):
+def _slot_at(img, addr):
     j = img.decode(addr)
     o = j['ops'][0] if j['ops'] else None
     if j['mnemonic'] != 'jmp' or o is None or o['kind'] != 'Memory' or not o['mem'].get('rip_rel'):
         return None
     k, r = divmod(j['offset'] + j['len'] + o['mem']['disp'] - img.symbols['str_table'], 8)
     return k if r == 0 else None
+
+
+def entry_slot(img, addr):
+    k = _slot_at(img, addr)
+    if k is not None:
+        return k
+    # Short-prologue entry points (e.g. str_memcpy <= 32B) handle the small
+    # baseline SSE2 case inline and tail-jump through one str_table slot.
+    seen, found, todo = set(), set(), [addr]
+    while todo and len(seen) < 128:
+        pc = todo.pop()
+        if pc in seen:
+            continue
+        seen.add(pc)
+        k = _slot_at(img, pc)
+        if k is not None:
+            found.add(k)
+            continue
+        j = img.decode(pc)
+        flow = j['flow']
+        if flow == 'Next':
+            todo.append(pc + j['len'])
+        elif flow == 'ConditionalBranch':
+            todo.append(pc + j['len'])
+            if j.get('branch_target') is not None:
+                todo.append(j['branch_target'])
+        elif flow == 'UnconditionalBranch' and j.get('branch_target') is not None:
+            todo.append(j['branch_target'])
+    return next(iter(found)) if len(found) == 1 else None
 
 
 def derived_requirements(img, spec, func):

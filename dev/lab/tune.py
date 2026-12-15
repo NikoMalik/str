@@ -231,6 +231,12 @@ def update_profiles(configs, profiles, proposed, decisions):
         if profiles.get(key) != old:
             profiles[key] = changes[key] = old
     proposed.update({key: diff_default(prof) for key, prof in changes.items()})
+    phases_path = ROOT / 'dev/phases.json'
+    if phases_path.exists():
+        phases = json.loads(phases_path.read_text())
+        for key, prof in changes.items():
+            if key in phases and prof['phase'] != phases[key]:
+                proposed[key]['phase'] = prof['phase']
 
 
 def run_variants(tag, hosts, slots, variants, profiles, args, extra=()):
@@ -270,7 +276,7 @@ def main():
     entries = active_entries(configs, hosts, slots)
     profiles = load_profiles(ROOT)
     path = ROOT / 'dev/profiles.json'
-    proposed = json.loads(path.read_text())
+    proposed = json.loads(path.read_text()) if path.exists() else {}
     for i, stage in enumerate(('knobs', 'phase'), 1):
         if args.stage not in ('all', stage):
             continue

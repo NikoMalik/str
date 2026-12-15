@@ -12,6 +12,7 @@ from unittest.mock import patch
 DEV = Path(__file__).resolve().parent
 sys.path.insert(0, str(DEV / 'lab'))
 import lab
+import lomo
 import tune
 import rules
 from opt.lang import SKParser
@@ -42,10 +43,13 @@ class CodegenTest(unittest.TestCase):
     def test_vector_tiers(self):
         self.lint('c5f877')
         for isa, code in [('sse2', 'c5f9efc0'), ('sse42', 'c5f9efc0'), ('avx2', '62f17d08efc0'),
-                          ('evex', '62f17d48efc0'), ('evex512', 'c5f877')]:
-            with self.subTest(isa=isa), self.assertRaisesRegex(ValueError, 'codegen lint'):
+                          ('evex', '62f17d28efc0'), ('evex', '62a17d40efc0'),
+                          ('evex512', '62f17d28efc0'), ('evex512', '62f17d48efc0'), ('evex512', 'c5f877')]:
+            with self.subTest(isa=isa, code=code), self.assertRaisesRegex(ValueError, 'codegen lint'):
                 self.lint(code, isa)
-        self.lint('62f17d48efc0', 'evex512')
+        self.lint('62a17d20efc0', 'evex')
+        self.lint('62a17d20efc0', 'evex512')
+        self.lint('62a17d40efc0', 'evex512')
 
     def test_auto_phase(self):
         for bundle in ('avx2', 'evex512'):
@@ -432,6 +436,74 @@ class LabTest(unittest.TestCase):
                 for delta in (-11000, 300, -10000)]
         result = tune.choose_winners(runs, {'strlen': {'b': {}, 'c': {}}})
         self.assertEqual(result['strlen']['chosen'][0], 'c')
+
+    def test_rules_capability_and_fsrm_guards(self):
+        hosts = {
+            'amd': {'bits': frozenset({'SSE42', 'AVX2', 'AVX512', 'ZMM', 'ERMS', 'FSRM', 'AMD'}), 'l1_log2': 16, 'l2_log2': 19, 'l3_log2': 24},
+            'intel': {'bits': frozenset({'SSE42', 'AVX2', 'ERMS'}), 'l1_log2': 15, 'l2_log2': 18, 'l3_log2': 25},
+        }
+        cands = ['copy_no_loop_sse2', 'copy_no_loop_avx2', 'copy_no_loop_evex', 'copy_no_rep']
+        needs = {
+            'copy_no_loop_sse2': frozenset(),
+            'copy_no_loop_avx2': frozenset({'SSE42', 'AVX2'}),
+            'copy_no_loop_evex': frozenset({'SSE42', 'AVX2', 'AVX512'}),
+            'copy_no_rep': frozenset({'ERMS'}),
+        }
+        # AMD prefers vector loop, Intel prefers ERMS; FSRM must never be used backwards to forbid REP.
+        samples = [
+            ('amd', 14, 1.0, {'copy_no_loop_avx2': (0.0, 0.005, 0.0), 'copy_no_loop_evex': (0.05, 0.005, 0.04),
+                              'copy_no_rep': (0.20, 0.005, 0.19), 'copy_no_loop_sse2': (0.10, 0.005, 0.09)}),
+            ('intel', 14, 1.0, {'copy_no_rep': (0.0, 0.005, 0.0), 'copy_no_loop_avx2': (0.20, 0.005, 0.19),
+                                'copy_no_loop_sse2': (0.25, 0.005, 0.24)}),
+        ]
+        tree = rules.fit_scalar_optimal(samples, hosts, cands, needs, lam=0.05)
+        intel_fsrm = {'bits': frozenset({'SSE42', 'AVX2', 'AVX512', 'ERMS', 'FSRM'}), 'l1_log2': 15, 'l2_log2': 20, 'l3_log2': 25}
+        self.assertEqual(tree.predict(hosts['amd']), 'copy_no_loop_avx2')
+        self.assertEqual(tree.predict(hosts['intel']), 'copy_no_rep')
+        self.assertEqual(tree.predict(intel_fsrm), 'copy_no_rep')
+
+        # Unmeasured !ZMM must fall back to evex rather than evex512 on store-heavy kernels.
+        z_cands = ['memcpy_sse2', 'memcpy_avx2', 'memcpy_evex', 'memcpy_evex512']
+        z_needs = {
+            'memcpy_sse2': frozenset(),
+            'memcpy_avx2': frozenset({'SSE42', 'AVX2'}),
+            'memcpy_evex': frozenset({'SSE42', 'AVX2', 'AVX512'}),
+            'memcpy_evex512': frozenset({'SSE42', 'AVX2', 'AVX512', 'ZMM'}),
+        }
+        z_samples = [('amd', None, 1.0, {'memcpy_evex512': (0.0, 0.005, 0.0), 'memcpy_evex': (0.04, 0.005, 0.03),
+                                         'memcpy_avx2': (0.08, 0.005, 0.07), 'memcpy_sse2': (0.12, 0.005, 0.11)})]
+        z_tree = rules.fit_scalar_optimal(z_samples, hosts, z_cands, z_needs, lam=0.008)
+        self.assertEqual(z_tree.predict(hosts['amd']), 'memcpy_evex512')
+        self.assertEqual(z_tree.predict({'bits': frozenset({'SSE42', 'AVX2', 'AVX512'})}), 'memcpy_evex')
+
+        diffs = rules.diff_predictions(
+            {'memcpy': 'a', 'copy_no.10': 'x', 'copy_no.11': 'x', 'copy_no.12': 'y'},
+            {'memcpy': 'b', 'copy_no.10': 'z', 'copy_no.11': 'z', 'copy_no.12': 'y'},
+        )
+        self.assertEqual(diffs, ['memcpy: a -> b', 'copy_no[10..11]: x -> z'])
+
+    def test_lomo_classify_gap(self):
+        self.assertEqual(lomo.classify_gap(15.0, 5.0, 1.0, 3.0, 10.0), 'POOR!')
+        self.assertEqual(lomo.classify_gap(5.0, 2.0, 0.5, 3.0, 10.0), 'WEAK')
+        self.assertEqual(lomo.classify_gap(12.0, 0.2, 1.5, 3.0, 10.0), 'OK')
+        self.assertEqual(lomo.classify_gap(-6.0, -2.5, 0.5, 3.0, 10.0), 'LOO_FASTER')
+        # Large between-run jitter must suppress false positives even when within-run SE is tiny.
+        an, bn, gap, raw, se_log, se_net, n = lomo.summarize_pair(
+            [(-5.5, -2.2, 0.2), (-10.0, -4.1, 0.2), (-8.5, -3.5, 0.2)],
+            [(-11.5, -4.8, 0.2), (-3.0, -1.2, 0.2), (-9.0, -3.7, 0.2)],
+        )
+        self.assertEqual(n, 3)
+        self.assertGreater(se_log, 1.0)
+        self.assertGreater(se_net, 3.0)
+        self.assertEqual(lomo.classify_gap(gap, raw, se_log, 3.0, 10.0, se_net=se_net, n_runs=n), 'OK')
+        # Shared drift across interleaved rounds cancels in paired diffs while keeping real gap significant.
+        _, _, gap2, raw2, se_log2, se_net2, n2 = lomo.summarize_pair(
+            [(-10.0, -4.0, 0.2), (-14.0, -5.6, 0.2), (-12.0, -4.8, 0.2)],
+            [(-4.0, -1.6, 0.2), (-8.1, -3.2, 0.2), (-5.9, -2.4, 0.2)],
+        )
+        self.assertEqual(n2, 3)
+        self.assertLess(se_net2, 0.2)
+        self.assertEqual(lomo.classify_gap(gap2, raw2, se_log2, 3.0, 10.0, se_net=se_net2, n_runs=n2), 'WEAK')
 
     def test_tuner_needs_repeated_gains_and_the_right_bundle(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -376,6 +376,20 @@ static void parse_cpu_list(const char *text, int *into, int *count) {
             break;
         }
 
+        if (*end == '-') {
+            char *end2;
+            long hi = strtol(end + 1, &end2, 10);
+
+            if (end2 > end + 1 && hi >= v) {
+                for (long c = v; c <= hi && *count < MAX_CPUS; c++) {
+                    into[(*count)++] = (int)c;
+                }
+
+                text = *end2 ? end2 + 1 : end2;
+                continue;
+            }
+        }
+
         into[(*count)++] = (int)v;
         text = *end ? end + 1 : end;
     }
@@ -937,45 +951,90 @@ static uint64_t replay(const struct lib *l, const uint8_t *src, uint8_t *dst, si
     return s;
 }
 
-/* ---- per-comparison trace memory (allocated and warmed once per slice) ---- */
+/* ---- per-comparison trace memory (rotated across epochs in acceptance to average page coloring) ---- */
+
+enum { TRACE_COLOR_PAGES = 64 };
 
 struct trace_mem {
     uint8_t *src;
     uint8_t *dst;
+    uint8_t *src_raw;
+    uint8_t *dst_raw;
     size_t src_len;
     size_t dst_len;
+    size_t src_map_len;
+    size_t dst_map_len;
 };
 
 static void trace_mem_close(struct trace_mem *m) {
-    if (m->src) {
-        munmap(m->src, m->src_len);
+    if (m->src_raw) {
+        munmap(m->src_raw, m->src_map_len);
+        m->src_raw = 0;
         m->src = 0;
+        m->src_map_len = 0;
     }
 
-    if (m->dst) {
-        munmap(m->dst, m->dst_len);
+    if (m->dst_raw) {
+        munmap(m->dst_raw, m->dst_map_len);
+        m->dst_raw = 0;
         m->dst = 0;
+        m->dst_map_len = 0;
     }
 }
 
-static void trace_mem_reset(struct trace_mem *m, int big) {
-    trace_mem_close(m);
-    m->src_len = wl.src_len + (big ? wl.big_src : 0);
-    m->dst_len = wl.dst_len + (big ? wl.big_dst : 0);
-    m->src = mmap(0, m->src_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    m->dst = mmap(0, m->dst_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+static void trace_mem_reset_colored(struct trace_mem *m, int big, uint64_t *rng) {
+    uint8_t *old_src = m->src_raw;
+    uint8_t *old_dst = m->dst_raw;
+    size_t old_src_len = m->src_map_len;
+    size_t old_dst_len = m->dst_map_len;
+    size_t pad = rng ? (size_t)TRACE_COLOR_PAGES * PAGE_SIZE : 0;
+    size_t src_shift = rng ? (size_t)(next_random(rng) % TRACE_COLOR_PAGES) * PAGE_SIZE : 0;
+    size_t dst_shift = rng ? (size_t)(next_random(rng) % TRACE_COLOR_PAGES) * PAGE_SIZE : 0;
+    size_t src_len = wl.src_len + (big ? wl.big_src : 0);
+    size_t dst_len = wl.dst_len + (big ? wl.big_dst : 0);
+    size_t src_map_len = src_len + pad;
+    size_t dst_map_len = dst_len + pad;
 
-    if (m->src == MAP_FAILED || m->dst == MAP_FAILED) {
+    /* Allocate and fault in fresh mappings before unmapping the previous epoch
+     * so the kernel hands out distinct physical pages rather than recycling the
+     * exact same per-CPU page cache entries back into the same L2/L3 sets. */
+    uint8_t *src_raw = mmap(0, src_map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint8_t *dst_raw = mmap(0, dst_map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+    if (src_raw == MAP_FAILED || dst_raw == MAP_FAILED) {
         die("mmap trace");
     }
 
-    memcpy(m->src, wl.src, wl.src_len);
-    memcpy(m->dst, wl.dst_image, wl.dst_len);
+    uint8_t *src = src_raw + src_shift;
+    uint8_t *dst = dst_raw + dst_shift;
+    memcpy(src, wl.src, wl.src_len);
+    memcpy(dst, wl.dst_image, wl.dst_len);
 
     if (big) {
-        memset(m->src + wl.src_len, 0x55, wl.big_src);
-        memset(m->dst + wl.dst_len, 0x55, wl.big_dst);
+        memset(src + wl.src_len, 0x55, wl.big_src);
+        memset(dst + wl.dst_len, 0x55, wl.big_dst);
     }
+
+    if (old_src) {
+        munmap(old_src, old_src_len);
+    }
+
+    if (old_dst) {
+        munmap(old_dst, old_dst_len);
+    }
+
+    m->src_raw = src_raw;
+    m->dst_raw = dst_raw;
+    m->src = src;
+    m->dst = dst;
+    m->src_len = src_len;
+    m->dst_len = dst_len;
+    m->src_map_len = src_map_len;
+    m->dst_map_len = dst_map_len;
+}
+
+static void trace_mem_reset(struct trace_mem *m, int big) {
+    trace_mem_reset_colored(m, big, 0);
 }
 
 static void apply(const struct spec *s);
@@ -1534,25 +1593,21 @@ static void bg_run(int kind, const struct spec *a, const struct spec *b, _Atomic
     uint64_t acc = 0;
     size_t first = a ? a->first : 0;
     size_t count = a && a->count ? a->count : wl.calls;
-    size_t pos = count ? (size_t)(next_random(&rng) % count) : 0;
 
-    /* Replay in 4096-call chunks (~0.2 ms) without periodic 2 MiB memcpy resets,
-     * keeping SMT/L3 contention stationary and shutdown prompt. */
+    /* Replay random 1024-call slices (~0.05-0.15 ms) without periodic 2 MiB
+     * memcpy resets, keeping SMT/L3 contention genuinely stationary instead of
+     * sweeping sequentially at the same period as the foreground trace. */
     while (!atomic_load_explicit(stop, memory_order_relaxed)) {
         const struct spec *pick = (b && (next_random(&rng) & 1)) ? b : a;
         const struct lib *lib = pick && pick->lib ? pick->lib : ours;
+        size_t pos = count ? (size_t)(next_random(&rng) % count) : 0;
         size_t chunk = count - pos;
 
-        if (chunk > 4096) {
-            chunk = 4096;
+        if (chunk > 1024) {
+            chunk = 1024;
         }
 
         acc += replay(lib, src, dst, first + pos, chunk, 0, 0);
-        pos += chunk;
-
-        if (pos >= count) {
-            pos = 0;
-        }
     }
 
     sink = sink + acc;
@@ -2296,6 +2351,8 @@ static char value_names[3][8][24];
 
 static const char *const core_prims[] = {"memcpy", "memmove", "memset", "memcmp",  "strlen", "strcpy",
                                          "strcat", "strcmp",  "strspn", "strcspn", "memchr", "strnlen"};
+static const char *const derived_prims[] = {"strstr", "memmem", "strpbrk", "strlcpy", "mempcpy", "strlcat", "strncat",
+                                            "strsep", "strtok", "strtok_r", "bcmp", "bzero", "bcopy"};
 
 static const char *name_of(const void *fn) {
     const char *base = (const char *)(const void *)str_memcpy - names_anchor;
@@ -3142,12 +3199,21 @@ static void run_accept_one(void *ctx, int idx) {
     int blocks = 0, look = 0, stands = 0;
     memset(&tm, 0, sizeof tm);
     busy_read(&before);
-    trace_mem_reset(&tm, t->a.big);
+    trace_mem_reset_colored(&tm, t->a.big, &rng);
     trace_run_arm(&tm, &t->b, 0);
     trace_run_arm(&tm, &t->a, 0);
     int retries = 0;
+    int epoch = t->a.big ? 3 : 5;
+    int epoch_at = 0;
 
     while (blocks < BLOCKS_MAX) {
+        if (blocks > epoch_at && (blocks % epoch) == 0) {
+            trace_mem_reset_colored(&tm, t->a.big, &rng);
+            trace_run_arm(&tm, &t->b, 1);
+            trace_run_arm(&tm, &t->a, 1);
+            epoch_at = blocks;
+        }
+
         int first = (int)(next_random(&rng) & 1);
         int stand_after = (int)(next_random(&rng) & 1);
         double r = 0;
@@ -3283,6 +3349,23 @@ static void phase_accept_prims(char **only, int nonly) {
         snprintf(segname, sizeof segname, "prim.%s", core_prims[i]);
 
         if (!wanted_slot(core_prims[i], only, nonly) && !wanted_slot(segname, only, nonly)) {
+            continue;
+        }
+
+        const struct segment *seg = segment_of(segname);
+
+        if (seg) {
+            accept_segment(segname, seg, 1);
+        }
+    }
+}
+
+static void phase_accept_derived(char **only, int nonly) {
+    for (unsigned i = 0; i < sizeof derived_prims / sizeof derived_prims[0]; i++) {
+        char segname[32];
+        snprintf(segname, sizeof segname, "derived.%s", derived_prims[i]);
+
+        if (!wanted_slot(derived_prims[i], only, nonly) && !wanted_slot(segname, only, nonly)) {
             continue;
         }
 
@@ -3504,19 +3587,28 @@ static void run_diag_one(void *ctx, int idx) {
     struct accept_task *t = &((struct accept_task *)ctx)[idx];
     struct trace_mem tm;
     struct diag_stats so, sg;
+    uint64_t rng = seed_of("diag") ^ seed_of(t->name);
     memset(&tm, 0, sizeof tm);
     memset(&so, 0, sizeof so);
     memset(&sg, 0, sizeof sg);
-    trace_mem_reset(&tm, t->a.big);
-    trace_run_arm(&tm, &t->b, 1);
     size_t count = t->a.count ? t->a.count : wl.calls;
 
     for (int rep = 0; rep < 3; rep++) {
+        trace_mem_reset_colored(&tm, t->a.big, &rng);
+        trace_run_arm(&tm, &t->b, 1);
         str_dispatch();
-        memcpy(tm.dst, wl.dst_image, wl.dst_len);
-        sink += replay_diag(ours, tm.src, tm.dst, t->a.first, count, &so);
-        memcpy(tm.dst, wl.dst_image, wl.dst_len);
-        sink += replay_diag(reference, tm.src, tm.dst, t->a.first, count, &sg);
+
+        if (rep & 1) {
+            memcpy(tm.dst, wl.dst_image, wl.dst_len);
+            sink += replay_diag(reference, tm.src, tm.dst, t->a.first, count, &sg);
+            memcpy(tm.dst, wl.dst_image, wl.dst_len);
+            sink += replay_diag(ours, tm.src, tm.dst, t->a.first, count, &so);
+        } else {
+            memcpy(tm.dst, wl.dst_image, wl.dst_len);
+            sink += replay_diag(ours, tm.src, tm.dst, t->a.first, count, &so);
+            memcpy(tm.dst, wl.dst_image, wl.dst_len);
+            sink += replay_diag(reference, tm.src, tm.dst, t->a.first, count, &sg);
+        }
     }
 
     for (int op = 0; op < 26; op++) {
@@ -3793,7 +3885,8 @@ int main(int argc, char **argv) {
     const char *path = "workload.bin";
     char *only[64];
     int nonly = 0;
-    int do_list = 0, do_validate = 0, do_trace = 0, do_grid = 0, do_accept = 0, do_accept_prims = 0, do_accept_cold = 0, do_diagnose = 0, do_aa = 0, do_tune = 0, probe = 0;
+    int do_list = 0, do_validate = 0, do_trace = 0, do_grid = 0, do_accept = 0, do_accept_prims = 0, do_accept_derived = 0, do_accept_cold = 0,
+        do_diagnose = 0, do_aa = 0, do_tune = 0, probe = 0;
 
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -3835,6 +3928,8 @@ int main(int argc, char **argv) {
             do_accept = 1;
         } else if (!strcmp(arg, "--accept-prims")) {
             do_accept_prims = 1;
+        } else if (!strcmp(arg, "--accept-derived")) {
+            do_accept_derived = 1;
         } else if (!strcmp(arg, "--accept-cold")) {
             do_accept_cold = 1;
         } else if (!strcmp(arg, "--diverse")) {
@@ -3867,7 +3962,8 @@ int main(int argc, char **argv) {
     str_dispatch();
     unsigned host = host_facts();
 
-    if (!do_list && !do_validate && !do_trace && !do_grid && !do_accept && !do_accept_prims && !do_accept_cold && !do_diagnose && !do_aa && !do_tune && !probe) {
+    if (!do_list && !do_validate && !do_trace && !do_grid && !do_accept && !do_accept_prims && !do_accept_derived && !do_accept_cold &&
+        !do_diagnose && !do_aa && !do_tune && !probe) {
         do_validate = do_trace = do_grid = do_accept = 1;
     }
 
@@ -3913,6 +4009,10 @@ int main(int argc, char **argv) {
 
     if (do_accept_prims) {
         phase_accept_prims(only, nonly);
+    }
+
+    if (do_accept_derived) {
+        phase_accept_derived(only, nonly);
     }
 
     if (do_accept_cold) {

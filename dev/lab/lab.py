@@ -125,8 +125,8 @@ def link_static(sysroot, binary, source, archive, flags=()):
     shell([clang(), '-O2', '-std=gnu11', '-march=x86-64', '-fno-builtin', '-fno-stack-protector', '-fno-strict-aliasing', '-Wall', '-Wextra',
            '-Wno-unused-parameter', '-Wno-cast-function-type', '-nostdinc', *inc_flags,
            '-I', HERE, *flags, '-static', '-nostdlib', '-fuse-ld=lld',
-           lib / 'crt1.o', lib / 'crti.o', source, HERE / 'stubs.c', archive,
-           lib / 'libc.a', lib / 'libm-2.43.a', lib / 'crtn.o', '-o', binary])
+           lib / 'crt1.o', lib / 'crti.o', source, HERE / 'stubs.c',
+           lib / 'libc.a', lib / 'libm-2.43.a', archive, lib / 'crtn.o', '-o', binary])
 
 
 def build(args):
@@ -349,7 +349,10 @@ def _tag_hosts(tag):
 
 
 def _load_tag_host(hdir):
-    files = sorted(hdir.glob('r*/out.txt'))
+    files = sorted(
+        hdir.glob('r*/out.txt'),
+        key=lambda p: (0, int(p.parent.name[1:])) if p.parent.name[1:].isdigit() else (1, p.parent.name),
+    )
     if not files and (hdir / 'out.txt').exists():
         files = [hdir / 'out.txt']
     metrics = {}
@@ -446,7 +449,7 @@ def main():
     r.add_argument('--workers', default=LOCAL_WORKERS)
     r.add_argument('--smt', type=int, default=1, help='load SMT siblings too (1=yes, 0=no)')
     r.add_argument('--parallel', type=int, default=1, help='run slots in parallel across physical cores (1=yes, 0=no)')
-    r.add_argument('--only', default='', help='phases: list, validate, aa, trace, grid, accept, accept-prims')
+    r.add_argument('--only', default='', help='phases: list, validate, aa, trace, grid, accept, accept-prims, accept-derived')
     r.add_argument('--slots', default='')
     r.add_argument('--selftest', action='store_true', help="every tournament of the run becomes the slot's own A/A")
     r.add_argument('--verbose', action='store_true')

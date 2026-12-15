@@ -7,6 +7,7 @@ Examples:
 """
 import argparse
 import datetime
+import gzip
 import hashlib
 import json
 import lzma
@@ -29,6 +30,10 @@ HOSTS = {
     'lab1': dict(ssh='root@lab1.mesh', cpu=2, slug='intel-xeon-e5-2696-v4-lab1', note='Intel Xeon E5-2696 v4 (Broadwell-EP, 44c/88t)'),
     'lab2': dict(ssh='root@lab2.mesh', cpu=2, slug='intel-xeon-gold-6148-lab2', note='Intel Xeon Gold 6148 (Skylake-SP, 40c/80t, JCC)'),
     'lab3': dict(ssh='root@lab3.mesh', cpu=2, slug='intel-xeon-e5-2690-v4-lab3', note='Intel Xeon E5-2690 v4 (Broadwell-EP, 28c/56t)'),
+    'kurma': dict(
+        ssh='kurma', remote_dir='/home/pg/.cache/str-bench', cpu=2, workers='0-15', root=False,
+        slug='amd-epyc-9654-kurma', note='AMD EPYC 9654 (Zen 4, 96c KVM VM)',
+    ),
 }
 
 
@@ -39,23 +44,33 @@ def tag_name(tag):
 
 
 def ssh_cmd(host):
-    return ['ssh', '-o', 'BatchMode=yes', '-o', 'LogLevel=ERROR', '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=6', host]
+    extra = []
+    # Inside a wirez container, a host-forwarded tunnel configured as HostName 127.0.0.1
+    # is reached via the TUN gateway 10.1.1.2 (-L 10.1.1.2:port:127.0.0.1:port).
+    hosts_file = Path('/etc/hosts')
+    if hosts_file.exists() and '10.1.1.2 localhost' in hosts_file.read_text(errors='ignore'):
+        cfg = subprocess.run(['ssh', '-G', host], capture_output=True, text=True).stdout
+        if '\nhostname 127.0.0.1\n' in '\n' + cfg:
+            extra = ['-o', 'HostName=10.1.1.2']
+    return ['ssh', '-o', 'BatchMode=yes', '-o', 'LogLevel=ERROR', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=12', *extra, host]
 
 
 def sh(cmd, **kw):
     return subprocess.run([str(x) for x in cmd], check=True, **kw)
 
 
-def upload_remote(host, remote_dir, binary, workload):
+def upload_remote(host, remote_dir, binary, workload, bin_name='bench'):
     sh(ssh_cmd(host) + ['mkdir -p %s' % shlex.quote(remote_dir)])
     # Check hashes on remote to avoid re-uploading identical 100 MB workload.bin
     want = {
-        'bench': (binary, hashlib.sha256(binary.read_bytes()).hexdigest()),
+        bin_name: (binary, hashlib.sha256(binary.read_bytes()).hexdigest()),
         'workload.bin': (workload, hashlib.sha256(workload.read_bytes()).hexdigest()),
         'freq.py': (HERE / 'freq.py', hashlib.sha256((HERE / 'freq.py').read_bytes()).hexdigest()),
     }
     check = subprocess.run(
-        ssh_cmd(host) + ['cd %s && sha256sum bench workload.bin freq.py 2>/dev/null || true' % shlex.quote(remote_dir)],
+        ssh_cmd(host) + ['cd %s && sha256sum %s workload.bin freq.py 2>/dev/null || true' % (
+            shlex.quote(remote_dir), shlex.quote(bin_name),
+        )],
         capture_output=True, text=True).stdout
     have = {}
     for ln in check.splitlines():
@@ -65,12 +80,15 @@ def upload_remote(host, remote_dir, binary, workload):
     for rname, (lpath, digest) in want.items():
         if have.get(rname) == digest:
             continue
-        with open(lpath, 'rb') as f:
-            sh(ssh_cmd(host) + ['cat > %s/%s' % (shlex.quote(remote_dir), rname)], stdin=f)
-    sh(ssh_cmd(host) + ['chmod +x %s/bench' % shlex.quote(remote_dir)])
+        cmd = ssh_cmd(host) + ['gzip -d > %s/%s' % (shlex.quote(remote_dir), shlex.quote(rname))]
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        p.communicate(gzip.compress(lpath.read_bytes(), compresslevel=1))
+        if p.returncode != 0:
+            raise subprocess.CalledProcessError(p.returncode, cmd)
+    sh(ssh_cmd(host) + ['chmod +x %s/%s' % (shlex.quote(remote_dir), shlex.quote(bin_name))])
 
 
-def run_one_host(name, args, binary, workload, info, failed):
+def run_one_host(name, args, binary, workload, info, failed, remote_bin='bench', run_indices=None, skip_upload=False):
     if name not in HOSTS:
         failed[name] = 'unknown host %s' % name
         return
@@ -78,7 +96,8 @@ def run_one_host(name, args, binary, workload, info, failed):
     host_dir = ROOT / '.lab' / args.tag / name
     host_dir.mkdir(parents=True, exist_ok=True)
     phases = ['--' + x for x in args.only.split(',')] if args.only else []
-    bargs = ['--cpu', str(h['cpu']), '--workers', args.workers, '--smt', str(args.smt), '--parallel', str(args.parallel), *phases]
+    workers = h['workers'] if (args.workers == 'auto' and 'workers' in h) else args.workers
+    bargs = ['--cpu', str(h['cpu']), '--workers', workers, '--smt', str(args.smt), '--parallel', str(args.parallel), *phases]
     if args.slots:
         bargs += ['--slots', args.slots]
     if args.selftest:
@@ -88,13 +107,16 @@ def run_one_host(name, args, binary, workload, info, failed):
     if args.cold:
         bargs += ['--cold']
     try:
-        remote_dir = '/root/lab/str-bench'
-        if h['ssh']:
-            print('%s: syncing bench + workload' % name, flush=True)
-            upload_remote(h['ssh'], remote_dir, binary, workload)
+        remote_dir = h.get('remote_dir', '/root/lab/str-bench')
+        is_root = h.get('root', True)
+        if h['ssh'] and not skip_upload:
+            print('%s: syncing %s + workload' % (name, remote_bin), flush=True)
+            upload_remote(h['ssh'], remote_dir, binary, workload, bin_name=remote_bin)
 
-        for run_idx in range(args.runs):
-            rdir = host_dir if args.runs == 1 else (host_dir / ('r%d' % run_idx))
+        indices = list(range(args.runs)) if run_indices is None else list(run_indices)
+        multi = args.runs > 1 or run_indices is not None
+        for run_idx in indices:
+            rdir = (host_dir / ('r%d' % run_idx)) if multi else host_dir
             rdir.mkdir(parents=True, exist_ok=True)
             t0 = time.time()
             started = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -124,7 +146,7 @@ def run_one_host(name, args, binary, workload, info, failed):
                 if rc != 0:
                     raise RuntimeError('bench exited %d (see %s)' % (rc, err_path))
             else:
-                hold = args.clock == 'hold'
+                hold = args.clock == 'hold' and is_root
                 back = 'python3 %s/freq.py restore --state %s >> %s/freq.log 2>&1' % (remote_dir, STATE, remote_dir)
                 run_out = '%s/out.%s.%d.txt' % (remote_dir, args.tag, run_idx)
                 run_err = '%s/err.%s.%d.txt' % (remote_dir, args.tag, run_idx)
@@ -133,9 +155,13 @@ def run_one_host(name, args, binary, workload, info, failed):
                     'trap "%s; exit 129" HUP INT TERM; ' % back +
                     'python3 %s/freq.py fix --state %s > %s/freq.log 2>&1; ' % (remote_dir, STATE, remote_dir)
                 ) if hold else ''
+                prefix = 'nice -n -5 ' if is_root else ''
                 inner = (
                     setup +
-                    'nice -n -5 %s/bench --workload %s/workload.bin %s > %s 2> %s; rc=$?; ' % (remote_dir, remote_dir, arg_str, shlex.quote(run_out), shlex.quote(run_err)) +
+                    '%s%s/%s --workload %s/workload.bin %s > %s 2> %s; rc=$?; ' % (
+                        prefix, remote_dir, shlex.quote(remote_bin), remote_dir, arg_str,
+                        shlex.quote(run_out), shlex.quote(run_err),
+                    ) +
                     '%s; exit $rc' % (back if hold else 'true')
                 )
                 try:
@@ -147,8 +173,11 @@ def run_one_host(name, args, binary, workload, info, failed):
                 if hold:
                     files.append(('%s/freq.log' % remote_dir, rdir / 'freq.log'))
                 for rfile, lfile in files:
-                    with open(lfile, 'wb') as f:
-                        subprocess.run(ssh_cmd(h['ssh']) + ['cat %s 2>/dev/null || true' % shlex.quote(rfile)], stdout=f, check=True)
+                    p = subprocess.Popen(ssh_cmd(h['ssh']) + ['gzip -c %s 2>/dev/null || true' % shlex.quote(rfile)], stdout=subprocess.PIPE)
+                    raw = p.communicate()[0]
+                    if p.returncode != 0:
+                        raise subprocess.CalledProcessError(p.returncode, p.args)
+                    lfile.write_bytes(gzip.decompress(raw) if raw else b'')
                 subprocess.run(ssh_cmd(h['ssh']) + ['rm -f %s %s' % (shlex.quote(run_out), shlex.quote(run_err))])
                 if rc != 0:
                     raise RuntimeError('remote bench exited %d (see %s)' % (rc, err_path))

@@ -63,8 +63,10 @@ TAIL_POWER = 1.0
 TAIL_MAX = 8 << 20
 RECORDS = 1 << 18
 PRIM_RECORDS = 1 << 15
+DERIVED_RECORDS = 1 << 14
 BOOST_RECORDS = 1 << 16
 CORE_PRIMS = ['memcpy', 'memmove', 'memset', 'memcmp', 'strlen', 'strcpy', 'strcat', 'strcmp', 'strspn', 'strcspn', 'memchr', 'strnlen']
+DERIVED_PRIMS = ['strstr', 'memmem', 'strpbrk', 'strlcpy', 'mempcpy', 'strlcat', 'strncat', 'strsep', 'strtok', 'strtok_r', 'bcmp', 'bzero', 'bcopy']
 BOOST_PRIMS = ['strcpy', 'strcspn', 'memchr', 'memmove', 'strspn', 'strcat', 'strnlen']
 EXTRA_BOOST_PRIMS = [op for op in CORE_PRIMS if op not in BOOST_PRIMS]
 
@@ -905,6 +907,13 @@ def generate(seed=1, records=RECORDS):
                 bblock.append(cut_calls[bg_i % len(cut_calls)])
                 bg_i += 1
         trace += add('boost.' + op, bblock[:BOOST_RECORDS], passes=4)
+
+    # Per-function acceptance traces for derived.sk wrappers (appended last so
+    # all existing segments stay bit-identical).
+    for op in DERIVED_PRIMS:
+        dblock = [body(op) for _ in range(DERIVED_RECORDS)]
+        dpasses = 8 if op in ('strstr', 'memmem') else 16
+        trace += add('derived.' + op, dblock, passes=dpasses, flags=0)
 
     verify(src.data, dst.data, trace, full_from=full_from)
     return bytes(src.data), bytes(dst.data), trace, calls, blocks, cut

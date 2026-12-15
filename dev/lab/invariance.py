@@ -48,7 +48,8 @@ def main():
                 base_k['jcc64'] = True
             variants[full] = [{'name': 'p%d' % ph, **{**base_k, 'phase': ph}} for ph in (0, 16, 32, 48)]
 
-    profiles = json.loads((ROOT / 'dev/profiles.json').read_text())
+    prof_path = ROOT / 'dev/profiles.json'
+    profiles = json.loads(prof_path.read_text()) if prof_path.exists() else {}
     extra = [] if args.mode == 'plain' else ['--' + args.mode]
     runs = run_variants(args.tag, hosts, slots, variants, profiles, args, extra)
     for h in hosts:

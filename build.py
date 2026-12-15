@@ -264,8 +264,10 @@ for replay_spec, bundles in (
     ("strcat", ("avx2", "evex", "evex512")),
     ("strcspn", ("avx2_jcc",)),
     ("strspn", ("base", "avx2", "evex512")),
+    ("memmem", ()),
+    ("strstr", ()),
 ):
-    funcs = ",".join(proof_targets.FUNCS[replay_spec][c] for c in bundles)
+    funcs = ",".join(proof_targets.FUNCS[replay_spec][c] for c in bundles) if bundles else f"str_{replay_spec}"
     replay_commands.append(f'python3 "$0" --elf "$1" --oracle "$2" --func {funcs} --spec {replay_spec} --n 200')
 
 proof_replay = command(

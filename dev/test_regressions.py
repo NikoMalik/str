@@ -100,6 +100,28 @@ class BuildTest(unittest.TestCase):
 
 
 class ProofTest(unittest.TestCase):
+    def test_search_reference_distinguishes_lengths_from_terminators(self):
+        from proof import replay
+
+        base = 0x10000
+        data = bytearray(b'ab\0xab\0yab\0y')
+        self.assertEqual(replay.search_result(['p0', 'p8'], base, data), base)
+        self.assertEqual(replay.search_result(['p0', 'i8', 'p8', 'i4'], base, data), base + 4)
+        self.assertEqual(replay.search_result(['p0', 'i7', 'p8', 'i4'], base, data), 0)
+        self.assertEqual(replay.search_result(['p1', 'i0', 'p12', 'i0'], base, data), base + 1)
+
+    def test_search_replay_rejects_shared_errors(self):
+        from proof import replay
+
+        args = SimpleNamespace(spec='strstr', func='str_strstr', seed=1, n=1)
+        data = bytearray(b'abcabc\0bc\0')
+        for result, after, bad in [(0x10001, data, 0), (0x10004, data, 1), (0x10001, data.upper(), 1)]:
+            oracle = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO(f'base 10000\n{result:x} {after.hex()}\n'))
+            with self.subTest(result=result, after=after), contextlib.redirect_stdout(io.StringIO()), \
+                    patch.dict(replay.GENS, {'strstr': lambda rng: (['p0', 'p7'], data)}), patch.object(replay.X, 'Machine'), \
+                    patch.object(replay, 'emulate', return_value=(replay.const(64, result), after)):
+                self.assertEqual(replay.replay(args, None, oracle), bad)
+
     def test_masked_loads_at_page_edges(self):
         from proof import prove
 

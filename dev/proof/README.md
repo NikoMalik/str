@@ -33,6 +33,10 @@ kernels, including AVX-512.
 The native replay places `strcat` sources against guard pages and checks
 the return value and the entire writable buffer. Masked loads only access
 enabled elements, even when the vector extends into a guard page.
+For `memmem` and `strstr` replay also checks the first match against
+Python's `bytes.find` and verifies that the input buffer stays unchanged.
+Cases include embedded zeros in binary data, periodic inputs that reach
+the two-way search, and needles or haystacks ending at a guard page.
 
 `proof_check_targets` verifies the symbols, bundle pointers and contract
 dependencies against `.build/proof/libstr.elf` before the extended proofs
@@ -43,7 +47,8 @@ loops for the size-class arrays. Bundles sharing the exact same ELF symbol,
 specification, bounds and callees reuse one solver result.
 Calls through the runtime-selected arrays
 rely on their contracts. This suite does not prove every possible kernel
-in those arrays. `memmem` and `strstr` also remain outside the proof set.
+in those arrays. The checks of `memmem` and `strstr` cover concrete inputs
+only. Both functions remain outside the symbolic proof set.
 
 Choose an individual target with `./build proof_SPEC_CONFIG` or
 `./build proof_WRAPPER`. For example, `proof_mempcpy` depends on the

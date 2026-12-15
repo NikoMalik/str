@@ -78,6 +78,47 @@ def gen_memchr(rng):
     return ['p%d' % s, 'i%d' % (c | rng.choice((0, 0x100, -0x100 & 0xffffffff))), 'i%d' % n], buf
 
 
+def gen_search(rng, text):
+    nl = rng.choice((0, 1, 2, 3, 7, 14, 15, 16, 17, 31, 32, 63, 64, 255, 256, 257, rng.randrange(512)))
+    hl = rng.choice((rng.randrange(64), nl, nl + rng.randrange(32), nl + rng.randrange(320, 768)))
+    # Many candidates with one mismatching interior byte exhaust the
+    # comparison budget and reach the two-way search.
+    pattern = rng.choice((b'a', b'ab', b'aaab', b'\x80\xff' if text else b'\0\xff', None))
+
+    def data(n):
+        if pattern is None:
+            return bytearray(rng.randrange(int(text), 256) for _ in range(n))
+        return bytearray((pattern * (n // len(pattern) + 1))[:n])
+
+    h, n = data(hl), data(nl)
+    if pattern and nl > 2:
+        n[rng.randrange(1, nl - 1)] = 0xfe
+    if hl >= nl and rng.getrandbits(1):
+        i = rng.choice((hl - nl, rng.randrange(hl - nl + 1)))
+        h[i:i + nl] = n
+    if text:
+        h.append(0)
+        n.append(0)
+    # Put either argument against a guard. Keep the two regions disjoint.
+    a, b = rng.choice(((0, PAGES - len(n)), (PAGES - len(h), 0), (4096 - len(h) // 2, PAGES - len(n))))
+    buf = bytearray([0xa5]) * PAGES
+    buf[a:a + len(h)] = h
+    buf[b:b + len(n)] = n
+    args = [f'p{a}', f'p{b}'] if text else [f'p{a}', f'i{hl}', f'p{b}', f'i{nl}']
+    return args, buf
+
+
+def search_result(args, base, buf):
+    offsets = [int(a[1:]) for a in args]
+    if len(args) == 2:
+        a, b = offsets
+        hl, nl = buf.index(0, a) - a, buf.index(0, b) - b
+    else:
+        a, hl, b, nl = offsets
+    pos = bytes(buf[a:a + hl]).find(buf[b:b + nl])
+    return 0 if pos < 0 else base + a + pos
+
+
 def gen_memset(rng):
     buf = bytearray(rng.randrange(0, 256) for _ in range(PAGES))
     d = offset(rng)
@@ -116,6 +157,7 @@ def gen_span(rng):
 
 
 GENS = {'strlen': gen_strlen, 'strnlen': gen_strnlen, 'strcat': gen_strcat, 'memchr': gen_memchr,
+        'memmem': lambda rng: gen_search(rng, False), 'strstr': lambda rng: gen_search(rng, True),
         'memset': gen_memset, 'memcpy': gen_memcpy, 'strspn': gen_span, 'strcspn': gen_span}
 
 
@@ -174,6 +216,11 @@ def replay(args, img, o):
                 sys.exit(f'{func} lost the native oracle at input {k + 1} with seed {args.seed}')
             r, after = line.split()
             r, after = int(r, 16), bytes.fromhex(after)
+            if args.spec in ('memmem', 'strstr'):
+                expected = search_result(fargs, base, buf)
+                if r != expected or after != buf:
+                    print(f'MISMATCH {func} input {k + 1} seed {args.seed}: native {r:#x}, expected {expected:#x}, memory changed {after != buf}')
+                    return bad + 1
             er, eafter = emulate(img, mach, func, fargs, base, buf)
             if not S.is_const(er) or er.val != r or eafter != after:
                 bad += 1

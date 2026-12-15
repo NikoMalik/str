@@ -100,6 +100,65 @@ class BuildTest(unittest.TestCase):
 
 
 class ProofTest(unittest.TestCase):
+    def test_masked_loads_at_page_edges(self):
+        from proof import prove
+
+        X, S = prove.X, prove.S
+        machine = X.Machine(SimpleNamespace(section_at=lambda a: None))
+        st = X.State()
+        base = 0x10000
+        vec = dict(kind='Register', reg='xmm0')
+        mem = dict(kind='Memory', mem=dict(base='rsi', index=None, rip_rel=False, disp=0))
+        for width in (1, 2, 4, 8):
+            st.cmem = (base, bytearray(range(1, width + 1)))
+            for offset in (0, 16 - width):
+                with self.subTest(width=width, offset=offset):
+                    st.gpr['rsi'] = S.const(64, base - offset)
+                    st.k['k1'] = S.const(64, 1 << (offset // width))
+                    insn = dict(mnemonic=f'vmovdqu{8 * width}', offset=0, op_mask='k1')
+                    for zeroing in (True, False):
+                        X.write_vec(st, 'xmm0', [S.const(8, 77)] * 16)
+                        machine._vmov(st, dict(insn, zeroing=zeroing), [vec, mem], False)
+                        want = bytearray([0 if zeroing else 77]) * 16
+                        want[offset:offset + width] = st.cmem[1]
+                        self.assertEqual(bytes(x.val for x in X.read_vec(st, 'xmm0')), want)
+                    st.k['k1'] = S.const(64, -1)
+                    with self.assertRaises(X.Fault):
+                        machine._vmov(st, insn, [vec, mem], False)
+
+    def test_masked_load_skips_inactive_bytes_only(self):
+        from proof import prove
+
+        X, S = prove.X, prove.S
+        st = X.State()
+        st.cmem = (0x10000, bytearray(1))
+        machine = X.Machine(SimpleNamespace(section_at=lambda a: None))
+        addr = S.const(64, 0)
+        self.assertEqual(X.load(machine, st, addr, 1, 0, [S.FALSE]), [S.const(8, 0)])
+        for mask in ([S.TRUE], None):
+            with self.subTest(mask=mask), self.assertRaises(X.Fault):
+                X.load(machine, st, addr, 1, 0, mask)
+        with self.assertRaisesRegex(X.Fault, 'unknown mask'):
+            X.load(machine, st, S.const(64, 0x10000), 1, 0, [S.var('unknown_lane', S.BOOL)])
+
+    def test_masked_comparisons_read_only_active_bytes(self):
+        from proof import prove
+
+        X, S = prove.X, prove.S
+        st = X.State()
+        st.cmem = (0x10000, bytearray([3]))
+        st.gpr['rsi'] = S.const(64, 0x10000)
+        st.k['k1'] = S.const(64, 1)
+        X.write_vec(st, 'xmm0', [S.const(8, 3)] * 16)
+        ops = [dict(kind='Register', reg=reg) for reg in ('k2', 'xmm0')]
+        ops.append(dict(kind='Memory', mem=dict(base='rsi', index=None, rip_rel=False, disp=0)))
+        for mn, expected in [('vpcmpeqb', 1), ('vptestmb', 1), ('vptestnmb', 0)]:
+            with self.subTest(mn=mn):
+                insn = dict(mnemonic=mn, offset=0, len=1, ops=ops, op_mask='k1')
+                machine = X.Machine(SimpleNamespace(section_at=lambda a: None, decode=lambda a: insn))
+                machine.step(st)
+                self.assertEqual(st.k['k2'].val, expected)
+
     def test_padded_truffle_contracts(self):
         from proof import prove
 

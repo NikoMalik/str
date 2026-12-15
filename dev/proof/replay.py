@@ -45,6 +45,29 @@ def gen_strlen(rng):
     return ['p%d' % s], buf
 
 
+def gen_strnlen(rng):
+    s = rng.choice((PAGES // 2 - 63, offset(rng)))
+    n = length(rng, PAGES - s)
+    buf = bytearray([17]) * PAGES
+    if n and rng.getrandbits(1):
+        buf[s + rng.randrange(n)] = 0
+    return ['p%d' % s, 'i%d' % n], buf
+
+
+def gen_strcat(rng):
+    # Keep both strings disjoint even after appending. Place the source
+    # against either guard page to exercise masked loads at both edges.
+    limit = PAGES // 8 - 1
+    n, m = length(rng, limit), length(rng, limit)
+    middle = PAGES // 2 - 1
+    d, s = rng.choice(((middle, 0), (PAGES - 1 - n - m, 0), (0, PAGES - 1 - m), (middle, PAGES - 1 - m)))
+    buf = bytearray([0xa5]) * PAGES
+    buf[d + n] = 0
+    buf[s:s + m] = bytes(nonzero(rng) for _ in range(m))
+    buf[s + m] = 0
+    return ['p%d' % d, 'p%d' % s], buf
+
+
 def gen_memchr(rng):
     buf = bytearray(rng.randrange(1, 256) for _ in range(PAGES))
     s = offset(rng)
@@ -92,7 +115,8 @@ def gen_span(rng):
     return ['p%d' % s, 'p%d' % t], buf
 
 
-GENS = {'strlen': gen_strlen, 'memchr': gen_memchr, 'memset': gen_memset, 'memcpy': gen_memcpy, 'strspn': gen_span}
+GENS = {'strlen': gen_strlen, 'strnlen': gen_strnlen, 'strcat': gen_strcat, 'memchr': gen_memchr,
+        'memset': gen_memset, 'memcpy': gen_memcpy, 'strspn': gen_span, 'strcspn': gen_span}
 
 
 def emulate(img, mach, func, args, base, buf):
@@ -125,28 +149,40 @@ def main():
     ap.add_argument('--n', type=int, default=1000)
     ap.add_argument('--seed', type=int, default=1)
     args = ap.parse_args()
+    if args.n < 1:
+        ap.error('--n must be positive')
     img = X.Image(args.elf)
-    o = subprocess.Popen([args.oracle], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+    with subprocess.Popen([args.oracle], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1) as o:
+        bad = replay(args, img, o)
+    sys.exit(1 if bad or o.returncode else 0)
+
+
+def replay(args, img, o):
+    import prove
     base = int(o.stdout.readline().split()[1], 16)
     rng = random.Random(args.seed)
     bad = 0
-    import prove
     for func in args.func.split(','):
+        before = bad
         mach = X.Machine(img, bmi=prove.has_bmi(func))
         for k in range(args.n):
             fargs, buf = GENS[args.spec](rng)
             o.stdin.write('%s %s x%s\n' % (func, ' '.join(fargs), buf.hex()))
             o.stdin.flush()
-            r, after = o.stdout.readline().split()
+            line = o.stdout.readline()
+            if not line:
+                sys.exit(f'{func} lost the native oracle at input {k + 1} with seed {args.seed}')
+            r, after = line.split()
             r, after = int(r, 16), bytes.fromhex(after)
             er, eafter = emulate(img, mach, func, fargs, base, buf)
             if not S.is_const(er) or er.val != r or eafter != after:
                 bad += 1
                 print('MISMATCH %s %s: native %#x, machine %r%s' % (func, ' '.join(fargs), r, er, '' if eafter == after else ', memory differs'))
                 if bad > 10:
-                    sys.exit(1)
-        print('%s: %d inputs, the machine agrees with the hardware' % (func, args.n), flush=True)
-    sys.exit(1 if bad else 0)
+                    return bad
+        if bad == before:
+            print('%s: %d inputs, the machine agrees with the hardware' % (func, args.n), flush=True)
+    return bad
 
 
 if __name__ == '__main__':

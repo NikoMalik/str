@@ -256,16 +256,25 @@ proof_check_smt = command(
     color="light-magenta",
 )
 
+replay_commands = []
+for replay_spec, bundles in (
+    ("strlen", ("avx2", "evex512")),
+    ("memset", ("evex512",)),
+    ("strnlen", ("evex512",)),
+    ("strcat", ("avx2", "evex", "evex512")),
+    ("strcspn", ("avx2_jcc",)),
+    ("strspn", ("base", "avx2", "evex512")),
+):
+    funcs = ",".join(proof_targets.FUNCS[replay_spec][c] for c in bundles)
+    replay_commands.append(f'python3 "$0" --elf "$1" --oracle "$2" --func {funcs} --spec {replay_spec} --n 200')
+
 proof_replay = command(
     name="proof_replay",
     deps=[proof_elf, proof_oracle],
     inputs=["$(B)/proof/libstr.elf", "$(B)/proof/oracle", "$(S)/dev/proof/replay.py", *PROOF_INPUTS],
     outputs=["$(B)/proof/replay.txt"],
     cmd=[
-        "sh", "-c",
-        'python3 "$0" --elf "$1" --oracle "$2" --func avx2.strlen_avx2,evex512.strlen_evex512 --spec strlen --n 200 > "$3" && '
-        'python3 "$0" --elf "$1" --oracle "$2" --func evex512.memset_evex512 --spec memset --n 200 >> "$3" && '
-        'python3 "$0" --elf "$1" --oracle "$2" --func base.strspn_sse2,avx2.strspn_sse42,evex512.strspn_sse42 --spec strspn --n 200 >> "$3"',
+        "sh", "-c", "(" + " && ".join(replay_commands) + ') > "$3"',
         "$(S)/dev/proof/replay.py", "$(B)/proof/libstr.elf", "$(B)/proof/oracle", "$(B)/proof/replay.txt",
     ],
     descr="PR",

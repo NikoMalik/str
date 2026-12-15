@@ -346,6 +346,13 @@ def stack_offset(st, addr):
 
 
 def load(m, st, addr, n, rip, conds=None):
+    if st.cmem is not None and conds is not None:
+        # A masked byte outside the mapped pages is never accessed. The
+        # instruction applies zeroing or merging after reading active bytes.
+        if any(c is not S.TRUE and c is not S.FALSE for c in conds):
+            raise Fault('a load with an unknown mask at %#x' % rip)
+        return [load(m, st, S.add(addr, const(64, i)), 1, rip)[0] if c is S.TRUE else const(8, 0)
+                for i, c in enumerate(conds)]
     off = stack_offset(st, addr) if st.cmem is not None else None
     if off is not None:
         if any(off + i not in st.stack for i in range(n)):
@@ -538,7 +545,7 @@ def op_store(m, st, j, o, v):
         raise Unsupported(o['kind'])
 
 
-def vec_operand(m, st, j, o, nbytes, aligned=False):
+def vec_operand(m, st, j, o, nbytes, aligned=False, conds=None):
     if o['kind'] == 'Register':
         if o['reg'] in GPR:
             raise Unsupported('gpr as vector')
@@ -546,7 +553,7 @@ def vec_operand(m, st, j, o, nbytes, aligned=False):
     addr = mem_addr(st, j, o['mem'])
     if aligned:
         st.aligned.append((addr, nbytes, j['offset']))
-    return load(m, st, addr, nbytes, j['offset'])
+    return load(m, st, addr, nbytes, j['offset'], conds)
 
 
 def flags_logic(st, r):
@@ -590,7 +597,10 @@ def tzcnt(x):
 
 
 CC = set(x86.CC)
-MASKED = {'vmovdqu8', 'vmovdqu64', 'vmovdqu32', 'vmovdqa64', 'vmovdqa32', 'vpcmpb', 'vpcmpub', 'vpcmpeqb', 'vptestnmb', 'vptestmb'}
+MASK_BYTES = {
+    'vmovdqu8': 1, 'vmovdqu16': 2, 'vmovdqu32': 4, 'vmovdqu64': 8, 'vmovdqa32': 4, 'vmovdqa64': 8,
+    'vpcmpb': 1, 'vpcmpub': 1, 'vpcmpeqb': 1, 'vptestnmb': 1, 'vptestmb': 1,
+}
 
 
 def consecutive(lanes):
@@ -677,7 +687,9 @@ def lane_conds(st, j, n):
     if k in (None, 'none'):
         return None
     km = read_reg(st, k)
-    return [S.eq(S.extract(km, i, i), const(1, 1)) for i in range(n)]
+    width = MASK_BYTES[j['mnemonic']]
+    active = [S.eq(S.extract(km, i, i), const(1, 1)) for i in range(n // width)]
+    return [c for c in active for _ in range(width)]
 
 
 def backward_targets(image, entry):
@@ -738,7 +750,7 @@ class Machine:
         mn = j['mnemonic']
         ops = j['ops']
         nxt = j['offset'] + j['len']
-        if j.get('op_mask') not in (None, 'none') and mn not in MASKED:
+        if j.get('op_mask') not in (None, 'none') and mn not in MASK_BYTES:
             raise Unsupported('%s with a mask at %#x' % (mn, st.rip))
         if mn.startswith('nop') or mn in ('endbr64', 'sfence'):
             st.rip = nxt
@@ -1094,14 +1106,10 @@ class Machine:
         legacy = j.get('encoding') == 'Legacy'
         conds = lane_conds(st, j, n)
         if d['kind'] == 'Register':
+            src = vec_operand(self, st, j, s, n, aligned, conds)
             if conds is None:
-                write_vec(st, d['reg'], vec_operand(self, st, j, s, n, aligned), legacy)
+                write_vec(st, d['reg'], src, legacy)
                 return
-            if s['kind'] == 'Memory':
-                addr = mem_addr(st, j, s['mem'])
-                src = load(self, st, addr, n, j['offset'], conds)
-            else:
-                src = read_vec(st, s['reg'])[:n]
             old = read_vec(st, d['reg'])[:n]
             zero = const(8, 0)
             write_vec(st, d['reg'], [S.ite(c, x, zero if j.get('zeroing') else o) for c, x, o in zip(conds, src, old)])
@@ -1128,25 +1136,16 @@ class Machine:
     i_movntdq = i_vmovntdq
 
     def _vtestnm(self, st, j, ops, want_zero):
-        n = self._width(ops)
-        a = vec_operand(self, st, j, ops[1], n)
-        b = vec_operand(self, st, j, ops[2], n)
-        bs = [S.is_zero(S.band(x, y)) for x, y in zip(a, b)]
-        if not want_zero:
-            bs = [S.not_(x) for x in bs]
-        conds = lane_conds(st, j, n)
-        if conds is not None:
-            bs = [S.and_(c, x) for c, x in zip(conds, bs)]
-        write_k(st, ops[0]['reg'], bits(bs), n)
+        def test(x, y):
+            zero = S.is_zero(S.band(x, y))
+            return zero if want_zero else S.not_(zero)
+        self._vpcmp_k(st, j, ops, test)
 
     def _vpcmp_k(self, st, j, ops, pred):
         n = self._width(ops)
         conds = lane_conds(st, j, n)
         a = vec_operand(self, st, j, ops[1], n)
-        if ops[2]['kind'] == 'Memory' and conds is not None:
-            b = load(self, st, mem_addr(st, j, ops[2]['mem']), n, j['offset'], conds)
-        else:
-            b = vec_operand(self, st, j, ops[2], n)
+        b = vec_operand(self, st, j, ops[2], n, conds=conds)
         bs = [pred(x, y) for x, y in zip(a, b)]
         if conds is not None:
             bs = [S.and_(c, x) for c, x in zip(conds, bs)]

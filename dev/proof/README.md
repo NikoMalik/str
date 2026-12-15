@@ -30,6 +30,9 @@ by induction. See `targets.py` for the precise scope of each case.
 the native oracle. `prove` adds `prove_ir` to that suite. Both targets need
 the lab toolchain, the sysroot and a host that can execute the selected
 kernels, including AVX-512.
+The native replay places `strcat` sources against guard pages and checks
+the return value and the entire writable buffer. Masked loads only access
+enabled elements, even when the vector extends into a guard page.
 
 `proof_check_targets` verifies the symbols, bundle pointers and contract
 dependencies against `.build/proof/libstr.elf` before the extended proofs

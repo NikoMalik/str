@@ -99,6 +99,55 @@ class BuildTest(unittest.TestCase):
             self.assertEqual(load_profiles(root).get('fn'), normalize(32))
 
 
+class ProofTest(unittest.TestCase):
+    def test_strcpy_frontier(self):
+        from proof import prove
+
+        smt = prove.S
+
+        def accepted(offset, end, kernel='strcpy_long_evex512'):
+            checks, copied = prove.strcpy_frontier(smt.const(64, 4096 + offset), smt.const(64, 4096 + end), kernel)
+            return all(cond is smt.TRUE for _, cond in checks), copied is smt.TRUE
+
+        for offset in range(64):
+            with self.subTest(offset=offset):
+                self.assertEqual(accepted(offset, 256), (True, True))
+                self.assertEqual(accepted(offset, 256, 'jcc.strcpy_long_evex512'), (True, True))
+                self.assertEqual(accepted(offset, 256, 'strcpy_long_avx2'), (False, False))
+                for wrong in (192, 224, 240, 272, 320):
+                    self.assertEqual(accepted(offset, wrong), (False, False))
+        for end in (16, 32, 64, 128):
+            self.assertEqual(accepted(0, end), (True, False))
+        for end in (0, 15, 17, 48, 144):
+            self.assertEqual(accepted(0, end), (False, False))
+
+    def test_stop_bound_requires_every_chunk_of_the_alternative(self):
+        from proof import prove
+
+        smt = prove.S
+        bits = [smt.var(f'byte_{i}', smt.BOOL) for i in range(2 * prove.CHUNK + 1)]
+        slow = smt.var('gap', smt.BOOL)
+        span = prove.Alt([[[slow]]], lazy=lambda: [[[smt.or_(*bits)]]])
+        spec = SimpleNamespace(z=smt.var('stop', 64), at=None)
+        st = SimpleNamespace(front_lo=None, pc=[], rip=42)
+        for last in ('unsat', 'unknown', 'sat'):
+            seen = set()
+
+            def check(cond, **kw):
+                if cond is slow:
+                    return 'unknown'
+                chunk = cond.args if cond.op == 'or_b' else (cond,)
+                self.assertLessEqual(len(chunk), prove.CHUNK)
+                seen.update(chunk)
+                return last if bits[-1] in chunk else 'unsat'
+
+            with self.subTest(last=last), patch.object(prove, 'span', return_value=span):
+                p = prove.Prover(SimpleNamespace(verbose=False), None, spec, SimpleNamespace(check=check), 0)
+                lemma = p.no_stop_below(st, smt.const(64, len(bits)))
+                self.assertEqual(lemma is not None, last == 'unsat')
+                self.assertEqual(seen, set(bits))
+
+
 class LabTest(unittest.TestCase):
     def test_tuner_preserves_inherited_profiles(self):
         configs = {name: Config(name, (), {'strlen': 'strlen_avx2' + suffix})

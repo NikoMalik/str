@@ -58,6 +58,15 @@ def fingerprint(img, entry, stops=()):
     return hashlib.sha256(json.dumps(out, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def proof_key(img, spec, func):
+    import prove
+    import targets
+    entry = img.symbols[func]
+    return (spec, prove.has_bmi(func), prove.accepts_copied_prefix(func),
+            targets.SETMAX.get((spec, func.split('.')[0])), targets.KERNEL_LO.get(func.removeprefix('jcc.')),
+            fingerprint(img, entry, prove.contract_stops(spec, img, entry)))
+
+
 WEIGHT = ['strcmp', 'strcpy', 'strcat', 'memchr', 'memcmp', 'strspn_long', 'strcspn_long', 'strspn', 'strcspn', 'memmove', 'strcpy_long',
           'memcpy', 'memset', 'strlen']
 
@@ -113,7 +122,7 @@ def main():
     jobs, same, rep, split = [], {}, {}, {}
     for item in args.func.split(','):
         spec, f = item.split(':') if ':' in item else (args.spec, item)
-        key = (spec, prove.has_bmi(f), fingerprint(img, img.symbols[f], prove.contract_stops(spec, img, img.symbols[f])))
+        key = proof_key(img, spec, f)
         if key in rep:
             same[(spec, f)] = rep[key]
             continue

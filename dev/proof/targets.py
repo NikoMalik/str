@@ -123,6 +123,8 @@ SMOKE = (
     ('strlen_avx2', 'avx2.strlen_avx2', 'strlen', ('--induct', '--classes', '1')),
     ('strlen_evex512', 'evex512.strlen_evex512', 'strlen', ('--induct', '--classes', '1')),
     ('strlen_tail_avx2', 'strlen_tail_avx2', 'strlen_tail', ('--induct', '--align', '0')),
+    # The longest and shortest prefixes passed by the four-vector path.
+    ('strcpy_evex512', 'evex512.strcpy_evex512', 'strcpy', ('--induct', '--classes', '64', '--align', '0,63')),
     ('memcpy_sse2', 'base.memcpy_sse2', 'memcpy', ('--induct', '--classes', '1')),
     ('memcpy_avx2', 'avx2.memcpy_sse2', 'memcpy', ('--induct', '--classes', '1')),
     ('memcpy_evex_jcc', 'evex_jcc.memcpy_evex_jcc', 'memcpy', ('--induct', '--classes', '1')),

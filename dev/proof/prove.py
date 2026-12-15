@@ -123,6 +123,10 @@ def chunked(part):
     return [part]
 
 
+def chunked_ways(ways):
+    return [[q for part in way for q in chunked(part)] for way in ways]
+
+
 class Alt:
 
     def __init__(self, alts, lazy=None):
@@ -1011,6 +1015,27 @@ class MemcmpLarge(Compare):
         return {}
 
 
+def accepts_copied_prefix(kernel):
+    return kernel.removeprefix('jcc.') == 'strcpy_long_evex512'
+
+
+def strcpy_frontier(s, a, kernel=''):
+    # The EVEX512 entry can also resume at the end of four vectors, but
+    # only after it has already copied the entire prefix up to that point.
+    delta = S.sub(a, s)
+    resume = S.FALSE
+    if accepts_copied_prefix(kernel):
+        resume = S.eq(a, S.add(S.band(s, const(64, -64)), const(64, 256)))
+    checks = [
+        ('strcpy_long needs a 16-aligned pointer', S.is_zero(S.band(a, const(64, 15)))),
+        ('strcpy_long needs 1..128 known bytes or a copied EVEX512 prefix',
+         S.or_(S.and_(S.ult(s, a), S.ule(delta, const(64, 128))), resume)),
+        ('strcpy_long needs a 32-aligned pointer after 16 bytes',
+         S.or_(S.is_zero(S.band(a, const(64, 31))), S.ule(delta, const(64, 16)))),
+    ]
+    return checks, resume
+
+
 class StrCopy(Scan, Writer):
     bounded = False
 
@@ -1036,10 +1061,13 @@ class StrCopy(Scan, Writer):
     def c_long(self, prover, st):
         a = st.gpr['rdx']
         out = [('strcpy_long is given d', [S.not_(S.eq(st.gpr['rdi'], self.d))]),
-               ('strcpy_long is given s', [S.not_(S.eq(st.gpr['rsi'], self.s))]),
-               ('strcpy_long\'s a 16-aligned', [S.not_(S.is_zero(S.band(a, const(64, 15))))]),
-               ('strcpy_long\'s a past s by 1..128', [S.not_(S.and_(S.ult(self.s, a), S.ule(a, S.add(self.s, const(64, 128)))))]),
-               ('strcpy_long\'s a 32-aligned or past s by 16 at most', [S.not_(S.or_(S.is_zero(S.band(a, const(64, 31))), S.ule(S.sub(a, self.s), const(64, 16))))])]
+               ('strcpy_long is given s', [S.not_(S.eq(st.gpr['rsi'], self.s))])]
+        checks, resume = strcpy_frontier(self.s, a, prover.mach.image.names[st.rip])
+        out.extend((what, [S.not_(cond)]) for what, cond in checks)
+        if resume is not S.FALSE:
+            ivs = st.cover + self.intervals(st.stores)
+            out.append(('strcpy_long receives a fully copied EVEX512 prefix',
+                        [resume, *self.uncovered(ivs, const(64, 0), S.sub(a, self.s))]))
         return tail_call(self, prover, st, out + self.base_case(st, a, 'B', 1))
 
     def at(self, off):
@@ -1136,6 +1164,7 @@ class StrCopy(Scan, Writer):
 
 
 class StrCopyLong(StrCopy):
+    kernel = ''
 
     def contracts(self, img, entry):
         return {}
@@ -1144,9 +1173,13 @@ class StrCopyLong(StrCopy):
         params, assume = StrCopy.setup(self, a, align)
         delta = var('adelta', 64)
         self.a = S.add(self.s, delta)
-        assume += [S.is_zero(S.band(self.a, const(64, 15))), S.ult(const(64, 0), delta), S.ule(delta, const(64, 128)), S.ule(delta, self.z),
-                   S.or_(S.is_zero(S.band(self.a, const(64, 31))), S.ule(delta, const(64, 16)))]
-        assume += [S.or_(S.ule(delta, const(64, j)), S.not_(self.at(const(64, j)))) for j in range(128)]
+        checks, resume = strcpy_frontier(self.s, self.a, self.kernel)
+        assume += [cond for _, cond in checks] + [S.ule(delta, self.z)]
+        limit = 128
+        if resume is not S.FALSE:
+            self.cover0 = [(const(64, 0), delta, resume)]
+            limit = 256
+        assume += [S.or_(S.ule(delta, const(64, j)), S.not_(self.at(const(64, j)))) for j in range(limit)]
         return [self.d, self.s, self.a], assume
 
 
@@ -1296,11 +1329,11 @@ class StrCat(Writer):
 
     def c_strcpy_long(self, prover, st):
         a = st.gpr['rdx']
-        prover.prove(st, [('strcpy_long\'s a 16-aligned', [S.not_(S.is_zero(S.band(a, const(64, 15))))]),
-                          ('strcpy_long\'s a past s by 1..128', [S.not_(S.and_(S.ult(self.s, a), S.ule(a, S.add(self.s, const(64, 128)))))]),
-                          ('strcpy_long\'s a 32-aligned or past s by 16 at most',
-                           [S.not_(S.or_(S.is_zero(S.band(a, const(64, 31))), S.ule(S.sub(a, self.s), const(64, 16))))]),
-                          ('no NUL of s before strcpy_long\'s a', span(self, st, const(64, 0), S.sub(a, self.s), self.snul))], self.show())
+        # strcat hands over an ordinary prefix with no stores guaranteed.
+        checks, _ = strcpy_frontier(self.s, a)
+        out = [(what, [S.not_(cond)]) for what, cond in checks]
+        out.append(('no NUL before the strcpy_long pointer', span(self, st, const(64, 0), S.sub(a, self.s), self.snul)))
+        prover.prove(st, out, self.show())
         L = self.copy_call(prover, st, 'strcpy_long')
         st.pc.append(S.ule(S.sub(a, self.s), L))
 
@@ -2637,7 +2670,11 @@ class Prover:
         spec, t0 = self.spec, time.time()
         lo = S.sub(st.front_lo, spec.s) if st.front_lo is not None else const(64, 0)
         sp = span(spec, st, lo, end, spec.at)
-        ways = sp.alts if isinstance(sp, Alt) else [[sp]]
+        # The gap between loads can be much harder than checking a bounded
+        # span. Try both formulations, splitting large disjunctions as at returns.
+        if not isinstance(sp, Alt):
+            sp = Alt([[sp]])
+        ways = chunked_ways(sp.alts if sp.lazy is None else [*sp.alts, *sp.lazy()])
         order = list(reversed(range(len(ways))))
         best = self.best_stop.get((st.rip, len(ways)))
         rounds = [(k, AUX) for k in order] + ([(best, None)] if best is not None else []) + [(order[0], None)] + [(k, 6 * AUX) for k in order[1:]]
@@ -2728,7 +2765,7 @@ class Prover:
             self.proved += 1
 
     def prove_alt(self, st, what, alt, show):
-        ways = [[q for part in way for q in chunked(part)] for way in alt.alts]
+        ways = chunked_ways(alt.alts)
         has_lazy = alt.lazy is not None
         lazy_expanded = False
 
@@ -2761,7 +2798,7 @@ class Prover:
                 return
         if has_lazy and not lazy_expanded:
             lazy_expanded = True
-            ways.extend([[q for part in way for q in chunked(part)] for way in alt.lazy()])
+            ways.extend(chunked_ways(alt.lazy()))
         rounds = [(k, AUX // 2) for k in range(len(alt.alts), len(ways))] + [(k, 6 * AUX) for k in range(len(ways))] + [(k, None) for k in range(len(ways))]
         best = self.best_way.get((what, len(ways)))
         if best is not None:
@@ -3149,6 +3186,7 @@ class Prover:
         if hasattr(self.spec, 'memory'):
             st.mem = self.spec.memory(st.mem)
         st.front_lo = getattr(self.spec, 'front0', None)
+        st.cover.extend(getattr(self.spec, 'cover0', ()))
         if self.prefix:
             self.backs = X.backward_targets(self.mach.image, entry)
         if self.args.workers > 1:
@@ -3460,6 +3498,8 @@ def main():
     for a in classes:
         spec = SPECS[args.spec](args.max, args.induct)
         spec.image = img
+        if isinstance(spec, StrCopyLong):
+            spec.kernel = args.func
         if isinstance(spec, Span):
             spec.setmax = args.setmax
         solver = S.Solver(log=log)

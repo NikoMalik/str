@@ -124,9 +124,8 @@ def main():
             sys.exit('%s: callees without a proof among the dependencies: %s' % (args.func, ', '.join(missing)))
 
     if args.same_as:
-        if prove.has_bmi(args.func) != prove.has_bmi(args.same_as) or run.fingerprint(img, img.symbols[args.func], prove.contract_stops(args.spec, img, img.symbols[args.func])) != \
-                run.fingerprint(img, img.symbols[args.same_as], prove.contract_stops(args.spec, img, img.symbols[args.same_as])):
-            sys.exit('%s: code differs from %s' % (args.func, args.same_as))
+        if run.proof_key(img, args.spec, args.func) != run.proof_key(img, args.spec, args.same_as):
+            sys.exit('%s: code or contract differs from %s' % (args.func, args.same_as))
         r = result_of(args.of[0])
         if not complete(r) or (r['func'], r['spec']) != (args.same_as, args.spec):
             sys.exit('%s: %s is not proved' % (args.func, args.same_as))

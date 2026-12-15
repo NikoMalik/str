@@ -16,7 +16,7 @@ The current package has 142 checks across SSE2, AVX2, EVEX and EVEX512.
 Install Bitwuzla or Z3 for these checks. To choose the solver explicitly,
 use `python3 dev/strcc.py . -I .build/configs.sk --prove --solver z3`.
 
-`prove_asm` links the release archive with `ld.lld`. It runs the 23 cases in
+`prove_asm` links the release archive with `ld.lld`. It runs the 24 cases in
 `targets.SMOKE`, checks the SMT rewrites against Z3 and compares the emulator
 with the native oracle. Use a host that can execute the selected kernels,
 including AVX-512, with the lab toolchain and sysroot. The machine-code
@@ -192,12 +192,17 @@ seconds to minutes. Mutants: a size test moved (memset 112, memmove 48,
 memcmp 112), strlen's a off its 16-byte boundary, memchr's n not less
 what it scanned.
 
-strcpy hands a string past its first blocks to strcpy_long, whose
-contract (no NUL in [s, a), a 16-aligned and 1 to 128 past s: then strcpy
-itself) strcat already took: at the jump d, s and a are checked against it
-and the stores before are s's bytes; the avx2 family's strcpy, 64 classes
-with the kernel in each, is one class of 28 to 53 s. Mutants: a not
-16-aligned, d moved, a block's NUL test skipped.
+`strcpy` hands the rest of the string to `strcpy_long` at a pointer `a`.
+The ordinary contract allows 1 through 128 known nonzero bytes before `a`.
+The pointer is 16-byte aligned, and must be 32-byte aligned when the prefix
+exceeds 16 bytes. The EVEX512 kernel also accepts
+`a = align_down(s, 64) + 256` when the caller has already copied all
+193 through 256 bytes of that prefix. At the jump the prover checks the
+arguments, the absence of a NUL and the values of the stores. For the
+four-vector path it also checks that the stores cover every prefix byte.
+Only that path supplies initial coverage to the kernel proof. The smoke
+case checks both ends of this range. Skipping the last vector store fails
+the coverage check.
 
 The prover's Python is under 1% of a proof's time, the solvers the rest,
 and about 80% of it goes to checks that do not steer the walk: a return's
@@ -295,10 +300,10 @@ first set bit past strcmp evex's loops: 870 s, unknown under load) has
 first a lemma proved the same ways: no stop below the page of its last
 byte; the bound then follows from the addresses. strcpy's last store, its
 end at the NUL a mask found, likewise: no NUL below its last byte. Both
-when the full path has not settled the bound in 60 s; the lemma's ways each
-for 20 s first, then the one that did it last at that access, then the
-loads' with the full timeout (strcpy_long's last store: the loads' way more
-than 3000 s, the other less than 120; strcpy_long sse2 84 s to 39).
+when the full path has not settled the bound in 60 s. The prover tries
+both the bounded span and the range described by the loads, splitting
+large disjunctions into groups of 32. Every group in one formulation must
+be unsatisfiable before the lemma can be used.
 
 strspn's set near its page end is loaded shuffled by set & 15; at a loop's
 first arrival a register the path proves holds the set's bytes up to its
@@ -328,7 +333,7 @@ strspn refuted "no match in the iteration" on that).
 | `strcmp_tail` | strcmp's, for the kernel (any pointers) |
 | `strlen_tail`, `memchr_large`, `fill_large`, `copy_large`, `memcmp_large` | strlen's, memchr's, memset's, memmove's and memcmp's under the kernel's precondition (str_table's, as above) |
 | `strcpy` | the string with its NUL at `d`, nothing else written, the source read up to its NUL's page; the objects apart; strcpy_long by its contract |
-| `strcpy_long` | the kernel past strcpy's short path, under its precondition: no NUL in [s, a), a 16-aligned and 1 to 128 past s, 16 at most unless 32-aligned (avx2's kernel copies a NUL in the 16 bytes at a by copy_small, 32 bytes at most; the table's contract said any a to 128, which that kernel does not keep: found by its proof, every caller passes one of the two) |
+| `strcpy_long` | finishes the copy under the ordinary or pre-copied EVEX512 prefix contract above, with no NUL in `[s, a)` |
 | `strcat` | `d`'s bytes before its NUL kept, `s` with its NUL copied from there; the callees by their contracts |
 | `strspn`, `strcspn` | the length of the prefix in (not in) the set; sets of up to 32 bytes; in the avx2 family with truffle_scan32 and, for an empty set, strlen by their contracts |
 | `strspn_long`, `strcspn_long` | the same for sets of more than 32 bytes, any length |

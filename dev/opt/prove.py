@@ -2044,7 +2044,7 @@ def _build_isa_resolver(opt_modules, table_fields, isa):
             off = key[1]
             if off in scalar_slots:
                 sname = scalar_slots[off]
-                if sname in ('scan_tables', 'copy_probe', 'fill_probe'):
+                if sname == 'scan_tables':
                     return 4096
                 f = pick_isa_fn(sname)
                 return f.name if f is not None else None

@@ -8,7 +8,19 @@ typedef unsigned char u8;
 
 enum { PAGE_SIZE = 4096, PAGE_MASK = PAGE_SIZE - 1 };
 enum { STR_CLASSES = 64 };
-enum { STR_SSE42 = 1, STR_AVX2 = 2, STR_AVX512 = 4, STR_ZMM = 8, STR_ERMS = 16, STR_AMD = 32, STR_JCC = 64, STR_FSRM = 128, STR_FSRS = 256 };
+enum {
+    STR_SSE42 = 1,
+    STR_AVX2 = 2,
+    STR_AVX512 = 4,
+    STR_ZMM = 8,
+    STR_ERMS = 16,
+    STR_AMD = 32,
+    STR_JCC = 64,
+    STR_FSRM = 128,
+    STR_FSRS = 256,
+    STR_FZRM = 512,
+    STR_L3_INCL = 1024,
+};
 
 struct str_table {
     void *(*memcpy)(void *, const void *, size_t);
@@ -37,23 +49,24 @@ struct str_table {
     void *(*fill[STR_CLASSES])(u8 *d, int c, size_t n);
     int (*cmp[STR_CLASSES])(const u8 *a, const u8 *b, size_t n);
     void *(*chr[STR_CLASSES])(const u8 *s, u8 c, size_t n);
-    size_t scan_tables, fill_probe, copy_probe;
+    size_t scan_tables;
 };
 
 struct str_cpuid {
     unsigned max_leaf;
     unsigned vendor_ebx, vendor_edx, vendor_ecx;
     unsigned eax1, ecx1;
-    unsigned ebx7, edx7, eax7_1;
-    unsigned ecx81;
+    unsigned ebx7, ecx7, edx7, eax7_1;
+    unsigned ecx81, eax821;
     unsigned xcr0;
     unsigned translated;
     unsigned l1d_kb, l2_kb, l3_kb;
+    unsigned l3_sharing, cache_flags;
 };
 
 struct str_facts {
     unsigned bits;
-    unsigned l1_log2, l2_log2, l3_log2;
+    unsigned l1_log2, l2_log2, l3_log2, l3_share_log2;
 };
 
 struct str_config {

@@ -222,8 +222,9 @@ def report(args):
 
     if not host:
         raise SystemExit('%s has no host line' % args.out)
-    print('host: facts %s, configuration %s, %s calls a replay, %s replays a run, grid %s MiB a run'
-          % (host['facts'], host['config'], host['calls'], host['iters'], int(host['grid_bytes']) // (1 << 20)))
+    cbytes = int(host.get('class_bytes', host.get('grid_bytes', 0)))
+    print('host: facts %s, configuration %s, %s calls a replay, %s replays a run, class %s MiB a run'
+          % (host['facts'], host['config'], host['calls'], host['iters'], cbytes // (1 << 20)))
     print('      %s calls in %s blocks drawn for the classes the mixed trace hardly enters' % (host.get('block_calls', '?'), host.get('blocks', '?')))
     print('      measured on CPU %s, %s phys cores, %s SMT loaders (%s total loaders, parallel=%s)'
           % (host['cpu'], host.get('phys', '?'), host.get('smt', '?'), host['loaders'], host.get('parallel', '?')))
@@ -276,11 +277,17 @@ def shipped_for_host(host, lines, path=''):
         bits.add('FSRM')
     if int(meta['fsrs']):
         bits.add('FSRS')
+    if int(meta['fzrm']):
+        bits.add('FZRM')
+    if int(meta['l3_incl']):
+        bits.add('L3_INCL')
+    l3_share_kb = objective.l3_share_kb_of(int(meta['l2_kb']), int(meta['l3_kb']), int(meta['l3_sharing']), int(meta['ecx1'], 0))
     h = {
         'bits': frozenset(bits),
         'l1_log2': objective.log2_kb_bytes(int(meta['l1d_kb']), 15),
         'l2_log2': objective.log2_kb_bytes(int(meta['l2_kb']), 18),
         'l3_log2': objective.log2_kb_bytes(int(meta['l3_kb']), 24),
+        'l3_share_log2': objective.log2_kb_bytes(l3_share_kb, 20),
     }
     return rules.predict_host(src, model, h)
 

@@ -842,7 +842,36 @@ def generate(seed=1, records=RECORDS, include_real=True):
 
     # 50/50 boosted mixes for low-weight scalar slots: realistic 8-call bursts
     # of the target primitive interleaved with cut mixed trace background.
+    # For memcpy/memmove (where str_memcpy/str_memmove inline <= 32B), advance rng
+    # identically so full/real/prim/derived/emu RNG streams stay bit-identical,
+    # then build the actual block with n > 32 from a dedicated stream.
     cut_calls = trace[:calls]
+    gt32_rng = random.Random(seed + 7000)
+
+    def draw_gt32(kind):
+        median, sigma, zero = LOGNORMAL[kind]
+        if gt32_rng.random() < zero:
+            return 0
+        return max(1, min(DRAW_MAX, int(round(math.exp(gt32_rng.gauss(math.log(median), sigma))))))
+
+    body_gt32 = make_record(gt32_rng, out, draw_gt32)
+
+    def build_gt32_boost(op):
+        bblock = []
+        bg_i = 0
+        while len(bblock) < BOOST_RECORDS:
+            got = 0
+            while got < 8:
+                r = body_gt32(op)
+                sz = size_of(r)
+                if 32 < sz <= TRACE_MAX:
+                    bblock.append(r)
+                    got += 1
+            for _ in range(8):
+                bblock.append(cut_calls[bg_i % len(cut_calls)])
+                bg_i += 1
+        return bblock[:BOOST_RECORDS]
+
     for op in BOOST_PRIMS:
         bblock = []
         bg_i = 0
@@ -854,6 +883,8 @@ def generate(seed=1, records=RECORDS, include_real=True):
             for _ in range(8):
                 bblock.append(cut_calls[bg_i % len(cut_calls)])
                 bg_i += 1
+        if op == 'memmove':
+            bblock = build_gt32_boost(op)
         trace += add('boost.' + op, bblock[:BOOST_RECORDS], passes=4)
 
     # Full mixed trace (with 1% power-law large tail up to 8 MiB), real recorded
@@ -906,6 +937,8 @@ def generate(seed=1, records=RECORDS, include_real=True):
             for _ in range(8):
                 bblock.append(cut_calls[bg_i % len(cut_calls)])
                 bg_i += 1
+        if op == 'memcpy':
+            bblock = build_gt32_boost(op)
         trace += add('boost.' + op, bblock[:BOOST_RECORDS], passes=4)
 
     # Per-function acceptance traces for derived.sk wrappers (appended after
@@ -920,6 +953,36 @@ def generate(seed=1, records=RECORDS, include_real=True):
     import emu
     emu_calls = emu.generate_emu(src, dst, SRC_SIZE, DST_SIZE, BIG_POOL, seed=seed + 2025)
     trace += add('emu', emu_calls, passes=4, flags=SEG_BIG)
+
+    # Unified acceptance/search core mix (emu <= 512B, strictly orthogonal to
+    # k >= 9 classes; sort_scan memchr('\n', 4096) hits <= 120B so clamping n
+    # to 512 preserves exact behavior while keeping memchr well-represented).
+    mix_calls = []
+    for rec in emu_calls:
+        if size_of(rec) <= TRACE_MAX:
+            mix_calls.append(rec)
+        elif rec[0] == 'memchr' and rec[4] + TRACE_MAX <= len(src.data) and src.data.find(bytes([rec[2] & 0xff]), rec[4], rec[4] + TRACE_MAX) >= 0:
+            mix_calls.append((rec[0], TRACE_MAX, rec[2], rec[3], rec[4], rec[5]))
+    trace += add('mix', mix_calls, passes=1, flags=SEG_BIG)
+
+    # Balanced interleaved tail-scalar workload covering all 8 tail slots +
+    # scan_tables (~11% runtime share each, reusing already-verified blocks).
+    long_rng = random.Random(seed + 9000)
+    seg_by_name = {name: (first, cnt) for name, first, cnt, _, _ in blocks}
+    long_plan = [
+        ('strspn_1', 128), ('strspn_2', 128), ('strcspn_1', 128), ('strcspn_2', 128),
+        ('strcpy_long', 96), ('strnlen_large', 128), ('strcmp_tail', 128),
+        ('strlen_tail', 160), ('scan_tables', 48),
+    ]
+    bursts = []
+    for sname, nbursts in long_plan:
+        sfirst, scnt = seg_by_name[sname]
+        for bi in range(nbursts):
+            off = (bi * 16) % scnt
+            bursts.append([trace[sfirst + ((off + j) % scnt)] for j in range(16)])
+    long_rng.shuffle(bursts)
+    str_long_calls = [r for b in bursts for r in b]
+    trace += add('str_long', str_long_calls, passes=2, flags=0)
 
     verify(src.data, dst.data, trace, full_from=full_from)
     return bytes(src.data), bytes(dst.data), trace, calls, blocks, cut

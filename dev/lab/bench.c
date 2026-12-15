@@ -1,17 +1,18 @@
-/* The bench: what decides a slot of str_table on this machine.
+/* The bench: one unified engine for both acceptance and slot search.
  *
- * A slot below 513 bytes is decided on the cut mixed trace
- * (dev/lab/workload.py), a class from 513 bytes on the grid, and the table as
- * a whole is taken against glibc as dispatched (the acceptance: both cut and
- * full traces with the large tail, plus per-primitive slices).
+ * Acceptance is a weighted geometric mean of:
+ *   - mix (50%): emu <= 512B covering the 12 core scalar entries,
+ *   - str_long (5%): balanced tail-scalar & scan_tables workload,
+ *   - classes (45%): honest per-class ring/sliding-window benchmark calling the
+ *     exact public API (lib->memcpy/memmove/memset/memcmp/memchr) with smooth
+ *     locality, realistic alignments, and uniform delayed readback (no step
+ *     functions, no grid bypass).
  *
- * Every measurement runs under stationary load across every physical core of
- * the same cache/core type and its SMT sibling. Within each comparison or
- * acceptance slice, memory is allocated and warmed once so both sides share
- * the same physical pages, warm TLB, and steady-state cache without per-block
- * mmap churn; arms are timed with CLOCK_THREAD_CPUTIME_ID and preempted blocks
- * are retried. Background loaders allocate their working memory once and start
- * at randomized offsets before looping. Every writing call is read back.
+ * All physical cores and SMT siblings execute the exact same weighted mix of
+ * acceptance tasks in shuffled order — zero synthetic background load. Both
+ * acceptance (ours vs glibc) and search (random-table OLS with epoch-SE and
+ * pruning on mix/str_long; paired tournaments with page-coloring rotation on
+ * each class) run directly on these identical measurement primitives.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -44,14 +45,14 @@
 #undef strstr
 
 enum { TRACE_ITERS = 2 };
-enum { GRID_BYTES = 32 << 20, GRID_HALF = 32 << 20 };
-enum { GRID_FROM = 9, GRID_TO = 23 };
+enum { CLASS_POOL = 64 << 20, CLASS_BYTES = 16 << 20 };
+enum { CLASS_FROM = 9, CLASS_TO = 23 };
 enum { BLOCKS_MAX = 60, LOOK_COUNT = 5 };
-enum { REACH_MIN = 1000, TRACE_SHARE_MIN = 20000 };
-enum { DELAY_Q = 256, DELAY_BYTES = 2 << 20 };
+enum { REACH_MIN = 1000 };
+enum { DELAY_Q = 16, DELAY_CALLS = 3 };
 enum { MAX_CPUS = 256, CANDS_MAX = 32, SLOTS_MAX = 256 };
 enum { CHECK_CLASS = 13, CHECK_LARGE = 20 };
-enum { CMP_KEPT = 64, CHR_KEPT = 64 };
+enum { CMP_KEPT = 64, CHR_KEPT = 192 };
 enum { SEG_BIG = 1 };
 
 static const int LOOKS[LOOK_COUNT] = {15, 23, 35, 53, 60};
@@ -145,9 +146,9 @@ struct named {
 
 #include "names.inc"
 
-enum { WORK_TRACE, WORK_GRID, WORK_STAND };
+enum { WORK_TRACE, WORK_CLASS, WORK_STAND };
 enum { SLOT_NONE, SLOT_SCALAR, SLOT_CLASS, SLOT_VALUE };
-enum { BG_TRACE, BG_GRID, BG_ACCEPT };
+enum { BG_OURS, BG_ACCEPT };
 
 struct spec {
     int work;
@@ -163,6 +164,7 @@ struct spec {
     const struct lib *lib;
     int family, cls;
     uint64_t seed;
+    uint64_t bytes;
 };
 
 struct cand {
@@ -184,7 +186,6 @@ static const struct lib *ours;
 static const struct lib *reference;
 
 static int measured_cpu = -1;
-static size_t measured_l3_bytes = 16 << 20;
 static int measured_sib = -1;
 static int phys_cpus[MAX_CPUS];
 static int smt_cpus[MAX_CPUS];
@@ -458,11 +459,6 @@ static void discover_topology(void) {
     }
 
     measured_sib = sib0;
-    long my_l3 = l3_size_kb(measured_cpu);
-
-    if (my_l3 > 0) {
-        measured_l3_bytes = (size_t)my_l3 << 10;
-    }
 
     if (workers_explicit && strcmp(workers_arg, "auto")) {
         int list[MAX_CPUS], n = 0;
@@ -1050,12 +1046,10 @@ static void trace_mem_reset(struct trace_mem *m, int big) {
 
 static void apply(const struct spec *s);
 
-static uint64_t trace_run_arm(struct trace_mem *m, const struct spec *s, unsigned passes_override) {
+static uint64_t trace_run_arm_current(struct trace_mem *m, const struct spec *s, unsigned passes_override) {
     const struct lib *lib = s->work == WORK_STAND ? &lib_noop : (s->lib ? s->lib : ours);
     unsigned passes = passes_override ? passes_override : (s->passes ? s->passes : TRACE_ITERS);
     size_t count = s->count ? s->count : wl.calls;
-    dispatch_table();
-    apply(s);
     memcpy(m->dst, wl.dst_image, wl.dst_len);
     uint64_t acc = 0;
     uint64_t started = now_ns();
@@ -1069,54 +1063,70 @@ static uint64_t trace_run_arm(struct trace_mem *m, const struct spec *s, unsigne
     return took;
 }
 
-/* ---- the grid (non-zero physical pages, allocated once per pair) ---- */
+static uint64_t trace_run_arm(struct trace_mem *m, const struct spec *s, unsigned passes_override) {
+    dispatch_table();
+    apply(s);
+    return trace_run_arm_current(m, s, passes_override);
+}
 
-struct grid {
-    uint8_t *base;
+/* ---- unified class runner (public API, smooth ring + sliding window, uniform delay_ring) ---- */
+
+struct class_mem {
     uint8_t *one, *two;
-    size_t one_span, two_span, total;
+    uint8_t *one_raw, *two_raw;
+    size_t map_len;
 };
 
-static int family_overlaps(int family) {
-    return family == 1 || family == 2;
-}
-
-static size_t grid_span(size_t want) {
-    return want > (size_t)GRID_HALF ? want : (size_t)GRID_HALF;
-}
-
-static void grid_open(struct grid *g, int family, int cls) {
-    size_t most = (size_t)2 << cls;
-    g->one_span = grid_span(family_overlaps(family) ? 2 * most : most);
-    g->two_span = grid_span(most);
-    g->total = g->one_span + g->two_span;
-    g->base = mmap(0, g->total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-
-    if (g->base == MAP_FAILED) {
-        die("mmap grid");
+static void class_mem_close(struct class_mem *cm) {
+    if (cm->one_raw) {
+        munmap(cm->one_raw, cm->map_len);
+        cm->one_raw = 0;
+        cm->one = 0;
     }
 
-    /* Break Linux's shared zero page on every page before timing so reads
-     * hit distinct physical pages and planted writes never COW-fault. */
-    memset(g->base, 0x55, g->total);
-    g->one = g->base;
-    g->two = g->base + g->one_span;
-}
-
-static void grid_close(struct grid *g) {
-    if (g->base) {
-        munmap(g->base, g->total);
-        g->base = 0;
+    if (cm->two_raw) {
+        munmap(cm->two_raw, cm->map_len);
+        cm->two_raw = 0;
+        cm->two = 0;
     }
+
+    cm->map_len = 0;
 }
 
-static size_t grid_where(size_t span, size_t want, uint64_t *rng) {
-    return (size_t)(next_random(rng) % (span - want + 1));
-}
+static void class_mem_reset_colored(struct class_mem *cm, uint64_t *rng) {
+    uint8_t *old_one = cm->one_raw;
+    uint8_t *old_two = cm->two_raw;
+    size_t old_len = cm->map_len;
+    size_t pad = rng ? (size_t)TRACE_COLOR_PAGES * PAGE_SIZE : 0;
+    size_t s1 = rng ? (size_t)(next_random(rng) % TRACE_COLOR_PAGES) * PAGE_SIZE : 0;
+    size_t s2 = rng ? (size_t)(next_random(rng) % TRACE_COLOR_PAGES) * PAGE_SIZE : 0;
+    size_t map_len = (size_t)CLASS_POOL + pad;
+    uint8_t *one_raw = mmap(0, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint8_t *two_raw = mmap(0, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 
-static size_t grid_exit(size_t n, uint64_t *rng) {
-    uint64_t r = next_random(rng);
-    return (r & 1) ? n : n / 2 + (size_t)((r >> 1) % (n - n / 2));
+    if (one_raw == MAP_FAILED || two_raw == MAP_FAILED) {
+        die("mmap class");
+    }
+
+    uint8_t *one = one_raw + s1;
+    uint8_t *two = two_raw + s2;
+    /* Break Linux's shared zero page on every page before timing. */
+    memset(one, 0x55, CLASS_POOL);
+    memset(two, 0x55, CLASS_POOL);
+
+    if (old_one) {
+        munmap(old_one, old_len);
+    }
+
+    if (old_two) {
+        munmap(old_two, old_len);
+    }
+
+    cm->one_raw = one_raw;
+    cm->two_raw = two_raw;
+    cm->one = one;
+    cm->two = two;
+    cm->map_len = map_len;
 }
 
 struct delay_entry {
@@ -1131,7 +1141,7 @@ struct delay_ring {
 };
 
 static void delay_push(struct delay_ring *dr, const uint8_t *p, size_t n, uint64_t *acc) {
-    while (dr->count >= DELAY_Q - 1 || (dr->count > 0 && dr->bytes + n > (uint64_t)DELAY_BYTES)) {
+    while (dr->count >= DELAY_CALLS) {
         struct delay_entry e = dr->q[dr->head];
         dr->head = (dr->head + 1) & (DELAY_Q - 1);
         dr->count--;
@@ -1156,191 +1166,193 @@ static void delay_flush(struct delay_ring *dr, uint64_t *acc) {
     }
 }
 
-static size_t grid_pick_off(size_t span, size_t want, int mode, size_t *cursor, size_t warm_span, uint64_t *rng) {
-    if (mode == 0 && warm_span > want) {
-        size_t lim = warm_span < span ? warm_span : span;
-        return (size_t)(next_random(rng) % (lim - want + 1));
+/* Realistic alignment distribution matching real/emu: ~15% 64B, 20% 16B, 15% 8B, 50% unaligned. */
+static inline size_t draw_align(uint64_t *rng) {
+    uint64_t r = next_random(rng);
+    unsigned p = (unsigned)(r & 127);
+
+    if (p < 19) {
+        return 0;
     }
 
-    if (mode == 1) {
-        size_t align = (size_t)(next_random(rng) & 63);
-        size_t step = (want + align + 127) & ~(size_t)63;
-
-        if (*cursor + want + align > span) {
-            *cursor = 0;
-        }
-
-        size_t off = *cursor + align;
-        *cursor += step;
-
-        if (off + want > span) {
-            off = 0;
-        }
-
-        return off;
+    if (p < 45) {
+        return (size_t)(((r >> 8) % 3) + 1) * 16;
     }
 
-    return grid_where(span, want, rng);
+    if (p < 64) {
+        return (size_t)((r >> 8) & 3) * 16 + 8;
+    }
+
+    size_t a = (size_t)((r >> 8) & 63);
+    return (a & 7) ? a : a + 1;
 }
 
-static void grid_call_mode(int family, void *fn, struct grid *g, size_t n, int mode, size_t *cur1, size_t *cur2, size_t warm_span, uint64_t *rng,
-                           uint64_t *acc, struct delay_ring *dr, int delayed) {
-    uint8_t *one, *two;
+/* Scale-invariant ring + sliding window (~16*n working set, clamped to [64 KiB, 64 MiB])
+ * slowly drifting across CLASS_POOL so small classes stay naturally warm in L1/L2, medium
+ * classes live in L2/L3, and >L3 classes naturally spill to DRAM without any step functions. */
+static inline size_t class_pick_off(size_t want, int streaming, size_t *win_base, size_t *ring_cur, uint64_t *rng) {
+    size_t lim = (size_t)CLASS_POOL - want - 64;
+    size_t align = draw_align(rng);
+    size_t win = want * 16;
 
-    switch (family) {
-        case 0:
-            one = g->one + grid_pick_off(g->one_span, n, mode, cur1, warm_span, rng);
-            two = g->two + grid_pick_off(g->two_span, n, mode, cur2, warm_span, rng);
-            ((void *(*)(u8 *, const u8 *, size_t))fn)(two, one, n);
-
-            if (delayed && dr) {
-                delay_push(dr, two, n, acc);
-            } else {
-                *acc += readback(two, n);
-            }
-
-            break;
-
-        case 1: {
-            size_t delta = 1 + (size_t)(next_random(rng) % (n - 1));
-            one = g->one + grid_pick_off(g->one_span, n + delta, mode, cur1, warm_span, rng);
-            ((void *(*)(u8 *, const u8 *, size_t))fn)(one, one + delta, n);
-
-            if (delayed && dr) {
-                delay_push(dr, one, n, acc);
-            } else {
-                *acc += readback(one, n);
-            }
-
-            break;
-        }
-
-        case 2: {
-            size_t delta = 1 + (size_t)(next_random(rng) % (n - 1));
-            one = g->one + grid_pick_off(g->one_span, n + delta, mode, cur1, warm_span, rng);
-            ((void *(*)(u8 *, const u8 *, size_t))fn)(one + delta, one, n);
-
-            if (delayed && dr) {
-                delay_push(dr, one + delta, n, acc);
-            } else {
-                *acc += readback(one + delta, n);
-            }
-
-            break;
-        }
-
-        case 3:
-            two = g->two + grid_pick_off(g->two_span, n, mode, cur2, warm_span, rng);
-            ((void *(*)(u8 *, int, size_t))fn)(two, (int)(n & 0xff), n);
-
-            if (delayed && dr) {
-                delay_push(dr, two, n, acc);
-            } else {
-                *acc += readback(two, n);
-            }
-
-            break;
-
-        case 4: {
-            size_t at = grid_exit(n, rng);
-            one = g->one + grid_pick_off(g->one_span, n, mode, cur1, warm_span, rng);
-            two = g->two + grid_pick_off(g->two_span, n, mode, cur2, warm_span, rng);
-
-            if (at < n) {
-                two[at] = (uint8_t)(0x55 ^ (1 + (next_random(rng) & 1) * 0xfe));
-            }
-
-            *acc += (unsigned)((int (*)(const u8 *, const u8 *, size_t))fn)(one, two, n);
-
-            if (at < n) {
-                two[at] = 0x55;
-            }
-
-            break;
-        }
-
-        default: {
-            size_t at = grid_exit(n, rng);
-            one = g->one + grid_pick_off(g->one_span, n, mode, cur1, warm_span, rng);
-
-            if (at < n) {
-                one[at] = 0x01;
-            }
-
-            *acc += where(((void *(*)(const u8 *, u8, size_t))fn)(one, 0x01, n), one);
-
-            if (at < n) {
-                one[at] = 0x55;
-            }
-
-            break;
-        }
-    }
-}
-
-static void grid_call(int family, void *fn, struct grid *g, size_t n, uint64_t *rng, uint64_t *acc) {
-    grid_call_mode(family, fn, g, n, 2, 0, 0, 0, rng, acc, 0, 0);
-}
-
-/* Composite memory regime per class (still GRID_BYTES total, zero slowdown):
- * tapers smoothly from L2/L3-warm reuse at 513 B..8 KiB into cold sequential
- * streaming (prefetcher active) + cold scattered random (TLB/DRAM latency),
- * with mixed immediate and delayed readback (all writes still read back). */
-static uint64_t grid_run_arm(struct grid *g, const struct spec *s, uint64_t seed) {
-    size_t low = (size_t)1 << s->cls;
-    uint64_t rng = seed, bytes = 0, acc = 0;
-    size_t warm_span = 0;
-    uint64_t warm_end = 0, seq_end = 0;
-
-    size_t l3_warm = (measured_l3_bytes * 3 / 8) & ~(size_t)4095;
-
-    if (l3_warm > GRID_HALF) {
-        l3_warm = GRID_HALF;
+    if (win < (64u << 10)) {
+        win = 64u << 10;
     }
 
-    if (s->cls <= 10) {
-        warm_span = 512 << 10;
-        warm_end = (uint64_t)GRID_BYTES * 50 / 100;
-        seq_end = (uint64_t)GRID_BYTES * 75 / 100;
-    } else if (s->cls <= 12) {
-        warm_span = 1 << 20;
-        warm_end = (uint64_t)GRID_BYTES * 35 / 100;
-        seq_end = (uint64_t)GRID_BYTES * 70 / 100;
-    } else if (s->cls <= 15) {
-        warm_span = 2 << 20;
-        warm_end = (uint64_t)GRID_BYTES * 30 / 100;
-        seq_end = (uint64_t)GRID_BYTES * 65 / 100;
-    } else if (s->cls <= 22 && low * 2 <= l3_warm) {
-        warm_span = l3_warm;
-        warm_end = (uint64_t)GRID_BYTES * 75 / 100;
-        seq_end = (uint64_t)GRID_BYTES * 88 / 100;
+    if (win > lim) {
+        win = lim;
+    }
+
+    size_t off;
+
+    if (streaming) {
+        size_t stride = (want + 127) & ~(size_t)63;
+        size_t rel = *ring_cur;
+
+        if (rel >= win) {
+            rel = 0;
+            *win_base = (*win_base + (win >> 2)) % lim;
+        }
+
+        off = (*win_base + rel) % lim;
+        *ring_cur = rel + stride;
     } else {
-        warm_span = 0;
-        warm_end = 0;
-        seq_end = (uint64_t)GRID_BYTES * 50 / 100;
+        off = (*win_base + (size_t)(next_random(rng) % win)) % lim;
     }
 
+    off = (off & ~(size_t)63) | align;
+    return off;
+}
+
+static size_t class_draw_len(int family, int cls, uint64_t *rng) {
+    size_t low = (size_t)1 << cls;
+
+    if (family != 5) {
+        return low + 1 + (size_t)(next_random(rng) % low);
+    }
+
+    if (cls >= CLASS_FROM) {
+        return low + 161 + (size_t)(next_random(rng) % (low - 160));
+    }
+
+    size_t lo = low + 98;
+    size_t hi = 2 * low + 160;
+    return lo + (size_t)(next_random(rng) % (hi - lo + 1));
+}
+
+static uint64_t class_run_arm_body(struct class_mem *cm, const struct lib *lib, int family, int cls, uint64_t bytes_limit, uint64_t seed,
+                                   uint64_t *out_acc) {
+    uint64_t rng = seed, bytes = 0, acc = 0, call_idx = 0;
+    size_t win1 = (size_t)(next_random(&rng) % (CLASS_POOL / 2));
+    size_t win2 = (size_t)(next_random(&rng) % (CLASS_POOL / 2));
+    size_t seq1 = 0, seq2 = 0;
     struct delay_ring dr;
     memset(&dr, 0, sizeof dr);
-    size_t cur1 = 0, cur2 = 0;
-    uint64_t call_idx = 0;
-    dispatch_table();
-    apply(s);
     uint64_t started = now_ns();
 
-    while (bytes < (uint64_t)GRID_BYTES) {
-        size_t n = low + 1 + (size_t)(next_random(&rng) % low);
-        int mode = bytes < warm_end ? 0 : bytes < seq_end ? 1 : 2;
-        int delayed = (s->cls >= 23) && (mode != 0) && ((call_idx & 1) != 0);
+    while (bytes < bytes_limit) {
+        size_t n = class_draw_len(family, cls, &rng);
+        int streaming = (int)(call_idx & 1);
         bytes += n;
         call_idx++;
-        grid_call_mode(s->family, s->fn, g, n, mode, &cur1, &cur2, warm_span, &rng, &acc, &dr, delayed);
+
+        switch (family) {
+            case 0: {
+                size_t o1 = class_pick_off(n, streaming, &win1, &seq1, &rng);
+                size_t o2 = class_pick_off(n, streaming, &win2, &seq2, &rng);
+                lib->memcpy(cm->two + o2, cm->one + o1, n);
+                delay_push(&dr, cm->two + o2, n, &acc);
+                break;
+            }
+
+            case 1: {
+                size_t delta = 1 + (size_t)(next_random(&rng) % (n - 1));
+                size_t o1 = class_pick_off(n + delta, streaming, &win1, &seq1, &rng);
+                lib->memmove(cm->one + o1, cm->one + o1 + delta, n);
+                delay_push(&dr, cm->one + o1, n, &acc);
+                break;
+            }
+
+            case 2: {
+                size_t delta = 1 + (size_t)(next_random(&rng) % (n - 1));
+                size_t o1 = class_pick_off(n + delta, streaming, &win1, &seq1, &rng);
+                lib->memmove(cm->one + o1 + delta, cm->one + o1, n);
+                delay_push(&dr, cm->one + o1 + delta, n, &acc);
+                break;
+            }
+
+            case 3: {
+                size_t o2 = class_pick_off(n, streaming, &win2, &seq2, &rng);
+                lib->memset(cm->two + o2, (int)((n ^ call_idx) & 0xff), n);
+                delay_push(&dr, cm->two + o2, n, &acc);
+                break;
+            }
+
+            case 4: {
+                size_t o1 = class_pick_off(n, streaming, &win1, &seq1, &rng);
+                size_t o2 = class_pick_off(n, streaming, &win2, &seq2, &rng);
+                size_t at = (next_random(&rng) & 1) ? n : (n / 2 + (size_t)(next_random(&rng) % (n - n / 2)));
+
+                if (at < CMP_KEPT && at < n) {
+                    at = CMP_KEPT;
+                }
+
+                if (at < n) {
+                    cm->two[o2 + at] = (uint8_t)(0x55 ^ (1 + (next_random(&rng) & 1) * 0xfe));
+                }
+
+                acc += cmp_sign(lib->memcmp(cm->one + o1, cm->two + o2, n));
+
+                if (at < n) {
+                    cm->two[o2 + at] = 0x55;
+                }
+
+                break;
+            }
+
+            default: {
+                size_t o1 = class_pick_off(n, streaming, &win1, &seq1, &rng);
+                size_t at = n;
+
+                if (n > CHR_KEPT + 16 && (next_random(&rng) & 1)) {
+                    size_t lo_at = n / 2 > CHR_KEPT ? n / 2 : CHR_KEPT;
+                    at = lo_at + (size_t)(next_random(&rng) % (n - lo_at));
+                }
+
+                if (at < n) {
+                    cm->one[o1 + at] = 0x01;
+                }
+
+                acc += where(lib->memchr(cm->one + o1, 0x01, n), cm->one + o1);
+
+                if (at < n) {
+                    cm->one[o1 + at] = 0x55;
+                }
+
+                break;
+            }
+        }
     }
 
     delay_flush(&dr, &acc);
     uint64_t took = now_ns() - started;
     sink = sink + acc;
+
+    if (out_acc) {
+        *out_acc = acc;
+    }
+
     return took;
+}
+
+static uint64_t class_run_arm(struct class_mem *cm, const struct spec *s, uint64_t seed, uint64_t *out_acc) {
+    const struct lib *lib = s->lib ? s->lib : ours;
+    uint64_t min_bytes = (uint64_t)2 * ((uint64_t)1 << s->cls);
+    uint64_t def_bytes = (uint64_t)CLASS_BYTES > min_bytes ? (uint64_t)CLASS_BYTES : min_bytes;
+    uint64_t bytes_limit = s->bytes ? s->bytes : def_bytes;
+    dispatch_table();
+    apply(s);
+    return class_run_arm_body(cm, lib, s->family, s->cls, bytes_limit, seed, out_acc);
 }
 
 /* ---- the table a run uses ---- */
@@ -1357,10 +1369,8 @@ static const unsigned class_offsets[6] = {
 static const char *const family_names[6] = {"copy_no", "copy_of", "copy_ob", "fill", "cmp", "chr"};
 
 static uint64_t reach_count;
-static uint64_t trace_reach[6][GRID_FROM];
-static uint64_t focus_reach[6][GRID_FROM];
+static uint64_t class_reach[6][CLASS_TO + 1];
 static uint64_t scalar_reach[24];
-static uint64_t scalar_focus[24];
 static void *(*reach_copy)(u8 *, const u8 *, size_t);
 static void *(*reach_fill)(u8 *, int, size_t);
 static int (*reach_cmp)(const u8 *, const u8 *, size_t);
@@ -1478,15 +1488,20 @@ static uint64_t reach(const struct spec *s) {
         *slot = (void *)count_copy;
     }
 
-    uint8_t *dst = mmap(0, wl.dst_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-
-    if (dst == MAP_FAILED) {
-        die("mmap reach");
+    if (s->work == WORK_CLASS) {
+        struct class_mem cm;
+        memset(&cm, 0, sizeof cm);
+        class_mem_reset_colored(&cm, 0);
+        class_run_arm_body(&cm, ours, s->family, s->cls, s->bytes ? s->bytes : (1u << 20), s->seed ? s->seed : 1, 0);
+        class_mem_close(&cm);
+    } else {
+        struct trace_mem tm;
+        memset(&tm, 0, sizeof tm);
+        trace_mem_reset(&tm, s->big);
+        sink = sink + replay(ours, tm.src, tm.dst, s->first, s->count ? s->count : wl.calls, 0, 0);
+        trace_mem_close(&tm);
     }
 
-    memcpy(dst, wl.dst_image, wl.dst_len);
-    sink = sink + replay(ours, wl.src, dst, s->first, s->count ? s->count : wl.calls, 0, 0);
-    munmap(dst, wl.dst_len);
     str_dispatch();
     return reach_count;
 }
@@ -1520,113 +1535,85 @@ static int child_value(uint64_t (*body)(const struct spec *), const struct spec 
     return got == (ssize_t)sizeof *into && WIFEXITED(status) && !WEXITSTATUS(status);
 }
 
-/* ---- stationary background load (allocated once, never mmaps in loop) ---- */
+/* ---- stationary mixed-acceptance load (no synthetic background; every core runs the acceptance suite) ---- */
 
-static void bg_run(int kind, const struct spec *a, const struct spec *b, _Atomic int *ready, _Atomic int *stop, uint64_t seed) {
+static void bg_run(int kind, _Atomic int *ready, _Atomic int *stop, uint64_t seed) {
     uint64_t rng = seed;
     dispatch_table();
-
-    if (kind == BG_GRID) {
-        struct grid g;
-        g.one_span = GRID_HALF;
-        g.two_span = GRID_HALF;
-        g.total = g.one_span + g.two_span;
-        g.base = mmap(0, g.total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-
-        if (g.base == MAP_FAILED) {
-            die("mmap bg grid");
-        }
-
-        memset(g.base, 0x55, g.total);
-        g.one = g.base;
-        g.two = g.base + g.one_span;
-
-        if (ready) {
-            atomic_fetch_add(ready, 1);
-        }
-
-        uint64_t acc = 0;
-        int fam = 0;
-
-        /* Cycle across all 6 families call-by-call (513 B .. 16 KiB) over the
-         * 64 MiB arena so SMT/L3/DRAM contention is stationary on a ~5 us
-         * timescale rather than beating in multi-millisecond bursts. */
-        while (!atomic_load_explicit(stop, memory_order_relaxed)) {
-            for (int iter = 0; iter < 64; iter++) {
-                int cls = GRID_FROM + (int)(next_random(&rng) % 5);
-                void *fn = ((void **)((char *)&str_table + class_offsets[fam]))[cls];
-                size_t low = (size_t)1 << cls;
-                size_t n = low + 1 + (size_t)(next_random(&rng) % low);
-                grid_call(fam, fn, &g, n, &rng, &acc);
-                fam = (fam + 1 == 6) ? 0 : fam + 1;
-            }
-        }
-
-        sink = sink + acc;
-        grid_close(&g);
-        return;
-    }
-
-    int big = a && a->big;
-    const uint8_t *src = wl.src;
-    uint8_t *src_owned = 0;
-    size_t src_len = wl.src_len + (big ? wl.big_src : 0);
-    size_t dst_len = wl.dst_len + (big ? wl.big_dst : 0);
-
-    if (big) {
-        src_owned = mmap(0, src_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-
-        if (src_owned == MAP_FAILED) {
-            die("mmap bg src");
-        }
-
-        memcpy(src_owned, wl.src, wl.src_len);
-        memset(src_owned + wl.src_len, 0x55, wl.big_src);
-        src = src_owned;
-    }
-
-    uint8_t *dst = mmap(0, dst_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-
-    if (dst == MAP_FAILED) {
-        die("mmap bg dst");
-    }
-
-    memcpy(dst, wl.dst_image, wl.dst_len);
-
-    if (big) {
-        memset(dst + wl.dst_len, 0x55, wl.big_dst);
-    }
+    const struct segment *seg_mix = segment_of("mix");
+    const struct segment *seg_long = segment_of("str_long");
+    struct trace_mem tm;
+    struct class_mem cm;
+    memset(&tm, 0, sizeof tm);
+    memset(&cm, 0, sizeof cm);
+    trace_mem_reset(&tm, seg_mix ? ((seg_mix->flags & SEG_BIG) != 0) : 0);
+    class_mem_reset_colored(&cm, 0);
 
     if (ready) {
         atomic_fetch_add(ready, 1);
     }
 
     uint64_t acc = 0;
-    size_t first = a ? a->first : 0;
-    size_t count = a && a->count ? a->count : wl.calls;
+    size_t mix_first = seg_mix ? seg_mix->first : 0;
+    size_t mix_count = seg_mix ? seg_mix->count : wl.calls;
+    size_t long_first = seg_long ? seg_long->first : 0;
+    size_t long_count = seg_long ? seg_long->count : wl.calls;
 
-    /* Replay random 1024-call slices (~0.05-0.15 ms) without periodic 2 MiB
-     * memcpy resets, keeping SMT/L3 contention genuinely stationary instead of
-     * sweeping sequentially at the same period as the foreground trace. */
+    /* Sample components in exact geomean acceptance proportions:
+     *   50% mix, 5% str_long, 20% copy_no, 10% fill, 5% cmp, 4% chr, 3% copy_of, 3% copy_ob. */
     while (!atomic_load_explicit(stop, memory_order_relaxed)) {
-        const struct spec *pick = (b && (next_random(&rng) & 1)) ? b : a;
-        const struct lib *lib = pick && pick->lib ? pick->lib : ours;
-        size_t pos = count ? (size_t)(next_random(&rng) % count) : 0;
-        size_t chunk = count - pos;
+        const struct lib *lib = (kind == BG_ACCEPT && (next_random(&rng) & 1)) ? reference : ours;
+        unsigned u = (unsigned)(next_random(&rng) % 100);
 
-        if (chunk > 1024) {
-            chunk = 1024;
+        if (u < 50) {
+            size_t pos = mix_count ? (size_t)(next_random(&rng) % mix_count) : 0;
+            size_t chunk = mix_count - pos;
+
+            if (chunk > 8192) {
+                chunk = 8192;
+            }
+
+            acc += replay(lib, tm.src, tm.dst, mix_first + pos, chunk, 0, 0);
+        } else if (u < 55) {
+            size_t pos = long_count ? (size_t)(next_random(&rng) % long_count) : 0;
+            size_t chunk = long_count - pos;
+
+            if (chunk > 2048) {
+                chunk = 2048;
+            }
+
+            acc += replay(lib, tm.src, tm.dst, long_first + pos, chunk, 0, 0);
+        } else {
+            int fam, lo_cls;
+
+            if (u < 75) {
+                fam = 0;
+                lo_cls = CLASS_FROM;
+            } else if (u < 85) {
+                fam = 3;
+                lo_cls = CLASS_FROM;
+            } else if (u < 90) {
+                fam = 4;
+                lo_cls = 7;
+            } else if (u < 94) {
+                fam = 5;
+                lo_cls = 5;
+            } else if (u < 97) {
+                fam = 1;
+                lo_cls = CLASS_FROM;
+            } else {
+                fam = 2;
+                lo_cls = CLASS_FROM;
+            }
+
+            int cls = lo_cls + (int)(next_random(&rng) % (unsigned)(CLASS_TO - lo_cls + 1));
+            class_run_arm_body(&cm, lib, fam, cls, 4u << 20, next_random(&rng), 0);
         }
-
-        acc += replay(lib, src, dst, first + pos, chunk, 0, 0);
     }
 
     sink = sink + acc;
-    munmap(dst, dst_len);
-
-    if (src_owned) {
-        munmap(src_owned, src_len);
-    }
+    class_mem_close(&cm);
+    trace_mem_close(&tm);
 }
 
 /* ---- /proc/stat busy accounting (handles 88+ CPUs cleanly) ---- */
@@ -1891,23 +1878,43 @@ static double compare_pair(const char *slot, const char *where, int stage, const
     uint64_t rng = seed_of(slot) ^ seed_of(a_name) ^ (seed_of(b_name) * 3) ^ (uint64_t)stage;
     int look = 0, blocks = 0, verdict_code = 0;
     struct trace_mem tm;
-    struct grid g;
+    struct class_mem cm;
     memset(&tm, 0, sizeof tm);
-    memset(&g, 0, sizeof g);
+    memset(&cm, 0, sizeof cm);
 
-    if (a->work == WORK_GRID) {
-        grid_open(&g, a->family, a->cls);
-        grid_run_arm(&g, a, a->seed ^ 0x123456789abcdef0ull);
-        grid_run_arm(&g, b, a->seed ^ 0x0fedcba987654321ull);
+    if (a->work == WORK_CLASS) {
+        class_mem_reset_colored(&cm, &rng);
+        class_run_arm(&cm, a, a->seed ^ 0x123456789abcdef0ull, 0);
+        class_run_arm(&cm, b, a->seed ^ 0x0fedcba987654321ull, 0);
     } else {
-        trace_mem_reset(&tm, a->big);
+        trace_mem_reset_colored(&tm, a->big, &rng);
         trace_run_arm(&tm, a, 0);
         trace_run_arm(&tm, b, 0);
     }
 
     int retries = 0;
+    int epoch = (a->work == WORK_CLASS) ? 8 : 5;
+    int epoch_at = 0;
+    double z = normal_z(alpha);
 
     while (blocks < BLOCKS_MAX) {
+        if (blocks > epoch_at && (blocks % epoch) == 0) {
+            if (a->work == WORK_CLASS) {
+                struct spec wa = *a, wb = *b;
+                wa.bytes = 4u << 20;
+                wb.bytes = 4u << 20;
+                class_mem_reset_colored(&cm, &rng);
+                class_run_arm(&cm, &wa, a->seed ^ (uint64_t)blocks, 0);
+                class_run_arm(&cm, &wb, a->seed ^ (uint64_t)blocks, 0);
+            } else {
+                trace_mem_reset_colored(&tm, a->big, &rng);
+                trace_run_arm(&tm, a, 1);
+                trace_run_arm(&tm, b, 1);
+            }
+
+            epoch_at = blocks;
+        }
+
         int first = (int)(next_random(&rng) & 1);
         double r = 0;
         uint64_t bseed = a->seed + (uint64_t)(blocks + 1) * 0x9e3779b97f4a7c15ull;
@@ -1918,9 +1925,9 @@ static double compare_pair(const char *slot, const char *where, int stage, const
             int left = pair ? !first : first;
             uint64_t one, two;
 
-            if (a->work == WORK_GRID) {
-                one = grid_run_arm(&g, left ? a : b, bseed);
-                two = grid_run_arm(&g, left ? b : a, bseed);
+            if (a->work == WORK_CLASS) {
+                one = class_run_arm(&cm, left ? a : b, bseed, 0);
+                two = class_run_arm(&cm, left ? b : a, bseed, 0);
             } else {
                 one = trace_run_arm(&tm, left ? a : b, 0);
                 two = trace_run_arm(&tm, left ? b : a, 0);
@@ -1955,23 +1962,27 @@ static double compare_pair(const char *slot, const char *where, int stage, const
         double faster = signflip(x, blocks, 1);
         double slower = signflip(x, blocks, -1);
         int is_last = (look + 1 == LOOK_COUNT);
-        int stop_here = (early || is_last) && (faster < alpha || slower < alpha);
-        const char *vstr = stop_here ? (faster < alpha ? "faster" : "slower") : "-";
+        int can_stop = is_last || (blocks == LOOKS[0] ? (se < 0.005 || fabs(m) > 6.0 * se) : 1);
+        int sig = (faster < alpha || slower < alpha);
+        int equiv = (!early && blocks >= LOOKS[1] && (fabs(m) + z * se < log(1.0 + RES_BAND)));
+        int stop_sig = can_stop && sig;
+        const char *vstr = stop_sig ? (faster < alpha ? "faster" : "slower") : "-";
         out("T slot=%s where=%s stage=%d cand=%s leader=%s runs=%d ratio_ppm=%ld se_ppm=%ld p_faster_ppm=%ld p_slower_ppm=%ld alpha_ppm=%ld verdict=%s",
             slot, where, stage, b_name, a_name, blocks * 2, ppm(m), ppm(se), ppm(faster), ppm(slower), ppm(alpha), vstr);
         look++;
 
-        if (stop_here) {
+        if (stop_sig) {
             verdict_code = faster < alpha ? 1 : -1;
+            break;
+        }
 
-            if (early) {
-                break;
-            }
+        if (equiv) {
+            break;
         }
     }
 
-    if (a->work == WORK_GRID) {
-        grid_close(&g);
+    if (a->work == WORK_CLASS) {
+        class_mem_close(&cm);
     } else {
         trace_mem_close(&tm);
     }
@@ -2098,6 +2109,513 @@ static int tournament(const char *slot, const char *where, const struct spec *ba
     return winner;
 }
 
+/* ---- simultaneous random-table OLS search with epoch-SE & pruning (mix / str_long) ---- */
+
+enum { DOE_MAX_SLOTS = 16, DOE_MAX_DIM = 96, DOE_MAX_M = 160, DOE_MAX_EPOCHS = 24, DOE_MAX_ROUNDS = 4 };
+
+struct doe_slot {
+    char name[64];
+    int slot_kind;
+    unsigned slot_off;
+    struct cand cands[CANDS_MAX];
+    int ncands;
+    int active[CANDS_MAX];
+    int nactive;
+    int locked_cand;
+};
+
+static int solve_linear_system(int n, double *a, double *b, double *x) {
+    for (int i = 0; i < n; i++) {
+        int piv = i;
+        double best = fabs(a[i * n + i]);
+
+        for (int r = i + 1; r < n; r++) {
+            double v = fabs(a[r * n + i]);
+
+            if (v > best) {
+                best = v;
+                piv = r;
+            }
+        }
+
+        if (best < 1e-12) {
+            return 0;
+        }
+
+        if (piv != i) {
+            for (int c = i; c < n; c++) {
+                double tmp = a[i * n + c];
+                a[i * n + c] = a[piv * n + c];
+                a[piv * n + c] = tmp;
+            }
+
+            double tb = b[i];
+            b[i] = b[piv];
+            b[piv] = tb;
+        }
+
+        double diag = a[i * n + i];
+
+        for (int r = i + 1; r < n; r++) {
+            double f = a[r * n + i] / diag;
+
+            if (f == 0.0) {
+                continue;
+            }
+
+            for (int c = i; c < n; c++) {
+                a[r * n + c] -= f * a[i * n + c];
+            }
+
+            b[r] -= f * b[i];
+        }
+    }
+
+    for (int i = n - 1; i >= 0; i--) {
+        double s = b[i];
+
+        for (int c = i + 1; c < n; c++) {
+            s -= a[i * n + c] * x[c];
+        }
+
+        x[i] = s / a[i * n + i];
+    }
+
+    return 1;
+}
+
+static void doe_apply_slot(const struct doe_slot *ds, int cand_idx) {
+    char *t = (char *)&str_table;
+
+    if (ds->slot_kind == SLOT_VALUE) {
+        *(size_t *)(t + ds->slot_off) = ds->cands[cand_idx].value;
+    } else {
+        *(void **)(t + ds->slot_off) = ds->cands[cand_idx].fn;
+    }
+}
+
+static void search_trace_doe(const char *where, const struct spec *base, struct doe_slot *slots, int nslots) {
+    if (nslots <= 0) {
+        return;
+    }
+
+    struct busy before;
+    busy_read(&before);
+    uint64_t rng = seed_of("doe") ^ seed_of(where);
+    struct trace_mem tm;
+    memset(&tm, 0, sizeof tm);
+
+    for (int s = 0; s < nslots; s++) {
+        slots[s].nactive = slots[s].ncands;
+        slots[s].locked_cand = 0;
+
+        for (int c = 0; c < slots[s].ncands; c++) {
+            slots[s].active[c] = 1;
+        }
+    }
+
+    static const int round_epochs[DOE_MAX_ROUNDS] = {6, 8, 12, 16};
+    double (*beta_ep)[CANDS_MAX][DOE_MAX_EPOCHS] = calloc((size_t)nslots, sizeof *beta_ep);
+    double *xtx = calloc(DOE_MAX_DIM * DOE_MAX_DIM, sizeof(double));
+    double *xty = calloc(DOE_MAX_DIM, sizeof(double));
+    double *sol = calloc(DOE_MAX_DIM, sizeof(double));
+    double *xrow = calloc(DOE_MAX_DIM, sizeof(double));
+    int (*assign)[DOE_MAX_M] = calloc((size_t)nslots, sizeof *assign);
+
+    if (!beta_ep || !xtx || !xty || !sol || !xrow || !assign) {
+        die("calloc doe");
+    }
+
+    int last_round = 0, last_E = 0, last_M = 0;
+
+    for (int rd = 0; rd < DOE_MAX_ROUNDS; rd++) {
+        int col_off[DOE_MAX_SLOTS];
+        int active_ids[DOE_MAX_SLOTS][CANDS_MAX];
+        int P = 0;
+
+        for (int s = 0; s < nslots; s++) {
+            col_off[s] = -1;
+
+            if (slots[s].nactive < 2) {
+                continue;
+            }
+
+            int k = 0;
+
+            for (int c = 0; c < slots[s].ncands; c++) {
+                if (slots[s].active[c]) {
+                    active_ids[s][k++] = c;
+                }
+            }
+
+            col_off[s] = 1 + P;
+            P += k - 1;
+        }
+
+        if (P == 0) {
+            break;
+        }
+
+        int dim = 1 + P;
+
+        if (dim > DOE_MAX_DIM) {
+            fprintf(stderr, "doe dim %d exceeds %d\n", dim, DOE_MAX_DIM);
+            exit(2);
+        }
+
+        /* Even run count M -> M/2 adjacent pairs; dy = y[2p+1] - y[2p] cancels
+         * all frequency/thermal/load drift slower than one pair (~20-40 ms). */
+        int M = 2 * (2 * P + 8);
+
+        if (M < 32) {
+            M = 32;
+        }
+
+        if (M > DOE_MAX_M) {
+            M = DOE_MAX_M;
+        }
+
+        M &= ~1;
+        int E_want = round_epochs[rd];
+        int E = 0;
+        memset(beta_ep, 0, (size_t)nslots * sizeof *beta_ep);
+
+        for (int ep = 0; ep < E_want; ep++) {
+            trace_mem_reset_colored(&tm, base->big, &rng);
+            dispatch_table();
+
+            for (int s = 0; s < nslots; s++) {
+                if (slots[s].nactive == 1) {
+                    doe_apply_slot(&slots[s], slots[s].locked_cand);
+                }
+            }
+
+            trace_run_arm_current(&tm, base, 1);
+
+            /* Stratified balanced random assignment per active slot within epoch. */
+            for (int s = 0; s < nslots; s++) {
+                if (slots[s].nactive < 2) {
+                    continue;
+                }
+
+                int A = slots[s].nactive;
+
+                for (int r = 0; r < M; r++) {
+                    assign[s][r] = active_ids[s][r % A];
+                }
+
+                for (int r = M - 1; r > 0; r--) {
+                    int j = (int)(next_random(&rng) % (unsigned)(r + 1));
+                    int tmp = assign[s][r];
+                    assign[s][r] = assign[s][j];
+                    assign[s][j] = tmp;
+                }
+            }
+
+            memset(xtx, 0, (size_t)dim * (size_t)dim * sizeof(double));
+            memset(xty, 0, (size_t)dim * sizeof(double));
+
+            for (int p = 0; p < M / 2; p++) {
+                int r0 = 2 * p;
+                int r1 = 2 * p + 1;
+                uint64_t t0 = 0, t1 = 0;
+
+                for (int retry = 0; retry < 4; retry++) {
+                    uint64_t m0 = mono_ns(), c0 = now_ns();
+                    dispatch_table();
+
+                    for (int s = 0; s < nslots; s++) {
+                        int c = slots[s].nactive == 1 ? slots[s].locked_cand : assign[s][r0];
+                        doe_apply_slot(&slots[s], c);
+                    }
+
+                    t0 = trace_run_arm_current(&tm, base, 0);
+                    dispatch_table();
+
+                    for (int s = 0; s < nslots; s++) {
+                        int c = slots[s].nactive == 1 ? slots[s].locked_cand : assign[s][r1];
+                        doe_apply_slot(&slots[s], c);
+                    }
+
+                    t1 = trace_run_arm_current(&tm, base, 0);
+
+                    if (!was_preempted(m0, c0)) {
+                        break;
+                    }
+                }
+
+                double dy = log((double)(t1 ? t1 : 1) / (double)(t0 ? t0 : 1));
+                memset(xrow, 0, (size_t)dim * sizeof(double));
+                xrow[0] = 1.0;
+
+                for (int s = 0; s < nslots; s++) {
+                    if (slots[s].nactive < 2) {
+                        continue;
+                    }
+
+                    int c0 = assign[s][r0];
+                    int c1 = assign[s][r1];
+
+                    if (c0 == c1) {
+                        continue;
+                    }
+
+                    for (int k = 1; k < slots[s].nactive; k++) {
+                        if (active_ids[s][k] == c1) {
+                            xrow[col_off[s] + k - 1] += 1.0;
+                        }
+
+                        if (active_ids[s][k] == c0) {
+                            xrow[col_off[s] + k - 1] -= 1.0;
+                        }
+                    }
+                }
+
+                for (int i = 0; i < dim; i++) {
+                    double xi = xrow[i];
+
+                    if (xi == 0.0) {
+                        continue;
+                    }
+
+                    xty[i] += xi * dy;
+
+                    for (int j = i; j < dim; j++) {
+                        double xj = xrow[j];
+
+                        if (xj != 0.0) {
+                            xtx[i * dim + j] += xi * xj;
+                        }
+                    }
+                }
+            }
+
+            for (int i = 0; i < dim; i++) {
+                xtx[i * dim + i] += 1e-9;
+
+                for (int j = 0; j < i; j++) {
+                    xtx[i * dim + j] = xtx[j * dim + i];
+                }
+            }
+
+            if (!solve_linear_system(dim, xtx, xty, sol)) {
+                continue;
+            }
+
+            for (int s = 0; s < nslots; s++) {
+                if (slots[s].nactive < 2) {
+                    continue;
+                }
+
+                beta_ep[s][active_ids[s][0]][E] = 0.0;
+
+                for (int k = 1; k < slots[s].nactive; k++) {
+                    beta_ep[s][active_ids[s][k]][E] = sol[col_off[s] + k - 1];
+                }
+            }
+
+            E++;
+        }
+
+        if (E < 4) {
+            break;
+        }
+
+        last_round = rd;
+        last_E = E;
+        last_M = M;
+        int need_more = 0;
+
+        for (int s = 0; s < nslots; s++) {
+            if (slots[s].nactive < 2) {
+                continue;
+            }
+
+            int A = slots[s].nactive;
+            double mu[CANDS_MAX];
+            int best_c = -1;
+
+            /* Center per epoch across active candidates so best_c is reference-invariant. */
+            for (int c = 0; c < slots[s].ncands; c++) {
+                if (!slots[s].active[c]) {
+                    continue;
+                }
+
+                double centered[DOE_MAX_EPOCHS], w[DOE_MAX_EPOCHS];
+
+                for (int e = 0; e < E; e++) {
+                    double sum = 0;
+
+                    for (int k = 0; k < A; k++) {
+                        sum += beta_ep[s][active_ids[s][k]][e];
+                    }
+
+                    centered[e] = beta_ep[s][c][e] - sum / (double)A;
+                }
+
+                winsorize(centered, E, w);
+                mu[c] = mean_of(w, E);
+
+                if (best_c < 0 || mu[c] < mu[best_c]) {
+                    best_c = c;
+                }
+            }
+
+            double alpha = ALPHA / (double)(A - 1) / (double)DOE_MAX_ROUNDS;
+            int runs = E * (M / A);
+
+            for (int c = 0; c < slots[s].ncands; c++) {
+                if (!slots[s].active[c] || c == best_c) {
+                    continue;
+                }
+
+                double diff[DOE_MAX_EPOCHS], w[DOE_MAX_EPOCHS];
+
+                for (int e = 0; e < E; e++) {
+                    diff[e] = beta_ep[s][c][e] - beta_ep[s][best_c][e];
+                }
+
+                winsorize(diff, E, w);
+                double m = mean_of(w, E);
+                double se = se_of(w, E, m);
+                double faster = signflip(diff, E, 1);
+                double slower = signflip(diff, E, -1);
+
+                if (rd + 1 < DOE_MAX_ROUNDS && m > 0.0 && slower < alpha && m > 2.5 * se) {
+                    out("T slot=%s where=%s stage=%d cand=%s leader=%s runs=%d ratio_ppm=%ld se_ppm=%ld p_faster_ppm=%ld p_slower_ppm=%ld alpha_ppm=%ld verdict=slower",
+                        slots[s].name, where, rd + 1, slots[s].cands[c].name, slots[s].cands[best_c].name, runs, ppm(m), ppm(se), ppm(faster),
+                        ppm(slower), ppm(alpha));
+                    slots[s].active[c] = 0;
+                    slots[s].nactive--;
+                } else if (se > 0.0005) {
+                    need_more = 1;
+                }
+            }
+
+            if (slots[s].nactive == 1) {
+                slots[s].locked_cand = best_c;
+                out("W slot=%s where=%s winner=%s best=%s ties=%s decided=%d challengers=%d", slots[s].name, where, slots[s].cands[best_c].name,
+                    slots[s].cands[best_c].name, slots[s].cands[best_c].name, slots[s].ncands - 1, slots[s].ncands - 1);
+            }
+        }
+
+        if (!need_more) {
+            break;
+        }
+    }
+
+    /* Finalize all slots that still have >= 2 surviving close contenders. */
+    for (int s = 0; s < nslots; s++) {
+        if (slots[s].nactive < 2) {
+            continue;
+        }
+
+        int A = slots[s].nactive;
+        int act[CANDS_MAX], na = 0;
+
+        for (int c = 0; c < slots[s].ncands; c++) {
+            if (slots[s].active[c]) {
+                act[na++] = c;
+            }
+        }
+
+        double mu[CANDS_MAX];
+        int best_c = -1;
+
+        for (int i = 0; i < na; i++) {
+            int c = act[i];
+            double centered[DOE_MAX_EPOCHS], w[DOE_MAX_EPOCHS];
+
+            for (int e = 0; e < last_E; e++) {
+                double sum = 0;
+
+                for (int k = 0; k < na; k++) {
+                    sum += beta_ep[s][act[k]][e];
+                }
+
+                centered[e] = beta_ep[s][c][e] - sum / (double)na;
+            }
+
+            winsorize(centered, last_E, w);
+            mu[c] = mean_of(w, last_E);
+
+            if (best_c < 0 || mu[c] < mu[best_c]) {
+                best_c = c;
+            }
+        }
+
+        double alpha = ALPHA / (double)(A - 1) / (double)DOE_MAX_ROUNDS;
+        double z = normal_z(alpha);
+        int runs = last_E * (last_M / A);
+        double rel[CANDS_MAX], rse[CANDS_MAX];
+        rel[best_c] = 0.0;
+        rse[best_c] = 0.0;
+
+        for (int i = 0; i < na; i++) {
+            int c = act[i];
+
+            if (c == best_c) {
+                continue;
+            }
+
+            double diff[DOE_MAX_EPOCHS], w[DOE_MAX_EPOCHS];
+
+            for (int e = 0; e < last_E; e++) {
+                diff[e] = beta_ep[s][c][e] - beta_ep[s][best_c][e];
+            }
+
+            winsorize(diff, last_E, w);
+            double m = mean_of(w, last_E);
+            double se = se_of(w, last_E, m);
+            double faster = signflip(diff, last_E, 1);
+            double slower = signflip(diff, last_E, -1);
+            const char *vstr = (slower < alpha) ? "slower" : (faster < alpha ? "faster" : "-");
+            rel[c] = m;
+            rse[c] = se;
+            out("T slot=%s where=%s stage=%d cand=%s leader=%s runs=%d ratio_ppm=%ld se_ppm=%ld p_faster_ppm=%ld p_slower_ppm=%ld alpha_ppm=%ld verdict=%s",
+                slots[s].name, where, last_round + 1, slots[s].cands[c].name, slots[s].cands[best_c].name, runs, ppm(m), ppm(se), ppm(faster),
+                ppm(slower), ppm(alpha), vstr);
+        }
+
+        int winner = -1, in_ties = 0;
+        char ties[1024];
+        size_t wpos = 0;
+        ties[0] = 0;
+
+        for (int i = 0; i < na; i++) {
+            int c = act[i];
+            double band = 0.001;
+            double unc = z * rse[c];
+            double tol = band > unc ? band : unc;
+
+            if (c == best_c || rel[c] <= tol) {
+                if (winner < 0) {
+                    winner = c;
+                }
+
+                in_ties++;
+                wpos += wpos < sizeof ties - 64 ? (size_t)snprintf(ties + wpos, sizeof ties - wpos, "%s%s", wpos ? ";" : "", slots[s].cands[c].name) : 0;
+            }
+        }
+
+        if (winner < 0) {
+            winner = best_c;
+        }
+
+        out("W slot=%s where=%s winner=%s best=%s ties=%s decided=%d challengers=%d", slots[s].name, where, slots[s].cands[winner].name,
+            slots[s].cands[best_c].name, ties, slots[s].ncands - in_ties, slots[s].ncands - 1);
+    }
+
+    busy_report(where, &before);
+    free(beta_ep);
+    free(xtx);
+    free(xty);
+    free(sol);
+    free(xrow);
+    free(assign);
+    trace_mem_close(&tm);
+}
+
 /* ---- parallel work-stealing runner with stationary load retention ---- */
 
 static int make_memfd(void) {
@@ -2129,8 +2647,7 @@ static void drain_fd(int fd) {
     fflush(stdout);
 }
 
-static void run_parallel_phase(int nslots, void (*run_one)(void *ctx, int idx), void *ctx, int bg_kind, const struct spec *bg_a,
-                               const struct spec *bg_b) {
+static void run_parallel_phase(int nslots, void (*run_one)(void *ctx, int idx), void *ctx, int bg_kind) {
     if (nslots <= 0) {
         return;
     }
@@ -2146,7 +2663,7 @@ static void run_parallel_phase(int nslots, void (*run_one)(void *ctx, int idx), 
     pid_t bg_pids[MAX_CPUS * 2];
     int nbg = 0;
 
-    /* Spawn stationary SMT sibling loaders for every active physical core. */
+    /* Spawn stationary SMT sibling loaders running the exact same mixed acceptance load. */
     if (use_smt) {
         for (int i = 0; i < phys_count; i++) {
             if (smt_cpus[i] < 0) {
@@ -2167,7 +2684,7 @@ static void run_parallel_phase(int nslots, void (*run_one)(void *ctx, int idx), 
                 }
 
                 pin(smt_cpus[i]);
-                bg_run(bg_kind, bg_a, bg_b, &ctrl->ready_loaders, &ctrl->stop_load, seed_of("smt") + (uint64_t)i);
+                bg_run(bg_kind, &ctrl->ready_loaders, &ctrl->stop_load, seed_of("smt") + (uint64_t)i);
                 _exit(0);
             }
 
@@ -2175,7 +2692,7 @@ static void run_parallel_phase(int nslots, void (*run_one)(void *ctx, int idx), 
         }
     }
 
-    /* Single-worker mode (or --parallel 0): other physical cores also run stationary background load. */
+    /* Single-worker mode (or --parallel 0): other physical cores also run mixed acceptance load. */
     if (!use_parallel || phys_count == 1) {
         for (int i = 1; i < phys_count; i++) {
             pid_t pid = fork();
@@ -2192,7 +2709,7 @@ static void run_parallel_phase(int nslots, void (*run_one)(void *ctx, int idx), 
                 }
 
                 pin(phys_cpus[i]);
-                bg_run(bg_kind, bg_a, bg_b, &ctrl->ready_loaders, &ctrl->stop_load, seed_of("phys") + (uint64_t)i);
+                bg_run(bg_kind, &ctrl->ready_loaders, &ctrl->stop_load, seed_of("phys") + (uint64_t)i);
                 _exit(0);
             }
 
@@ -2268,11 +2785,11 @@ static void run_parallel_phase(int nslots, void (*run_one)(void *ctx, int idx), 
 
             fflush(stdout);
 
-            /* Finished workers stay busy on background load until all workers finish. */
+            /* Finished workers stay busy on mixed acceptance load until all workers finish. */
             if (atomic_fetch_add(&ctrl->done_workers, 1) + 1 == phys_count) {
                 atomic_store(&ctrl->stop_load, 1);
             } else {
-                bg_run(bg_kind, bg_a, bg_b, 0, &ctrl->stop_load, seed_of("tail") + (uint64_t)w);
+                bg_run(bg_kind, 0, &ctrl->stop_load, seed_of("tail") + (uint64_t)w);
             }
 
             _exit(0);
@@ -2343,22 +2860,14 @@ static const struct scalar_slot scalars[] = {
 
 static const struct scalar_slot values[] = {
     {"scan_tables", offsetof(struct str_table, scan_tables)},
-    {"fill_probe", offsetof(struct str_table, fill_probe)},
-    {"copy_probe", offsetof(struct str_table, copy_probe)},
 };
 
-static const char *const value_kernels[3] = {0, "fill_probe_avx2", "copy_no_probe_avx2"};
-static const int value_families[3] = {0, 3, 0};
-enum { PROBE_CLASS = 16 };
-
-static const size_t value_choices[3][8] = {
+static const size_t value_choices[1][8] = {
     {0, 256, 512, 1024, 2048, 4096, (size_t)-1},
-    {2048, 4096, 8192, 16384},
-    {2048, 4096, 8192, 16384},
 };
 
-static const int value_counts[3] = {7, 4, 4};
-static char value_names[3][8][24];
+static const int value_counts[1] = {7};
+static char value_names[1][8][24];
 
 static const char *const core_prims[] = {"memcpy", "memmove", "memset", "memcmp",  "strlen", "strcpy",
                                          "strcat", "strcmp",  "strspn", "strcspn", "memchr", "strnlen"};
@@ -2714,123 +3223,112 @@ static void class_name(char *into, size_t size, int family, int cls) {
     snprintf(into, size, "%s.%d", family_names[family], cls);
 }
 
+enum { CORE_SCALARS = 12 };
+enum { TASK_SLOT, TASK_DOE };
+
 struct slot_task {
+    int kind;
     char slot[64];
     const char *where;
     struct spec spec;
     struct cand cands[CANDS_MAX];
     int ncands;
+    struct doe_slot doe[DOE_MAX_SLOTS];
+    int ndoe;
 };
 
 static void run_slot_task(void *ctx, int idx) {
     struct slot_task *tasks = (struct slot_task *)ctx;
     struct slot_task *t = &tasks[idx];
-    tournament(t->slot, t->where, &t->spec, t->cands, selfify(t->cands, t->ncands));
+
+    if (t->kind == TASK_DOE) {
+        search_trace_doe(t->where, &t->spec, t->doe, t->ndoe);
+    } else {
+        tournament(t->slot, t->where, &t->spec, t->cands, selfify(t->cands, t->ncands));
+    }
+}
+
+static void init_segment_spec(struct spec *s, const struct segment *seg) {
+    memset(s, 0, sizeof *s);
+    s->work = WORK_TRACE;
+    s->lib = ours;
+
+    if (seg) {
+        s->first = seg->first;
+        s->count = seg->count;
+        s->passes = seg->passes;
+        s->big = (seg->flags & SEG_BIG) != 0;
+    }
 }
 
 static void phase_trace(unsigned host, char **only, int nonly) {
     static struct slot_task tasks[SLOTS_MAX];
     int ntasks = 0;
-    struct spec base;
-    memset(&base, 0, sizeof base);
-    base.work = WORK_TRACE;
-    base.lib = ours;
+    const struct segment *seg_mix = segment_of("mix");
+    const struct segment *seg_long = segment_of("str_long");
 
-    for (unsigned i = 0; i < sizeof scalars / sizeof scalars[0]; i++) {
+    /* Task 0: simultaneous random-table OLS search on mix (12 core scalars). */
+    struct slot_task mix_t;
+    memset(&mix_t, 0, sizeof mix_t);
+    mix_t.kind = TASK_DOE;
+    snprintf(mix_t.slot, sizeof mix_t.slot, "mix");
+    mix_t.where = "mix";
+    init_segment_spec(&mix_t.spec, seg_mix);
+
+    for (unsigned i = 0; i < CORE_SCALARS; i++) {
         struct cand cands[CANDS_MAX];
         int n = scalar_candidates(scalars[i].off, host, cands);
-        struct spec s = base;
-        const char *where = "trace";
 
         if (n < 2 || !wanted_slot(scalars[i].name, only, nonly)) {
             continue;
         }
 
-        s.slot_kind = SLOT_SCALAR;
-        s.slot_off = scalars[i].off;
+        n = selfify(cands, n);
+        struct doe_slot *ds = &mix_t.doe[mix_t.ndoe++];
+        snprintf(ds->name, sizeof ds->name, "%s", scalars[i].name);
+        ds->slot_kind = SLOT_SCALAR;
+        ds->slot_off = scalars[i].off;
+        memcpy(ds->cands, cands, (size_t)n * sizeof cands[0]);
+        ds->ncands = n;
+    }
 
-        const struct segment *seg = segment_of(scalars[i].name);
-        char bname[32];
-        snprintf(bname, sizeof bname, "boost.%s", scalars[i].name);
-        const struct segment *bseg = segment_of(bname);
+    if (mix_t.ndoe > 0) {
+        tasks[ntasks++] = mix_t;
+    }
 
-        if (scalar_reach[i] < TRACE_SHARE_MIN && seg && scalar_focus[i] >= REACH_MIN) {
-            where = "focus";
-            s.first = seg->first;
-            s.count = seg->count;
-            s.passes = seg->passes;
-            s.big = (seg->flags & SEG_BIG) != 0;
-        } else if (bseg) {
-            where = "boost";
-            s.first = bseg->first;
-            s.count = bseg->count;
-            s.passes = bseg->passes;
-            s.big = (bseg->flags & SEG_BIG) != 0;
-        } else if (scalar_reach[i] < REACH_MIN) {
-            out("S slot=%s where=none reach=%llu focus=%llu under=%d", scalars[i].name, (unsigned long long)scalar_reach[i],
-                (unsigned long long)scalar_focus[i], REACH_MIN);
+    /* Task 1: simultaneous random-table OLS search on str_long (8 tail scalars + scan_tables). */
+    struct slot_task long_t;
+    memset(&long_t, 0, sizeof long_t);
+    long_t.kind = TASK_DOE;
+    snprintf(long_t.slot, sizeof long_t.slot, "str_long");
+    long_t.where = "str_long";
+    init_segment_spec(&long_t.spec, seg_long);
+
+    for (unsigned i = CORE_SCALARS; i < sizeof scalars / sizeof scalars[0]; i++) {
+        struct cand cands[CANDS_MAX];
+        int n = scalar_candidates(scalars[i].off, host, cands);
+
+        if (n < 2 || !wanted_slot(scalars[i].name, only, nonly)) {
             continue;
         }
 
-        struct slot_task *t = &tasks[ntasks++];
-        snprintf(t->slot, sizeof t->slot, "%s", scalars[i].name);
-        t->where = where;
-        t->spec = s;
-        memcpy(t->cands, cands, (size_t)n * sizeof cands[0]);
-        t->ncands = n;
-    }
-
-    for (int family = 0; family < 6; family++) {
-        for (int cls = 0; cls < GRID_FROM; cls++) {
-            struct cand cands[CANDS_MAX];
-            int n = class_candidates(family, cls, host, cands);
-            struct spec s = base;
-            const char *where = "trace";
-            char slot[64];
-            class_name(slot, sizeof slot, family, cls);
-
-            if (n < 2 || !wanted_slot(slot, only, nonly)) {
-                continue;
-            }
-
-            s.slot_kind = SLOT_CLASS;
-            s.slot_off = class_offsets[family];
-            s.slot_index = (unsigned)cls;
-
-            if (trace_reach[family][cls] < TRACE_SHARE_MIN) {
-                const struct segment *seg = segment_of(slot);
-
-                if (seg && focus_reach[family][cls] >= REACH_MIN) {
-                    where = "focus";
-                    s.first = seg->first;
-                    s.count = seg->count;
-                    s.passes = seg->passes;
-                    s.big = (seg->flags & SEG_BIG) != 0;
-                } else if (trace_reach[family][cls] < REACH_MIN) {
-                    out("S slot=%s where=none reach=%llu focus=%llu under=%d", slot, (unsigned long long)trace_reach[family][cls],
-                        (unsigned long long)focus_reach[family][cls], REACH_MIN);
-                    continue;
-                }
-            }
-
-            struct slot_task *t = &tasks[ntasks++];
-            snprintf(t->slot, sizeof t->slot, "%s", slot);
-            t->where = where;
-            t->spec = s;
-            memcpy(t->cands, cands, (size_t)n * sizeof cands[0]);
-            t->ncands = n;
-        }
+        n = selfify(cands, n);
+        struct doe_slot *ds = &long_t.doe[long_t.ndoe++];
+        snprintf(ds->name, sizeof ds->name, "%s", scalars[i].name);
+        ds->slot_kind = SLOT_SCALAR;
+        ds->slot_off = scalars[i].off;
+        memcpy(ds->cands, cands, (size_t)n * sizeof cands[0]);
+        ds->ncands = n;
     }
 
     for (unsigned i = 0; i < sizeof values / sizeof values[0]; i++) {
-        struct cand cands[CANDS_MAX];
-        struct spec s = base;
-        size_t have = *(const size_t *)((const char *)&str_table + values[i].off);
-        int n = 0;
-
-        if (value_kernels[i] || !wanted_slot(values[i].name, only, nonly)) {
+        if (!wanted_slot(values[i].name, only, nonly)) {
             continue;
         }
+
+        struct cand cands[CANDS_MAX];
+        size_t have = *(const size_t *)((const char *)&str_table + values[i].off);
+        int n = 0;
 
         for (int k = -1; k < value_counts[i]; k++) {
             size_t value = k < 0 ? have : value_choices[i][k];
@@ -2846,28 +3344,68 @@ static void phase_trace(unsigned host, char **only, int nonly) {
             n++;
         }
 
-        s.slot_kind = SLOT_VALUE;
-        s.slot_off = values[i].off;
-        const char *where = "trace";
-        const struct segment *vseg = segment_of(values[i].name);
-
-        if (vseg) {
-            where = "focus";
-            s.first = vseg->first;
-            s.count = vseg->count;
-            s.passes = vseg->passes;
-            s.big = (vseg->flags & SEG_BIG) != 0;
-        }
-
-        struct slot_task *t = &tasks[ntasks++];
-        snprintf(t->slot, sizeof t->slot, "%s", values[i].name);
-        t->where = where;
-        t->spec = s;
-        memcpy(t->cands, cands, (size_t)n * sizeof cands[0]);
-        t->ncands = n;
+        n = selfify(cands, n);
+        struct doe_slot *ds = &long_t.doe[long_t.ndoe++];
+        snprintf(ds->name, sizeof ds->name, "%s", values[i].name);
+        ds->slot_kind = SLOT_VALUE;
+        ds->slot_off = values[i].off;
+        memcpy(ds->cands, cands, (size_t)n * sizeof cands[0]);
+        ds->ncands = n;
     }
 
-    run_parallel_phase(ntasks, run_slot_task, tasks, BG_TRACE, &base, 0);
+    if (long_t.ndoe > 0) {
+        tasks[ntasks++] = long_t;
+    }
+
+    /* Tasks 2..N: all reachable class tournaments on the exact same unified class runner. */
+    int class_start = ntasks;
+
+    for (int family = 0; family < 6; family++) {
+        for (int cls = 0; cls <= CLASS_TO; cls++) {
+            struct cand cands[CANDS_MAX];
+            int n = class_candidates(family, cls, host, cands);
+            char slot[64];
+            class_name(slot, sizeof slot, family, cls);
+
+            if (n < 2 || !wanted_slot(slot, only, nonly)) {
+                continue;
+            }
+
+            if (cls < CLASS_FROM && class_reach[family][cls] < REACH_MIN) {
+                out("S slot=%s where=none reach=%llu under=%d", slot, (unsigned long long)class_reach[family][cls], REACH_MIN);
+                continue;
+            }
+
+            struct slot_task *t = &tasks[ntasks++];
+            memset(t, 0, sizeof *t);
+            t->kind = TASK_SLOT;
+            snprintf(t->slot, sizeof t->slot, "%s", slot);
+            t->where = "class";
+            t->spec.work = WORK_CLASS;
+            t->spec.lib = ours;
+            t->spec.slot_kind = SLOT_CLASS;
+            t->spec.slot_off = class_offsets[family];
+            t->spec.slot_index = (unsigned)cls;
+            t->spec.family = family;
+            t->spec.cls = cls;
+            t->spec.seed = seed_of(slot);
+            memcpy(t->cands, cands, (size_t)n * sizeof cands[0]);
+            t->ncands = n;
+        }
+    }
+
+    /* Deterministically shuffle class tasks so all cores process a stationary
+     * mix of families and sizes rather than sweeping k=9..23 in lockstep. */
+    uint64_t shuf = seed_of("shuffle-search");
+
+    for (int i = ntasks - 1; i > class_start; i--) {
+        int j = class_start + (int)(next_random(&shuf) % (unsigned)(i - class_start + 1));
+        struct slot_task tmp = tasks[i];
+        tasks[i] = tasks[j];
+        tasks[j] = tmp;
+    }
+
+    run_parallel_phase(ntasks, run_slot_task, tasks, BG_OURS);
 }
 
 static void phase_tune(unsigned host, char **only, int nonly) {
@@ -2957,6 +3495,8 @@ static void phase_tune(unsigned host, char **only, int nonly) {
         }
 
         struct slot_task *t = &tasks[ntasks++];
+        memset(t, 0, sizeof *t);
+        t->kind = TASK_SLOT;
         snprintf(t->slot, sizeof t->slot, "%s", scalars[i].name);
         t->where = where;
         t->spec = s;
@@ -2965,127 +3505,20 @@ static void phase_tune(unsigned host, char **only, int nonly) {
     }
 
     if (ntasks > 0) {
-        run_parallel_phase(ntasks, run_slot_task, tasks, BG_TRACE, &base, 0);
+        run_parallel_phase(ntasks, run_slot_task, tasks, BG_OURS);
     }
 
     (void)host;
 }
 
-static void *kernel_named(const char *name, unsigned host) {
-    char jcc_name[96];
-    snprintf(jcc_name, sizeof jcc_name, "%s_jcc", name);
-
-    if (host & STR_JCC) {
-        for (unsigned i = 0; i < str_nkernels; i++) {
-            const struct str_kernel *k = &str_kernels[i];
-
-            if (!strcmp(k->name, jcc_name) && !(k->needs & ~host)) {
-                return k->copy ? (void *)k->copy : k->fill ? (void *)k->fill : k->cmp ? (void *)k->cmp : (void *)k->chr;
-            }
-        }
-    }
-
-    for (unsigned i = 0; i < str_nkernels; i++) {
-        const struct str_kernel *k = &str_kernels[i];
-
-        if (strcmp(k->name, name) || (k->needs & ~host)) {
-            continue;
-        }
-
-        return k->copy ? (void *)k->copy : k->fill ? (void *)k->fill : k->cmp ? (void *)k->cmp : (void *)k->chr;
-    }
-
-    return 0;
-}
-
-static void phase_grid(unsigned host, char **only, int nonly) {
-    static struct slot_task small_tasks[SLOTS_MAX];
-    static struct slot_task large_tasks[SLOTS_MAX];
-    int nsmall = 0, nlarge = 0;
-
-    /* Interleave families across classes so parallel workers exercise mixed
-     * read/write/compare/search memory traffic simultaneously. Classes >= 20
-     * (>= 1 MiB) run sequentially under realistic mixed cut background load so
-     * 40 parallel 64 MiB streams do not artificially destroy L3 and bias NT. */
-    for (int cls = GRID_FROM; cls <= GRID_TO; cls++) {
-        for (int family = 0; family < 6; family++) {
-            struct cand cands[CANDS_MAX];
-            int n = class_candidates(family, cls, host, cands);
-            char slot[64];
-            class_name(slot, sizeof slot, family, cls);
-
-            if (n < 2 || !wanted_slot(slot, only, nonly)) {
-                continue;
-            }
-
-            struct slot_task *t = (cls >= 20) ? &large_tasks[nlarge++] : &small_tasks[nsmall++];
-            memset(&t->spec, 0, sizeof t->spec);
-            snprintf(t->slot, sizeof t->slot, "%s", slot);
-            t->where = "grid";
-            t->spec.work = WORK_GRID;
-            t->spec.family = family;
-            t->spec.cls = cls;
-            t->spec.seed = seed_of(slot);
-            memcpy(t->cands, cands, (size_t)n * sizeof cands[0]);
-            t->ncands = n;
-        }
-    }
-
-    for (unsigned i = 0; i < sizeof values / sizeof values[0]; i++) {
-        struct cand cands[CANDS_MAX];
-        size_t have = *(const size_t *)((const char *)&str_table + values[i].off);
-        void *fn = value_kernels[i] ? kernel_named(value_kernels[i], host) : 0;
-        int n = 0;
-
-        if (!value_kernels[i] || !wanted_slot(values[i].name, only, nonly)) {
-            continue;
-        }
-
-        if (!fn) {
-            out("S slot=%s where=grid reach=0 focus=0 under=%d", values[i].name, REACH_MIN);
-            continue;
-        }
-
-        for (int k = -1; k < value_counts[i]; k++) {
-            size_t value = k < 0 ? have : value_choices[i][k];
-
-            if (k >= 0 && value == have) {
-                continue;
-            }
-
-            snprintf(value_names[i][n], sizeof value_names[i][n], "%zu", value);
-            cands[n].name = value_names[i][n];
-            cands[n].fn = fn;
-            cands[n].value = value;
-            n++;
-        }
-
-        struct slot_task *t = &small_tasks[nsmall++];
-        memset(&t->spec, 0, sizeof t->spec);
-        snprintf(t->slot, sizeof t->slot, "%s", values[i].name);
-        t->where = "grid";
-        t->spec.work = WORK_GRID;
-        t->spec.family = value_families[i];
-        t->spec.cls = PROBE_CLASS;
-        t->spec.seed = seed_of(values[i].name);
-        t->spec.slot_kind = SLOT_VALUE;
-        t->spec.slot_off = values[i].off;
-        memcpy(t->cands, cands, (size_t)n * sizeof cands[0]);
-        t->ncands = n;
-    }
-
-    run_parallel_phase(nsmall, run_slot_task, small_tasks, BG_GRID, 0, 0);
-
-    if (nlarge > 0) {
-        struct spec bg;
-        memset(&bg, 0, sizeof bg);
-        bg.work = WORK_TRACE;
-        bg.lib = ours;
-        int saved_parallel = use_parallel;
-        use_parallel = 0;
-        run_parallel_phase(nlarge, run_slot_task, large_tasks, BG_TRACE, &bg, 0);
-        use_parallel = saved_parallel;
-    }
+static uint64_t class_digest(const struct spec *s) {
+    struct class_mem cm;
+    uint64_t acc = 0;
+    memset(&cm, 0, sizeof cm);
+    class_mem_reset_colored(&cm, 0);
+    class_run_arm(&cm, s, s->seed, &acc);
+    class_mem_close(&cm);
+    return acc;
 }
 
 static int check_classes_of(const struct str_kernel *k, int *into) {
@@ -3104,7 +3537,7 @@ static int check_classes_of(const struct str_kernel *k, int *into) {
 
 static void phase_validate(unsigned host) {
     struct spec ref;
-    uint64_t digest = 0;
+    uint64_t digest = 0, got_all = 0;
     int bad = 0;
     memset(&ref, 0, sizeof ref);
     ref.work = WORK_TRACE;
@@ -3119,19 +3552,42 @@ static void phase_validate(unsigned host) {
     }
 
     out("V reference=glibc digest=0x%llx", (unsigned long long)digest);
+    struct spec ours_all = ref;
+    ours_all.lib = ours;
+
+    if (!child_value(trace_digest, &ours_all, &got_all) || got_all != digest) {
+        out("V slot=all cand=default WRONG");
+        bad++;
+    }
+
+    const struct segment *seg_mix = segment_of("mix");
+    const struct segment *seg_long = segment_of("str_long");
+    struct spec ref_mix, ref_long;
+    uint64_t d_mix = 0, d_long = 0;
+    init_segment_spec(&ref_mix, seg_mix);
+    ref_mix.lib = reference;
+    init_segment_spec(&ref_long, seg_long);
+    ref_long.lib = reference;
+
+    if (!child_value(trace_digest, &ref_mix, &d_mix) || !child_value(trace_digest, &ref_long, &d_long)) {
+        out("V reference=mix/str_long FAILED");
+        exit(1);
+    }
 
     for (unsigned i = 0; i < sizeof scalars / sizeof scalars[0]; i++) {
         struct cand cands[CANDS_MAX];
         int n = scalar_candidates(scalars[i].off, host, cands);
+        const struct spec *tref = (i < CORE_SCALARS) ? &ref_mix : &ref_long;
+        uint64_t want = (i < CORE_SCALARS) ? d_mix : d_long;
 
         for (int k = 0; k < n; k++) {
-            struct spec s = ref;
+            struct spec s = *tref;
             uint64_t got = 0;
             s.lib = ours;
             s.slot_kind = SLOT_SCALAR;
             s.slot_off = scalars[i].off;
             s.fn = cands[k].fn;
-            int ok = child_value(trace_digest, &s, &got) && got == digest;
+            int ok = child_value(trace_digest, &s, &got) && got == want;
             bad += !ok;
 
             if (!ok || verbose) {
@@ -3141,26 +3597,32 @@ static void phase_validate(unsigned host) {
     }
 
     for (int family = 0; family < 6; family++) {
-        for (int cls = 0; cls < GRID_FROM; cls++) {
+        for (int cls = 0; cls <= CLASS_TO; cls++) {
             struct cand cands[CANDS_MAX];
             int n = class_candidates(family, cls, host, cands);
+
+            if (!n || (cls < CLASS_FROM && class_reach[family][cls] < REACH_MIN)) {
+                continue;
+            }
+
             char slot[64];
             class_name(slot, sizeof slot, family, cls);
+            struct spec cref, cours;
+            memset(&cref, 0, sizeof cref);
+            cref.work = WORK_CLASS;
+            cref.lib = reference;
+            cref.family = family;
+            cref.cls = cls;
+            cref.seed = seed_of(slot);
+            cref.bytes = ((size_t)2 << cls) > (1u << 20) ? ((size_t)2 << cls) : (1u << 20);
+            cours = cref;
+            cours.lib = ours;
+            uint64_t want = 0, got = 0;
+            int ok = child_value(class_digest, &cref, &want) && child_value(class_digest, &cours, &got) && got == want;
+            bad += !ok;
 
-            for (int k = 0; k < n; k++) {
-                struct spec s = ref;
-                uint64_t got = 0;
-                s.lib = ours;
-                s.slot_kind = SLOT_CLASS;
-                s.slot_off = class_offsets[family];
-                s.slot_index = (unsigned)cls;
-                s.fn = cands[k].fn;
-                int ok = child_value(trace_digest, &s, &got) && got == digest;
-                bad += !ok;
-
-                if (!ok || verbose) {
-                    out("V slot=%s cand=%s %s", slot, cands[k].name, ok ? "ok" : "WRONG");
-                }
+            if (!ok || verbose) {
+                out("V class=%s %s", slot, ok ? "ok" : "WRONG");
             }
         }
     }
@@ -3168,7 +3630,7 @@ static void phase_validate(unsigned host) {
     for (unsigned i = 0; i < str_nkernels; i++) {
         const struct str_kernel *k = &str_kernels[i];
         uint64_t rng = seed_of(k->name);
-        int classes[GRID_TO + 4];
+        int classes[CLASS_TO + 4];
         int n = check_classes_of(k, classes);
         void *fn = k->copy ? (void *)k->copy : k->fill ? (void *)k->fill : k->cmp ? (void *)k->cmp : (void *)k->chr;
 
@@ -3193,52 +3655,99 @@ static void phase_validate(unsigned host) {
     }
 }
 
-/* ---- acceptance (ours vs glibc, net of real noop stand, under full A/B load) ---- */
+/* ---- acceptance (unified geomean over mix + str_long + classes, all cores running the same mix) ---- */
+
+struct accept_result {
+    double log_ratio;
+    double se;
+    double net;
+    double ours_ns;
+    double glibc_ns;
+    double stand_ns;
+    int runs;
+    int valid;
+};
 
 struct accept_task {
-    const char *name;
+    char name[64];
+    int group; /* -2=mix, -1=str_long, 0..5=family */
+    double weight;
     struct spec a, b, stand;
+    struct accept_result *out_res;
 };
 
 static void run_accept_one(void *ctx, int idx) {
     struct accept_task *t = &((struct accept_task *)ctx)[idx];
     struct busy before;
     struct trace_mem tm;
+    struct class_mem cm;
     double x[BLOCKS_MAX];
     uint64_t rng = seed_of("accept") ^ seed_of(t->name);
     uint64_t stand_ns = 0, ours_ns = 0, other_ns = 0;
     int blocks = 0, look = 0, stands = 0;
+    int is_class = (t->a.work == WORK_CLASS);
     memset(&tm, 0, sizeof tm);
+    memset(&cm, 0, sizeof cm);
     busy_read(&before);
-    trace_mem_reset_colored(&tm, t->a.big, &rng);
-    trace_run_arm(&tm, &t->b, 0);
-    trace_run_arm(&tm, &t->a, 0);
+
+    if (is_class) {
+        class_mem_reset_colored(&cm, &rng);
+        class_run_arm(&cm, &t->b, t->a.seed ^ 0x123456789abcdef0ull, 0);
+        class_run_arm(&cm, &t->a, t->a.seed ^ 0x0fedcba987654321ull, 0);
+    } else {
+        trace_mem_reset_colored(&tm, t->a.big, &rng);
+        trace_run_arm(&tm, &t->b, 0);
+        trace_run_arm(&tm, &t->a, 0);
+    }
+
     int retries = 0;
-    int epoch = t->a.big ? 3 : 5;
+    int epoch = is_class ? 8 : 5;
     int epoch_at = 0;
+    double last_m = 0, last_se = 0, last_net = 0, last_mine = 0, last_theirs = 0, last_empty = 0;
+    double alpha = ALPHA / LOOK_COUNT;
+    double z = normal_z(alpha);
 
     while (blocks < BLOCKS_MAX) {
         if (blocks > epoch_at && (blocks % epoch) == 0) {
-            trace_mem_reset_colored(&tm, t->a.big, &rng);
-            trace_run_arm(&tm, &t->b, 1);
-            trace_run_arm(&tm, &t->a, 1);
+            if (is_class) {
+                struct spec wa = t->a, wb = t->b;
+                wa.bytes = 4u << 20;
+                wb.bytes = 4u << 20;
+                class_mem_reset_colored(&cm, &rng);
+                class_run_arm(&cm, &wb, t->a.seed ^ (uint64_t)blocks, 0);
+                class_run_arm(&cm, &wa, t->a.seed ^ (uint64_t)blocks, 0);
+            } else {
+                trace_mem_reset_colored(&tm, t->a.big, &rng);
+                trace_run_arm(&tm, &t->b, 1);
+                trace_run_arm(&tm, &t->a, 1);
+            }
+
             epoch_at = blocks;
         }
 
         int first = (int)(next_random(&rng) & 1);
         int stand_after = (int)(next_random(&rng) & 1);
         double r = 0;
+        uint64_t bseed = t->a.seed + (uint64_t)(blocks + 1) * 0x9e3779b97f4a7c15ull;
         uint64_t b_ours = 0, b_other = 0, b_stand = 0;
         uint64_t m0 = mono_ns(), c0 = now_ns();
 
-        if (!stand_after) {
+        if (!is_class && !stand_after) {
             b_stand = trace_run_arm(&tm, &t->stand, 0);
         }
 
         for (int pair = 0; pair < 2; pair++) {
             int left = pair ? !first : first;
-            uint64_t one = trace_run_arm(&tm, left ? &t->a : &t->b, 0);
-            uint64_t two = trace_run_arm(&tm, left ? &t->b : &t->a, 0);
+            uint64_t one, two;
+
+            if (is_class) {
+                one = class_run_arm(&cm, left ? &t->a : &t->b, bseed, 0);
+                two = class_run_arm(&cm, left ? &t->b : &t->a, bseed, 0);
+            } else {
+                one = trace_run_arm(&tm, left ? &t->a : &t->b, 0);
+                two = trace_run_arm(&tm, left ? &t->b : &t->a, 0);
+            }
+
             uint64_t took_ours = left ? one : two;
             uint64_t took_other = left ? two : one;
             b_ours += took_ours;
@@ -3246,7 +3755,7 @@ static void run_accept_one(void *ctx, int idx) {
             r += log((double)took_ours / (double)took_other) * 0.5;
         }
 
-        if (stand_after) {
+        if (!is_class && stand_after) {
             b_stand = trace_run_arm(&tm, &t->stand, 0);
         }
 
@@ -3265,104 +3774,255 @@ static void run_accept_one(void *ctx, int idx) {
             continue;
         }
 
-        double alpha = ALPHA / LOOK_COUNT;
         double w[BLOCKS_MAX];
         winsorize(x, blocks, w);
         double m = mean_of(w, blocks);
         double se = se_of(w, blocks, m);
         double faster = signflip(x, blocks, 1);
         double slower = signflip(x, blocks, -1);
-        int can_stop = (look + 1 == LOOK_COUNT) || (blocks == LOOKS[0] ? se < 0.005 : blocks == LOOKS[1] ? (se < 0.008 || fabs(m) > 6.0 * se) : 1);
+        int is_last = (look + 1 == LOOK_COUNT);
+        int can_stop = is_last || (blocks == LOOKS[0] ? (se < 0.005 || fabs(m) > 6.0 * se) : blocks == LOOKS[1] ? (se < 0.008 || fabs(m) > 6.0 * se) : 1);
         int decided = can_stop && (faster < alpha || slower < alpha);
+        int equiv = (!is_last && blocks >= LOOKS[1] && (fabs(m) + z * se < log(1.0 + RES_BAND)));
         const char *verdict = decided ? (faster < alpha ? "ours_faster" : "ours_slower") : "-";
         double runs = (double)(blocks * 2);
-        double mine = (double)ours_ns / runs, theirs = (double)other_ns / runs, empty = (double)stand_ns / (double)stands;
+        double mine = (double)ours_ns / runs, theirs = (double)other_ns / runs;
+        double empty = is_class ? 0.0 : (double)stand_ns / (double)stands;
         double denom = theirs - empty;
-        double net = denom > 1.0 ? (exp(m) - 1.0) * theirs / denom : 0;
+        double net = is_class ? (exp(m) - 1.0) : (denom > 1.0 ? (exp(m) - 1.0) * theirs / denom : 0.0);
+        last_m = m;
+        last_se = se;
+        last_net = net;
+        last_mine = mine;
+        last_theirs = theirs;
+        last_empty = empty;
         out("A what=%s runs=%d ratio_ppm=%ld se_ppm=%ld net_ppm=%ld p_faster_ppm=%ld p_slower_ppm=%ld alpha_ppm=%ld ours_ns=%llu glibc_ns=%llu stand_ns=%llu verdict=%s",
             t->name, blocks * 2, ppm(m), ppm(se), ppm(net), ppm(faster), ppm(slower), ppm(alpha), (unsigned long long)mine,
             (unsigned long long)theirs, (unsigned long long)empty, verdict);
         look++;
 
-        if (decided) {
+        if (decided || equiv) {
             break;
         }
     }
 
-    trace_mem_close(&tm);
+    if (t->out_res) {
+        t->out_res->log_ratio = last_m;
+        t->out_res->se = last_se;
+        t->out_res->net = last_net;
+        t->out_res->ours_ns = last_mine;
+        t->out_res->glibc_ns = last_theirs;
+        t->out_res->stand_ns = last_empty;
+        t->out_res->runs = blocks * 2;
+        t->out_res->valid = 1;
+    }
+
+    if (is_class) {
+        class_mem_close(&cm);
+    } else {
+        trace_mem_close(&tm);
+    }
+
     busy_report(t->name, &before);
 }
 
-static void accept_segment_mode(const char *name, const struct segment *seg, int bg_mix, int diverse, int cold) {
+static void accept_segment_mode(const char *name, const struct segment *seg, int diverse, int cold) {
     struct accept_task task;
     memset(&task, 0, sizeof task);
-    task.name = name;
-    task.a.work = WORK_TRACE;
-    task.a.lib = ours;
+    snprintf(task.name, sizeof task.name, "%s", name);
+    init_segment_spec(&task.a, seg);
     task.a.diverse = diverse;
     task.a.cold = cold;
-
-    if (seg) {
-        task.a.first = seg->first;
-        task.a.count = seg->count;
-        task.a.passes = seg->passes;
-        task.a.big = (seg->flags & SEG_BIG) != 0;
-    }
-
     task.b = task.a;
     task.b.lib = reference;
     task.stand = task.a;
     task.stand.work = WORK_STAND;
-    struct spec bg_a, bg_b;
-    memset(&bg_a, 0, sizeof bg_a);
-    bg_a.work = WORK_TRACE;
-    bg_a.lib = ours;
-    bg_b = bg_a;
-    bg_b.lib = reference;
     int saved_parallel = use_parallel;
     use_parallel = 0;
-    run_parallel_phase(1, run_accept_one, &task, BG_ACCEPT, bg_mix ? &bg_a : &task.a, bg_mix ? &bg_b : &task.b);
+    run_parallel_phase(1, run_accept_one, &task, BG_ACCEPT);
     use_parallel = saved_parallel;
 }
 
-static void accept_segment(const char *name, const struct segment *seg, int bg_mix) {
-    accept_segment_mode(name, seg, bg_mix, 0, 0);
+static void accept_segment(const char *name, const struct segment *seg) {
+    accept_segment_mode(name, seg, 0, 0);
 }
 
 static void phase_accept_cold(void) {
-    accept_segment_mode("cut.diverse", 0, 0, 1, 0);
-    accept_segment_mode("cut.cold", 0, 0, 1, 1);
+    accept_segment_mode("cut.diverse", 0, 1, 0);
+    accept_segment_mode("cut.cold", 0, 1, 1);
     const struct segment *real = segment_of("real");
 
     if (real) {
-        accept_segment_mode("real.cold", real, 0, 1, 1);
+        accept_segment_mode("real.cold", real, 1, 1);
     }
 
     const struct segment *emu = segment_of("emu");
 
     if (emu) {
-        accept_segment_mode("emu.cold", emu, 0, 1, 1);
+        accept_segment_mode("emu.cold", emu, 1, 1);
     }
 }
 
-static void phase_accept(void) {
-    accept_segment("cut", 0, 0);
-    const struct segment *full = segment_of("full");
-
-    if (full) {
-        accept_segment("full", full, 0);
+static void emit_geomean_line(const char *what, double w_sum, double log_raw, double log_net, double var_se) {
+    if (w_sum <= 0.0) {
+        return;
     }
 
+    double m = log_raw / w_sum;
+    double net = exp(log_net / w_sum) - 1.0;
+    double se = sqrt(var_se) / w_sum;
+    const char *verdict = (net < -2.0 * se) ? "ours_faster" : (net > 2.0 * se ? "ours_slower" : "-");
+    out("A what=%s runs=0 ratio_ppm=%ld se_ppm=%ld net_ppm=%ld p_faster_ppm=0 p_slower_ppm=0 alpha_ppm=10000 ours_ns=0 glibc_ns=0 stand_ns=0 verdict=%s",
+        what, ppm(m), ppm(se), ppm(net), verdict);
+}
+
+static void phase_accept(unsigned host) {
+    static const double fam_weights[6] = {0.20, 0.03, 0.03, 0.10, 0.05, 0.04};
+    static struct accept_task tasks[SLOTS_MAX];
+    int ntasks = 0;
+    size_t res_bytes = (size_t)SLOTS_MAX * sizeof(struct accept_result);
+    size_t res_map = (res_bytes + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
+    struct accept_result *results = mmap(0, res_map, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+
+    if (results == MAP_FAILED) {
+        die("mmap accept_results");
+    }
+
+    memset(results, 0, res_map);
+    const struct segment *seg_mix = segment_of("mix");
+    const struct segment *seg_long = segment_of("str_long");
+
+    /* 1. Core mix (50%) and tail str_long (5%). */
+    if (seg_mix) {
+        struct accept_task *t = &tasks[ntasks];
+        memset(t, 0, sizeof *t);
+        snprintf(t->name, sizeof t->name, "mix");
+        t->group = -2;
+        t->weight = 0.50;
+        init_segment_spec(&t->a, seg_mix);
+        t->b = t->a;
+        t->b.lib = reference;
+        t->stand = t->a;
+        t->stand.work = WORK_STAND;
+        t->out_res = &results[ntasks];
+        ntasks++;
+    }
+
+    if (seg_long) {
+        struct accept_task *t = &tasks[ntasks];
+        memset(t, 0, sizeof *t);
+        snprintf(t->name, sizeof t->name, "str_long");
+        t->group = -1;
+        t->weight = 0.05;
+        init_segment_spec(&t->a, seg_long);
+        t->b = t->a;
+        t->b.lib = reference;
+        t->stand = t->a;
+        t->stand.work = WORK_STAND;
+        t->out_res = &results[ntasks];
+        ntasks++;
+    }
+
+    /* 2. All reachable classes (45% split across the 6 families). */
+    for (int family = 0; family < 6; family++) {
+        int active_cls[CLASS_TO + 1], nact = 0;
+
+        for (int cls = 0; cls <= CLASS_TO; cls++) {
+            struct cand cands[CANDS_MAX];
+
+            if (!class_candidates(family, cls, host, cands)) {
+                continue;
+            }
+
+            if (cls < CLASS_FROM && class_reach[family][cls] < REACH_MIN) {
+                continue;
+            }
+
+            active_cls[nact++] = cls;
+        }
+
+        if (!nact) {
+            continue;
+        }
+
+        double w_each = fam_weights[family] / (double)nact;
+
+        for (int k = 0; k < nact; k++) {
+            int cls = active_cls[k];
+            struct accept_task *t = &tasks[ntasks];
+            memset(t, 0, sizeof *t);
+            class_name(t->name, sizeof t->name, family, cls);
+            t->group = family;
+            t->weight = w_each;
+            t->a.work = WORK_CLASS;
+            t->a.lib = ours;
+            t->a.family = family;
+            t->a.cls = cls;
+            t->a.seed = seed_of(t->name);
+            t->b = t->a;
+            t->b.lib = reference;
+            t->out_res = &results[ntasks];
+            ntasks++;
+        }
+    }
+
+    /* Shuffle task order so all physical cores run a stationary mix of mix, str_long, and classes. */
+    uint64_t shuf = seed_of("shuffle-accept");
+
+    for (int i = ntasks - 1; i > 0; i--) {
+        int j = (int)(next_random(&shuf) % (unsigned)(i + 1));
+        struct accept_task tmp = tasks[i];
+        tasks[i] = tasks[j];
+        tasks[j] = tmp;
+    }
+
+    run_parallel_phase(ntasks, run_accept_one, tasks, BG_ACCEPT);
+
+    /* Aggregate per-family geomeans and headline weighted geomean. */
+    double fam_w[6] = {0}, fam_raw[6] = {0}, fam_net[6] = {0}, fam_var[6] = {0};
+    double tot_w = 0, tot_raw = 0, tot_net = 0, tot_var = 0;
+
+    for (int i = 0; i < ntasks; i++) {
+        const struct accept_result *r = tasks[i].out_res;
+
+        if (!r || !r->valid) {
+            continue;
+        }
+
+        double w = tasks[i].weight;
+        double ln_net = log(1.0 + r->net > 1e-6 ? 1.0 + r->net : 1e-6);
+        tot_w += w;
+        tot_raw += w * r->log_ratio;
+        tot_net += w * ln_net;
+        tot_var += w * w * r->se * r->se;
+
+        if (tasks[i].group >= 0 && tasks[i].group < 6) {
+            int f = tasks[i].group;
+            fam_w[f] += w;
+            fam_raw[f] += w * r->log_ratio;
+            fam_net[f] += w * ln_net;
+            fam_var[f] += w * w * r->se * r->se;
+        }
+    }
+
+    for (int f = 0; f < 6; f++) {
+        emit_geomean_line(family_names[f], fam_w[f], fam_raw[f], fam_net[f], fam_var[f]);
+    }
+
+    emit_geomean_line("geomean", tot_w, tot_raw, tot_net, tot_var);
+    munmap(results, res_map);
+
+    /* External sanity checks (not optimized directly): full real-program trace & full emu. */
     const struct segment *real = segment_of("real");
 
     if (real) {
-        accept_segment("real", real, 0);
+        accept_segment("real", real);
     }
 
     const struct segment *emu = segment_of("emu");
 
     if (emu) {
-        accept_segment("emu", emu, 0);
+        accept_segment("emu", emu);
     }
 }
 
@@ -3378,7 +4038,7 @@ static void phase_accept_prims(char **only, int nonly) {
         const struct segment *seg = segment_of(segname);
 
         if (seg) {
-            accept_segment(segname, seg, 1);
+            accept_segment(segname, seg);
         }
     }
 }
@@ -3395,7 +4055,7 @@ static void phase_accept_derived(char **only, int nonly) {
         const struct segment *seg = segment_of(segname);
 
         if (seg) {
-            accept_segment(segname, seg, 1);
+            accept_segment(segname, seg);
         }
     }
 }
@@ -3652,29 +4312,24 @@ static void run_diag_one(void *ctx, int idx) {
 static void diagnose_segment(const char *name, const struct segment *seg) {
     struct accept_task task;
     memset(&task, 0, sizeof task);
-    task.name = name;
-    task.a.work = WORK_TRACE;
-    task.a.lib = ours;
-
-    if (seg) {
-        task.a.first = seg->first;
-        task.a.count = seg->count;
-        task.a.passes = seg->passes;
-        task.a.big = (seg->flags & SEG_BIG) != 0;
-    }
-
+    snprintf(task.name, sizeof task.name, "%s", name);
+    init_segment_spec(&task.a, seg);
     task.b = task.a;
     task.b.lib = reference;
     int saved_parallel = use_parallel;
     use_parallel = 0;
-    run_parallel_phase(1, run_diag_one, &task, BG_ACCEPT, &task.a, &task.b);
+    run_parallel_phase(1, run_diag_one, &task, BG_ACCEPT);
     use_parallel = saved_parallel;
 }
 
 static void phase_diagnose(void) {
+    const struct segment *mix = segment_of("mix");
     const struct segment *real = segment_of("real");
     const struct segment *emu = segment_of("emu");
-    const struct segment *full = segment_of("full");
+
+    if (mix) {
+        diagnose_segment("mix", mix);
+    }
 
     if (real) {
         diagnose_segment("real", real);
@@ -3683,25 +4338,21 @@ static void phase_diagnose(void) {
     if (emu) {
         diagnose_segment("emu", emu);
     }
-
-    if (full) {
-        diagnose_segment("full", full);
-    }
 }
 
 static void phase_aa(void) {
     struct slot_task task;
     memset(&task, 0, sizeof task);
+    task.kind = TASK_SLOT;
     snprintf(task.slot, sizeof task.slot, "aa");
-    task.where = "trace";
-    task.spec.work = WORK_TRACE;
-    task.spec.lib = ours;
+    task.where = "mix";
+    init_segment_spec(&task.spec, segment_of("mix"));
     task.cands[0].name = "ours.a";
     task.cands[1].name = "ours.b";
     task.ncands = 2;
     int saved_parallel = use_parallel;
     use_parallel = 0;
-    run_parallel_phase(1, run_slot_task, &task, BG_TRACE, &task.spec, 0);
+    run_parallel_phase(1, run_slot_task, &task, BG_OURS);
     use_parallel = saved_parallel;
 }
 
@@ -3709,13 +4360,11 @@ static void run_probe_one(void *ctx, int idx) {
     int times = *(const int *)ctx;
     struct spec s, stand;
     struct trace_mem tm;
-    memset(&s, 0, sizeof s);
     memset(&tm, 0, sizeof tm);
-    s.work = WORK_TRACE;
-    s.lib = ours;
+    init_segment_spec(&s, segment_of("mix"));
     stand = s;
     stand.work = WORK_STAND;
-    trace_mem_reset(&tm, 0);
+    trace_mem_reset(&tm, s.big);
     trace_run_arm(&tm, &s, 1);
 
     for (int i = 0; i < times; i++) {
@@ -3727,13 +4376,9 @@ static void run_probe_one(void *ctx, int idx) {
 }
 
 static void phase_probe(int times) {
-    struct spec bg;
-    memset(&bg, 0, sizeof bg);
-    bg.work = WORK_TRACE;
-    bg.lib = ours;
     int saved_parallel = use_parallel;
     use_parallel = 0;
-    run_parallel_phase(1, run_probe_one, &times, BG_TRACE, &bg, 0);
+    run_parallel_phase(1, run_probe_one, &times, BG_OURS);
     use_parallel = saved_parallel;
 }
 
@@ -3743,6 +4388,7 @@ static uint64_t reach_in(struct spec *s, const struct segment *seg) {
     if (seg) {
         s->first = seg->first;
         s->count = seg->count;
+        s->big = (seg->flags & SEG_BIG) != 0;
     }
 
     return child_value(reach, s, &got) ? got : 0;
@@ -3751,22 +4397,31 @@ static uint64_t reach_in(struct spec *s, const struct segment *seg) {
 static uint64_t scalar_reach_of(unsigned off, const struct segment *seg) {
     struct spec s;
     memset(&s, 0, sizeof s);
+    s.work = WORK_TRACE;
     s.slot_kind = SLOT_SCALAR;
     s.slot_off = off;
     return reach_in(&s, seg);
 }
 
-static uint64_t reach_of(int family, int cls, const struct segment *seg) {
+static uint64_t class_reach_of(int family, int cls) {
     struct spec s;
+    uint64_t got = 0;
     memset(&s, 0, sizeof s);
+    s.work = WORK_CLASS;
     s.slot_kind = SLOT_CLASS;
     s.slot_off = class_offsets[family];
     s.slot_index = (unsigned)cls;
-    return reach_in(&s, seg);
+    s.family = family;
+    s.cls = cls;
+    s.seed = seed_of("reach") ^ ((uint64_t)family << 8) ^ (uint64_t)cls;
+    s.bytes = 1u << 20;
+    return child_value(reach, &s, &got) ? got : 0;
 }
 
 static void phase_list(unsigned host) {
     char text[2048];
+    const struct segment *seg_mix = segment_of("mix");
+    const struct segment *seg_long = segment_of("str_long");
 
     for (unsigned i = 0; i < sizeof scalars / sizeof scalars[0]; i++) {
         struct cand cands[CANDS_MAX];
@@ -3777,15 +4432,15 @@ static void phase_list(unsigned host) {
             at += (size_t)snprintf(text + at, sizeof text - at, k ? ",%s" : "%s", cands[k].name);
         }
 
-        const struct segment *seg = segment_of(scalars[i].name);
-        scalar_reach[i] = scalar_reach_of(scalars[i].off, 0);
-        scalar_focus[i] = seg ? scalar_reach_of(scalars[i].off, seg) : 0;
-        out("C slot=%s where=trace cands=%s reach=%llu focus=%llu of=%u", scalars[i].name, n ? text : "-", (unsigned long long)scalar_reach[i],
-            (unsigned long long)scalar_focus[i], seg ? seg->count : 0);
+        const struct segment *seg = (i < CORE_SCALARS) ? seg_mix : seg_long;
+        const char *where = (i < CORE_SCALARS) ? "mix" : "str_long";
+        scalar_reach[i] = scalar_reach_of(scalars[i].off, seg);
+        out("C slot=%s where=%s cands=%s reach=%llu of=%u", scalars[i].name, where, n ? text : "-", (unsigned long long)scalar_reach[i],
+            seg ? seg->count : 0);
     }
 
     for (int family = 0; family < 6; family++) {
-        for (int cls = 0; cls <= GRID_TO; cls++) {
+        for (int cls = 0; cls <= CLASS_TO; cls++) {
             struct cand cands[CANDS_MAX];
             int n = class_candidates(family, cls, host, cands);
             char slot[64];
@@ -3800,14 +4455,12 @@ static void phase_list(unsigned host) {
                 at += (size_t)snprintf(text + at, sizeof text - at, k ? ",%s" : "%s", cands[k].name);
             }
 
-            if (cls < GRID_FROM) {
-                const struct segment *seg = segment_of(slot);
-                trace_reach[family][cls] = reach_of(family, cls, 0);
-                focus_reach[family][cls] = seg ? reach_of(family, cls, seg) : 0;
-                out("C slot=%s where=trace cands=%s reach=%llu focus=%llu of=%u", slot, text, (unsigned long long)trace_reach[family][cls],
-                    (unsigned long long)focus_reach[family][cls], seg ? seg->count : 0);
+            if (cls < CLASS_FROM) {
+                class_reach[family][cls] = class_reach_of(family, cls);
+                out("C slot=%s where=class cands=%s reach=%llu", slot, text, (unsigned long long)class_reach[family][cls]);
             } else {
-                out("C slot=%s where=grid cands=%s", slot, text);
+                class_reach[family][cls] = REACH_MIN;
+                out("C slot=%s where=class cands=%s", slot, text);
             }
         }
     }
@@ -3822,7 +4475,7 @@ static void phase_list(unsigned host) {
             }
         }
 
-        out("C slot=%s where=%s cands=%s", values[i].name, value_kernels[i] ? "grid" : "trace", text);
+        out("C slot=%s where=str_long cands=%s", values[i].name, text);
     }
 }
 
@@ -3863,16 +4516,29 @@ static void report_host(void) {
     unsigned hfacts = str_host_of(&cp);
     int nsmt = count_smt_cpus();
     int total_loaders = (phys_count - 1) + nsmt;
-    out("H facts=0x%x config=%s cpu=%d phys=%d smt=%d loaders=%d parallel=%d calls=%zu iters=%d grid_bytes=%d blocks=%zu block_calls=%zu",
-        hfacts, config->name, measured_cpu, phys_count, nsmt, total_loaders, use_parallel, wl.calls, TRACE_ITERS, GRID_BYTES, wl.nsegs,
+    out("H facts=0x%x config=%s cpu=%d phys=%d smt=%d loaders=%d parallel=%d calls=%zu iters=%d class_bytes=%d blocks=%zu block_calls=%zu",
+        hfacts, config->name, measured_cpu, phys_count, nsmt, total_loaders, use_parallel, wl.calls, TRACE_ITERS, CLASS_BYTES, wl.nsegs,
         wl.records - wl.calls);
     char gov[64], mhz[64], cpu_list[1024];
     out("F key=started value=%lld", (long long)time(0));
+    out("F key=vendor value=0x%08x:0x%08x:0x%08x", cp.vendor_ebx, cp.vendor_edx, cp.vendor_ecx);
+    out("F key=eax1 value=0x%08x", cp.eax1);
+    out("F key=ecx1 value=0x%08x", cp.ecx1);
+    out("F key=ebx7 value=0x%08x", cp.ebx7);
+    out("F key=ecx7 value=0x%08x", cp.ecx7);
+    out("F key=edx7 value=0x%08x", cp.edx7);
+    out("F key=eax7_1 value=0x%08x", cp.eax7_1);
+    out("F key=ecx81 value=0x%08x", cp.ecx81);
+    out("F key=eax821 value=0x%08x", cp.eax821);
     out("F key=l1d_kb value=%u", cp.l1d_kb);
     out("F key=l2_kb value=%u", cp.l2_kb);
     out("F key=l3_kb value=%ld", cp.l3_kb ? (long)cp.l3_kb : l3_size_kb(measured_cpu));
+    out("F key=l3_sharing value=%u", cp.l3_sharing);
+    out("F key=cache_flags value=0x%x", cp.cache_flags);
     out("F key=fsrm value=%u", (hfacts & STR_FSRM) ? 1u : 0u);
     out("F key=fsrs value=%u", (hfacts & STR_FSRS) ? 1u : 0u);
+    out("F key=fzrm value=%u", (hfacts & STR_FZRM) ? 1u : 0u);
+    out("F key=l3_incl value=%u", (hfacts & STR_L3_INCL) ? 1u : 0u);
     char path[128];
     snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_governor", measured_cpu);
 
@@ -3996,21 +4662,11 @@ static void init_preset(unsigned host) {
 
         if (tier >= 2) {
             overlay_cand_scalars(&t, "avx2", host);
-            set_family_range(&t, 0, 6, 6, kernel_by_name("copy_no_128_avx2", host));
-            set_family_range(&t, 0, 7, 7, kernel_by_name("copy_no_256_avx2", host));
-            set_family_range(&t, 0, 8, 8, kernel_by_name("copy_no_512_avx2", host));
             set_family_range(&t, 0, 9, 21, kernel_by_name("copy_no_loop_avx2", host));
             set_family_range(&t, 0, 22, 63, kernel_by_name("copy_no_nt_avx2", host));
-            set_family_range(&t, 1, 6, 6, kernel_by_name("copy_of_128_avx2", host));
-            set_family_range(&t, 1, 7, 7, kernel_by_name("copy_of_256_avx2", host));
-            set_family_range(&t, 1, 8, 8, kernel_by_name("copy_of_512_avx2", host));
             set_family_range(&t, 1, 9, 63, kernel_by_name("copy_of_loop_avx2", host));
-            set_family_range(&t, 2, 6, 6, kernel_by_name("copy_ob_128_avx2", host));
-            set_family_range(&t, 2, 7, 7, kernel_by_name("copy_ob_256_avx2", host));
-            set_family_range(&t, 2, 8, 8, kernel_by_name("copy_ob_512_avx2", host));
             set_family_range(&t, 2, 9, 63, kernel_by_name("copy_ob_loop_avx2", host));
-            set_family_range(&t, 3, 7, 7, kernel_by_name("fill_256_avx2", host));
-            set_family_range(&t, 3, 8, 22, kernel_by_name("fill_loop_avx2", host));
+            set_family_range(&t, 3, 9, 22, kernel_by_name("fill_loop_avx2", host));
             set_family_range(&t, 3, 23, 63, kernel_by_name("fill_nt_avx2", host));
             set_family_range(&t, 4, 7, 63, kernel_by_name("cmp_loop_avx2", host));
             set_family_range(&t, 5, 4, 63, kernel_by_name("chr_loop_avx2", host));
@@ -4022,7 +4678,7 @@ static void init_preset(unsigned host) {
             set_family_range(&t, 0, 22, 63, kernel_by_name("copy_no_nt_evex", host));
             set_family_range(&t, 1, 9, 63, kernel_by_name("copy_of_loop_evex", host));
             set_family_range(&t, 2, 9, 63, kernel_by_name("copy_ob_loop_evex", host));
-            set_family_range(&t, 3, 8, 22, kernel_by_name("fill_loop_evex", host));
+            set_family_range(&t, 3, 9, 22, kernel_by_name("fill_loop_evex", host));
             set_family_range(&t, 3, 23, 63, kernel_by_name("fill_nt_evex", host));
             set_family_range(&t, 4, 7, 63, kernel_by_name("cmp_loop_evex", host));
             set_family_range(&t, 5, 4, 63, kernel_by_name("chr_loop_evex", host));
@@ -4030,21 +4686,11 @@ static void init_preset(unsigned host) {
 
         if (tier >= 4) {
             overlay_cand_scalars(&t, "evex512", host);
-            set_family_range(&t, 0, 6, 6, kernel_by_name("copy_no_128_evex512", host));
-            set_family_range(&t, 0, 7, 7, kernel_by_name("copy_no_256_evex512", host));
-            set_family_range(&t, 0, 8, 8, kernel_by_name("copy_no_512_evex512", host));
             set_family_range(&t, 0, 9, 21, kernel_by_name("copy_no_loop_evex512", host));
             set_family_range(&t, 0, 22, 63, kernel_by_name("copy_no_nt_evex512", host));
-            set_family_range(&t, 1, 6, 6, kernel_by_name("copy_of_128_evex512", host));
-            set_family_range(&t, 1, 7, 7, kernel_by_name("copy_of_256_evex512", host));
-            set_family_range(&t, 1, 8, 8, kernel_by_name("copy_of_512_evex512", host));
             set_family_range(&t, 1, 9, 63, kernel_by_name("copy_of_loop_evex512", host));
-            set_family_range(&t, 2, 6, 6, kernel_by_name("copy_ob_128_evex512", host));
-            set_family_range(&t, 2, 7, 7, kernel_by_name("copy_ob_256_evex512", host));
-            set_family_range(&t, 2, 8, 8, kernel_by_name("copy_ob_512_evex512", host));
             set_family_range(&t, 2, 9, 63, kernel_by_name("copy_ob_loop_evex512", host));
-            set_family_range(&t, 3, 7, 7, kernel_by_name("fill_256_evex512", host));
-            set_family_range(&t, 3, 8, 22, kernel_by_name("fill_loop_evex512", host));
+            set_family_range(&t, 3, 9, 22, kernel_by_name("fill_loop_evex512", host));
             set_family_range(&t, 3, 23, 63, kernel_by_name("fill_nt_evex512", host));
             set_family_range(&t, 4, 7, 63, kernel_by_name("cmp_loop_evex512", host));
             set_family_range(&t, 5, 4, 63, kernel_by_name("chr_loop_evex512", host));
@@ -4116,7 +4762,7 @@ int main(int argc, char **argv) {
     const char *path = "workload.bin";
     char *only[64];
     int nonly = 0;
-    int do_list = 0, do_validate = 0, do_trace = 0, do_grid = 0, do_accept = 0, do_accept_prims = 0, do_accept_derived = 0, do_accept_cold = 0,
+    int do_list = 0, do_validate = 0, do_trace = 0, do_accept = 0, do_accept_prims = 0, do_accept_derived = 0, do_accept_cold = 0,
         do_diagnose = 0, do_aa = 0, do_tune = 0, probe = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -4151,10 +4797,8 @@ int main(int argc, char **argv) {
             do_list = 1;
         } else if (!strcmp(arg, "--validate")) {
             do_validate = 1;
-        } else if (!strcmp(arg, "--trace")) {
+        } else if (!strcmp(arg, "--trace") || !strcmp(arg, "--search")) {
             do_trace = 1;
-        } else if (!strcmp(arg, "--grid")) {
-            do_grid = 1;
         } else if (!strcmp(arg, "--accept")) {
             do_accept = 1;
         } else if (!strcmp(arg, "--accept-prims")) {
@@ -4196,16 +4840,16 @@ int main(int argc, char **argv) {
     unsigned host = host_facts();
     init_preset(host);
 
-    if (!do_list && !do_validate && !do_trace && !do_grid && !do_accept && !do_accept_prims && !do_accept_derived && !do_accept_cold &&
+    if (!do_list && !do_validate && !do_trace && !do_accept && !do_accept_prims && !do_accept_derived && !do_accept_cold &&
         !do_diagnose && !do_aa && !do_tune && !probe) {
-        do_validate = do_trace = do_grid = do_accept = 1;
+        do_validate = do_trace = do_accept = 1;
     }
 
     report_host();
     struct busy before;
     busy_read(&before);
 
-    if (!do_tune || do_list || do_trace || do_grid) {
+    if (!do_tune || do_list || do_trace || do_accept || do_validate) {
         phase_list(host);
     }
 
@@ -4233,12 +4877,8 @@ int main(int argc, char **argv) {
         phase_trace(host, only, nonly);
     }
 
-    if (do_grid) {
-        phase_grid(host, only, nonly);
-    }
-
     if (do_accept) {
-        phase_accept();
+        phase_accept(host);
     }
 
     if (do_accept_prims) {

@@ -35,8 +35,6 @@ struct str_table {
     cmp: [STR_CLASSES]fn(a: *const u8, b: *const u8, n: usize) -> i32,
     chr: [STR_CLASSES]fn(s: *const u8, c: u8, n: usize) -> *void,
     scan_tables: usize,
-    fill_probe: usize,
-    copy_probe: usize,
 }
 
 // shared helpers

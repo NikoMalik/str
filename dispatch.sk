@@ -8,6 +8,8 @@ enum {
     STR_JCC = 64,
     STR_FSRM = 128,
     STR_FSRS = 256,
+    STR_FZRM = 512,
+    STR_L3_INCL = 1024,
 }
 
 struct str_cpuid {
@@ -18,14 +20,18 @@ struct str_cpuid {
     eax1: u32,
     ecx1: u32,
     ebx7: u32,
+    ecx7: u32,
     edx7: u32,
     eax7_1: u32,
     ecx81: u32,
+    eax821: u32,
     xcr0: u32,
     translated: u32,
     l1d_kb: u32,
     l2_kb: u32,
     l3_kb: u32,
+    l3_sharing: u32,
+    cache_flags: u32,
 }
 
 struct str_facts {
@@ -33,6 +39,7 @@ struct str_facts {
     l1_log2: u32,
     l2_log2: u32,
     l3_log2: u32,
+    l3_share_log2: u32,
 }
 
 struct str_bundle {
@@ -59,8 +66,6 @@ struct str_bundle {
     strcspn_1: fn(from: *const u8, s: *const u8, c: u8) -> usize,
     strcspn_2: fn(from: *const u8, s: *const u8, c0: u8, c1: u8) -> usize,
     scan_tables: usize,
-    fill_probe: usize,
-    copy_probe: usize,
 }
 
 struct str_config {
@@ -103,6 +108,8 @@ fn read_caches(c: *str_cpuid, leaf: u32) {
         }
 
         let level = (r[0] >> 5) & 7u32
+        let sharing = ((r[0] >> 14) & 0xfffu32) + 1u32
+        let incl = (r[3] >> 1) & 1u32
         let line = u64((r[1] & 0xfffu32) + 1)
         let parts = u64(((r[1] >> 12) & 0x3ffu32) + 1)
         let ways = u64(((r[1] >> 22) & 0x3ffu32) + 1)
@@ -113,8 +120,17 @@ fn read_caches(c: *str_cpuid, leaf: u32) {
             c.l1d_kb = kb
         } else if level == 2 {
             c.l2_kb = kb
+
+            if incl {
+                c.cache_flags |= 1u32
+            }
         } else if level == 3 {
             c.l3_kb = kb
+            c.l3_sharing = sharing
+
+            if incl {
+                c.cache_flags |= 2u32
+            }
         }
     }
 }
@@ -131,12 +147,14 @@ fn str_cpuid_read(c: *str_cpuid) {
     c.eax1 = r[0]
     c.ecx1 = r[2]
     c.ebx7 = 0
+    c.ecx7 = 0
     c.edx7 = 0
     c.eax7_1 = 0
 
     if c.max_leaf >= 7 {
         cpuid(7, 0, r)
         c.ebx7 = r[1]
+        c.ecx7 = r[2]
         c.edx7 = r[3]
 
         if r[0] >= 1 {
@@ -147,13 +165,22 @@ fn str_cpuid_read(c: *str_cpuid) {
 
     cpuid(0x8000_0001u32, 0, r)
     c.ecx81 = r[2]
+    c.eax821 = 0
     c.xcr0 = 0
     c.l1d_kb = 0
     c.l2_kb = 0
     c.l3_kb = 0
+    c.l3_sharing = 0
+    c.cache_flags = 0
     var ext: [4]u32
     var brand: [4]u32
     cpuid(0x8000_0000u32, 0, ext)
+
+    if ext[0] >= 0x8000_0021u32 {
+        cpuid(0x8000_0021u32, 0, r)
+        c.eax821 = r[0]
+    }
+
     cpuid(0x8000_0002u32, 0, brand)
     c.translated = u32((ext[0] >= 0x8000_0004u32) & (brand[0] == 0x7472_6956u32) &
                     (brand[1] == 0x416c_6175u32) & (brand[2] == 0x656c_7070u32))
@@ -235,6 +262,14 @@ fn str_host_of(c: *const str_cpuid) -> u32 {
         have |= u32(STR_FSRS)
     }
 
+    if bit(c.eax7_1, 12) {
+        have |= u32(STR_FZRM)
+    }
+
+    if c.cache_flags & 2u32 {
+        have |= u32(STR_L3_INCL)
+    }
+
     if intel {
         for var i: u32 = 0; i < u32(len(jcc_erratum)); i += 1 {
             if (c.eax1 & 0xfff0fffu32) == jcc_erratum[i] {
@@ -290,6 +325,26 @@ fn log2_kb_bytes(kb: u32, fallback: u32) -> u32 {
     return 63u32 - clz(b + (b >> 1))
 }
 
+fn l3_share_kb_of(c: *const str_cpuid) -> u32 {
+    var kb = c.l3_kb
+
+    if kb {
+        if bit(c.ecx1, 31) {
+            if kb >= 8192 {
+                kb = kb >> 3
+            }
+        } else if c.l3_sharing {
+            kb = kb / c.l3_sharing
+        }
+    }
+
+    if kb < c.l2_kb {
+        kb = c.l2_kb
+    }
+
+    return kb
+}
+
 @internal
 fn str_facts_of(c: *const str_cpuid, f: *str_facts) {
     var bits = str_host_of(c)
@@ -302,6 +357,7 @@ fn str_facts_of(c: *const str_cpuid, f: *str_facts) {
     f.l1_log2 = log2_kb_bytes(c.l1d_kb, 15u32)
     f.l2_log2 = log2_kb_bytes(c.l2_kb, 18u32)
     f.l3_log2 = log2_kb_bytes(c.l3_kb, 24u32)
+    f.l3_share_log2 = log2_kb_bytes(l3_share_kb_of(c), 20u32)
 }
 
 var chosen_cfg: str_config

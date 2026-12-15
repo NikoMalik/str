@@ -186,6 +186,38 @@ pub fn copy_of_rep(d: *u8, s: *const u8, n: usize) -> *void {
     return d
 }
 
+@inline
+@returns(d)
+fn copy_rep_aligned(d: *u8, s: *const u8, n: usize) -> *void {
+    let h0 = v16.load(s)
+    let h1 = v16.load(s + 16)
+    let h2 = v16.load(s + 32)
+    let h3 = v16.load(s + 48)
+    let skew = 64 - (usize(d) & 63)
+    rep_movsb(d + skew, s + skew, n - skew)
+    store(d, h0)
+    store(d + 16, h1)
+    store(d + 32, h2)
+    store(d + 48, h3)
+    return d
+}
+
+@kernel(copy_no, 8..63)
+@returns(d)
+pub fn copy_no_rep_align(d: *u8, s: *const u8, n: usize) -> *void {
+    return copy_rep_aligned(d, s, n)
+}
+
+@kernel(copy_of, 8..63)
+@returns(d)
+pub fn copy_of_rep_align(d: *u8, s: *const u8, n: usize) -> *void {
+    unlikely if usize(s - d) < 64 {
+        return copy_of_loop_sse2(d, s, n)
+    }
+
+    return copy_rep_aligned(d, s, n)
+}
+
 @kernel(copy_no, 8..63)
 @returns(d)
 pub fn copy_no_nt_sse2(d: *u8, s: *const u8, n: usize) -> *void {

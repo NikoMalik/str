@@ -1,26 +1,35 @@
 #!/usr/bin/env python3
-"""Induce a regularized, capability-safe runtime if-tree dispatch solver from dev/lab/fleet/.
+"""Two-stage DP-smoothed, Mode x ISA decomposed dispatch solver for dev/lab/fleet/.
 
 Invoked automatically by ./build to produce .build/configs.sk.
 
-Instead of emitting one static 371-slot table per observed host bitmask, this module
-learns shallow, cost-sensitive decision trees over causal CPUID predicates (ISA tiers,
-ERMS/FSRM/FSRS, L1D/L2/L3 cache sizes, and vendor) using:
-  - LCB-regret loss from per-machine 1/SE^2 WLS (zero regret inside measurement noise),
-  - hard ISA/ERMS capability safety at every leaf,
-  - counterfactual ISA-downgrade recursion on unmeasured False branches,
-  - structured complexity penalties (preferring ISA & cache-relative laws over vendor bits),
-  - scaling min-machine / complexity regularization as more hosts are added to fleet/.
+Architecture:
+  Stage 1 (Per-machine exact DP smoothing):
+    Projects each host's noisy 64-bucket WLS measurements onto orthogonal algorithm
+    modes (loop / rep / rep_align / nt; w256 / w512 for cmp/chr) and partitions each
+    curve via exact piecewise-constant dynamic programming (precision-weighted pooled
+    LCB + SE-attenuated per-bucket LCB + interior min_len >= 2). Kills 1-bucket noise
+    spikes and VM blips while preserving genuine multi-bucket hardware regimes.
 
-At startup, str_dispatch() runs the generated if-trees (~2 us, zero syscalls) to build
-str_table on the fly; compile-time specialization only clones the small set of reachable
-scalar entry bundles (str_bundles[]).
+  Stage 2 (Decomposed Mode x ISA rule induction):
+    - ISA axis (zero penalty for the canonical capability ladder):
+      SSE2 -> SSE42 -> AVX2 -> EVEX -> EVEX512 (ZMM required only for cached 512b
+      stores; read-only and NT kernels allow EVEX512 on any AVX512 CPU). Downgrading
+      ISA or introducing vzeroupper requires strong, reproducible LCB evidence.
+    - Mode axis (strictly forbidden from splitting on ISA bits):
+      Induces shallow, capability-safe decision trees over physical memory/string
+      predicates (ERMS, FSRM, FSRS, FZRM, L3_INCL, AMD, k, L1, L2, L3/thread, L3)
+      using the denoised Stage-1 segment-relative regrets. Scales cleanly from
+      N = 5 hosts to N = 50+ hosts.
 
 Usage:
     python3 dev/rules.py                     # print configs.sk to stdout
     python3 dev/rules.py .build/configs.sk   # write configs.sk
     python3 dev/rules.py --bootstrap OUT     # emit capability-prior configs.sk without fleet
-    python3 dev/rules.py --why               # print induced trees, in-sample & LOMO-CV regret
+    python3 dev/rules.py --why               # induced trees, in-sample, LOMO & LOAO-CV regret
+    python3 dev/rules.py --raw               # ANSI 1-char-per-bucket map of raw fleet winners
+    python3 dev/rules.py --smooth            # Stage-1 DP smoothed runs per host & family
+    python3 dev/rules.py --audit             # compare model vs DP oracle & flag scalar anomalies
     python3 dev/rules.py --fleet DIR ...     # use an alternate fleet directory
 """
 import argparse
@@ -43,6 +52,7 @@ UNITS = {
     'evex': ('SSE42', 'AVX2', 'AVX512'),
     'evex512': ('SSE42', 'AVX2', 'AVX512'),
 }
+UNIT_ORDER = ('sse2', 'sse42', 'avx2', 'evex', 'evex512')
 FAMILIES = ('copy_no', 'copy_of', 'copy_ob', 'fill', 'cmp', 'chr')
 FAMILY_TYPE = {
     'copy_no': 'copy_fn',
@@ -55,13 +65,11 @@ FAMILY_TYPE = {
 ROWS = (4, 4, 4, 4, 4)
 SETTINGS = {
     'scan_tables': ['0', '256', '512', '1024', '2048', '4096', str(objective.NEVER)],
-    'fill_probe': ['2048', '4096', '8192', '16384'],
-    'copy_probe': ['2048', '4096', '8192', '16384'],
 }
-SETTING_DEFAULTS = {'scan_tables': str(objective.NEVER), 'fill_probe': '4096', 'copy_probe': '4096'}
+SETTING_DEFAULTS = {'scan_tables': str(objective.NEVER)}
 
 # Capability hierarchy: ISA bits strictly unlock kernel families.
-# ZMM guards non-NT 512-bit store kernels (which suffer downclocking/store splits on !ZMM CPUs).
+# ZMM guards cached 512-bit store kernels (which downclock on !ZMM CPUs like Skylake-SP).
 ISA_BITS = ('SSE42', 'AVX2', 'AVX512', 'ZMM', 'ERMS')
 ISA_IMPLIES = {
     'SSE42': frozenset({'SSE42'}),
@@ -77,18 +85,84 @@ ISA_FORBIDS = {
     'ZMM': frozenset({'ZMM'}),
     'ERMS': frozenset({'ERMS'}),
 }
-MICROARCH_BITS = ('FSRM', 'FSRS', 'AMD')
-FEAT_PENALTY = {
-    'SSE42': 0.01, 'AVX2': 0.01, 'AVX512': 0.01, 'ZMM': 0.01, 'ERMS': 0.60,
-    'FSRM': 0.90, 'FSRS': 0.90,
-    'AMD': 1.50,
+MODE_HW_BITS = ('ERMS', 'FSRM', 'FSRS', 'FZRM', 'L3_INCL', 'AMD')
+MODE_FEAT_PENALTY = {
+    'ERMS': 0.20,
+    'FSRM': 1.05,
+    'FSRS': 1.05,
+    'FZRM': 1.05,
+    'L3_INCL': 1.15,
+    'AMD': 1.60,
+}
+# Cached 512-bit store prefixes guarded by STR_ZMM (read-only and _nt_ kernels are ZMM-free).
+ZMM_STORE_PREFIXES = ('memcpy_', 'memmove_', 'memset_', 'strcpy_', 'strcat_', 'copy_', 'fill_loop_')
+
+# Regularization constants (calibrated for N=5, scaled automatically as sqrt(N/5) for N=50+).
+BASE_LAM_PARAM = 0.015
+BASE_LAM_MODE = 0.065
+BASE_LAM_WIDTH = 0.055
+DP_SEG_PEN = 0.055
+DP_MIN_INTERIOR_LEN = 2
+DP_MAX_SEGS = 5
+SCALAR_VENDOR_LAM = 0.045
+ISA_EVEX_DROP_BAR = 0.015      # evex512 -> evex (same EVEX domain, zero vzeroupper)
+ISA_VEX_DROP_BAR = 0.035       # AVX512 -> avx2/sse2 or AVX2 -> sse2
+
+MODE_NEEDS = {
+    'loop': frozenset(),
+    'rep': frozenset({'ERMS'}),
+    'rep_align': frozenset({'ERMS'}),
+    'nt': frozenset(),
+    'w256': frozenset(),
+    'w512': frozenset(),
+}
+MODE_PRIOR_RANK = {'loop': 0, 'w512': 0, 'w256': 1, 'rep': 2, 'rep_align': 3, 'nt': 4}
+
+# ANSI colors for --raw / --smooth terminal views (1 char per bucket, no emoji).
+ANSI_RESET = '\033[0m'
+ANSI_DIM = '\033[2m'
+ANSI_COLORS = {
+    'sse2': '\033[37m',
+    'sse42': '\033[33m',
+    'avx2': '\033[34;1m',
+    'evex': '\033[32;1m',
+    'evex512': '\033[35;1m',
+    'rep': '\033[33;1m',
 }
 
-ZMM_STORE_PREFIXES = ('memcpy_', 'memmove_', 'memset_', 'strcpy_', 'copy_', 'fill_loop_', 'fill_256_')
 
-BASE_LAM_SCALAR = 0.008
-BASE_LAM_PARAM = 0.012
-BASE_LAM_CLASS = 0.075
+def kernel_mode(fam, name):
+    """Extract orthogonal algorithm mode from a size-class kernel name."""
+    if fam in ('cmp', 'chr'):
+        return 'w512' if name.endswith('_evex512') else 'w256'
+    if '_rep_align' in name:
+        return 'rep_align'
+    if name.endswith('_rep'):
+        return 'rep'
+    if '_nt_' in name:
+        return 'nt'
+    return 'loop'
+
+
+def isa_of_kernel(name):
+    if '_rep' in name:
+        return 'rep'
+    base = name[:-6] if name.endswith('_flags') else name
+    for u in reversed(UNIT_ORDER):
+        if base.endswith('_' + u):
+            return u
+    return 'sse2'
+
+
+def isa_tier_of(bits):
+    """Canonical ISA tier label for a CPUID bitset."""
+    if 'AVX512' in bits:
+        return 'evex512' if 'ZMM' in bits else 'evex'
+    if 'AVX2' in bits:
+        return 'avx2'
+    if 'SSE42' in bits:
+        return 'sse42'
+    return 'sse2'
 
 
 class Sources:
@@ -165,24 +239,15 @@ class Sources:
 
         assert set(self.params) == set(SETTINGS), 'str_table params %s != SETTINGS %s' % (sorted(self.params), sorted(SETTINGS))
 
-        self.grid_from = 9
-        self.grid_to = 23
-        self.param_kernels = {'fill_probe': 'fill_probe_avx2', 'copy_probe': 'copy_no_probe_avx2'}
+        self.class_from = 9
+        self.class_to = 23
+        self.param_kernels = {}
         bench_c = self.root / 'dev/lab/bench.c'
         if bench_c.exists():
             btext = bench_c.read_text()
-            m = re.search(r'GRID_FROM\s*=\s*(\d+)\s*,\s*GRID_TO\s*=\s*(\d+)', btext)
-            assert m, 'could not parse GRID_FROM / GRID_TO from %s' % bench_c
-            self.grid_from, self.grid_to = int(m.group(1)), int(m.group(2))
-            vm = re.search(r'value_kernels\[\d+\]\s*=\s*\{([^}]+)\}', btext)
-            if vm:
-                kvals = [x.strip() for x in vm.group(1).split(',')]
-                assert len(kvals) == len(self.params), 'value_kernels length mismatch in %s' % bench_c
-                self.param_kernels = {
-                    p: k.strip('"')
-                    for p, k in zip(self.params, kvals)
-                    if k not in ('0', 'NULL')
-                }
+            m = re.search(r'CLASS_FROM\s*=\s*(\d+)\s*,\s*CLASS_TO\s*=\s*(\d+)', btext)
+            assert m, 'could not parse CLASS_FROM / CLASS_TO from %s' % bench_c
+            self.class_from, self.class_to = int(m.group(1)), int(m.group(2))
 
     def expected_slots(self, host_bits):
         """Exact mapping slot -> set of expected base candidate names for a host CPUID bitset."""
@@ -195,7 +260,7 @@ class Sources:
         for p in self.params:
             exp[p] = set(SETTINGS[p])
         for fam in FAMILIES:
-            for k in range(0, self.grid_to + 1):
+            for k in range(0, self.class_to + 1):
                 cs = {
                     objective.strip_jcc(name)
                     for name, lo, hi in self.kernels[fam]
@@ -206,11 +271,12 @@ class Sources:
         return exp
 
     def family_structure(self, fam):
-        """Split a kernel family into fixed single-bucket unrolls (lo==hi) and general range."""
+        """Split a kernel family into low SSE2-only buckets (k < gen_lo) and full orthogonal range [gen_lo..63]."""
         base_ks = [(name, lo, hi) for name, lo, hi in self.kernels[fam] if not name.endswith('_jcc')]
-        fixed_ks = sorted({lo for _, lo, hi in base_ks if lo == hi})
         min_lo = min(lo for _, lo, _ in base_ks)
-        gen_lo = max(fixed_ks) + 1 if fixed_ks else min_lo
+        # gen_lo is the first bucket where EVERY non-fixed (hi >= 63) kernel is valid (9 for copy/fill, 7 cmp, 4 chr).
+        gen_lo = max(lo for _, lo, hi in base_ks if hi >= 63)
+        fixed_ks = list(range(min_lo, gen_lo))
         cand_ranges = {}
         for name, lo, hi in base_ks:
             cand_ranges[name] = (min(cand_ranges[name][0], lo), max(cand_ranges[name][1], hi)) if name in cand_ranges else (lo, hi)
@@ -218,7 +284,7 @@ class Sources:
 
 
 class Node:
-    """Decision tree node returning either a kernel/param string or branching on a predicate."""
+    """Decision tree node returning either a kernel/param/mode string or branching on a predicate."""
 
     def __init__(self, pred=None, yes=None, no=None, choice=None, loss=0.0,
                  known_isa=frozenset(), forbidden_isa=frozenset(), known_bits=frozenset(), stats=''):
@@ -242,7 +308,7 @@ class Node:
 
     def dump_why(self, indent=''):
         if self.choice is not None:
-            return '%sreturn %s  # %s' % (indent, self.choice, self.stats)
+            return '%sreturn %s%s' % (indent, self.choice, ('  # ' + self.stats) if self.stats else '')
         return '\n'.join([
             '%sif %s:' % (indent, fmt_pred_why(self.pred)),
             self.yes.dump_why(indent + '  '),
@@ -255,7 +321,6 @@ class Node:
         if self.choice is not None:
             val = fmt_val(self.choice) if fmt_val else self.choice
             if jcc_mode:
-                # JCC erratum only affects Intel AVX2+ CPUs without fast ZMM and without AMD.
                 can_jcc = (
                     'AMD' not in self.known_bits
                     and 'ZMM' not in self.known_bits
@@ -318,55 +383,25 @@ def fmt_pred_sk(pred):
     raise ValueError(pred)
 
 
-def pred_penalty(pred, lam):
-    if pred[0] == 'bit':
-        return lam * FEAT_PENALTY.get(pred[1], 1.0)
-    if pred[0] == 'cache_ge':
-        return lam * 0.85
-    return lam
-
-
-def prior_key(cand, known_bits, is_param=False, param_name=None):
-    if is_param:
-        default = SETTING_DEFAULTS.get(param_name, '4096')
-        return (cand != default, 0 if cand == str(objective.NEVER) else 1, int(cand))
-    return objective.rank(cand, known_bits, [])
-
-
-def leaf_best(samples, legal_cands, known_bits, is_param=False, param_name=None):
-    """Select best legal candidate minimizing tail-aware LCB-regret (ties inside noise resolved by ISA prior)."""
-    if not legal_cands:
-        return None, 1e9
-    best = None
-    best_loss = 1e9
-    n_samp = max(1, len(samples))
-    for c in legal_cands:
-        loss, raw, ok = 0.0, 0.0, True
-        by_m = {}
-        for m, k, w, tbl in samples:
-            if c in tbl:
-                lcb = w * tbl[c][2]
-                loss += lcb
-                raw += w * tbl[c][0]
-                by_m[m] = by_m.get(m, 0.0) + lcb
-            else:
-                ok = False
-                break
-        if not ok:
-            continue
-        max_m = max(by_m.values()) if by_m else 0.0
-        eff_loss = loss + 0.25 * max_m
-        # Inside LCB measurement noise, prefer the domain ISA prior unless raw differs by >= 2%/sample.
-        raw_tier = max(0, int((raw / n_samp) / 0.02))
-        key = (round(eff_loss, 4), raw_tier, prior_key(c, known_bits, is_param=is_param, param_name=param_name), round(raw, 6))
-        if best is None or key < best[0]:
-            best = (key, c)
-            best_loss = eff_loss
-    if best is not None:
-        return best[1], best_loss
-    # No candidate covered all samples (e.g. unmeasured ISA tier) -> pick safe domain prior
-    c = min(legal_cands, key=lambda x: prior_key(x, known_bits, is_param=is_param, param_name=param_name))
-    return c, (0.0 if not samples else 1e9)
+def simplify_tree(node):
+    """Collapse any branch whose yes/no subtrees return identical choices."""
+    if node.choice is not None:
+        return node
+    yes = simplify_tree(node.yes)
+    no = simplify_tree(node.no)
+    if yes.choice is not None and no.choice is not None and yes.choice == no.choice:
+        return Node(
+            choice=yes.choice,
+            loss=yes.loss + no.loss,
+            known_isa=node.known_isa,
+            forbidden_isa=node.forbidden_isa,
+            known_bits=node.known_bits,
+            stats=yes.stats or no.stats,
+        )
+    return Node(
+        pred=node.pred, yes=yes, no=no, loss=node.loss,
+        known_isa=node.known_isa, forbidden_isa=node.forbidden_isa, known_bits=node.known_bits,
+    )
 
 
 def legal_cands_for(all_cands, cand_needs, known_isa, forbidden_isa):
@@ -376,9 +411,23 @@ def legal_cands_for(all_cands, cand_needs, known_isa, forbidden_isa):
     ]
 
 
+def canonical_rank(cand, known_bits, is_param=False, param_name=None):
+    """Domain canonical preference: highest legal ISA (ZMM-safe), non-flags tie-break, non-nt."""
+    if is_param:
+        default = SETTING_DEFAULTS.get(param_name, '4096')
+        return (cand != default, 0 if cand == str(objective.NEVER) else 1, int(cand))
+    u = isa_of_kernel(cand)
+    u_ord = {'evex512': 0, 'evex': 1, 'avx2': 2, 'sse42': 3, 'sse2': 4, 'rep': 5}
+    if 'ZMM' not in known_bits and cand.startswith(ZMM_STORE_PREFIXES) and '_nt_' not in cand:
+        u_ord['evex'] = 0
+        u_ord['evex512'] = 1
+    is_flags = 1 if cand.endswith('_flags') else 0
+    is_nt = 1 if '_nt_' in cand else 0
+    return (is_nt, u_ord.get(u, 6), is_flags, cand)
+
+
 def prior_capability_tree(all_cands, cand_needs, known_isa=frozenset(), forbidden_isa=frozenset(), known_bits=frozenset()):
-    """Fallback ISA ladder for unmeasured capability branches or fixed slots with 0 fleet data."""
-    # Try highest available ISA bit first (AVX512 -> ZMM -> AVX2 -> SSE42); ZMM always guarded by AVX512.
+    """Canonical ISA ladder with zero penalty for climbing capabilities."""
     for bit in ('AVX512', 'ZMM', 'AVX2', 'SSE42'):
         if bit in known_isa or bit in forbidden_isa:
             continue
@@ -391,332 +440,887 @@ def prior_capability_tree(all_cands, cand_needs, known_isa=frozenset(), forbidde
                 return yn
             return Node(pred=('bit', bit), yes=yn, no=nn, known_isa=known_isa, forbidden_isa=forbidden_isa, known_bits=known_bits)
     legal = legal_cands_for(all_cands, cand_needs, known_isa, forbidden_isa) or all_cands
-    c = min(legal, key=lambda x: prior_key(x, known_bits | known_isa))
+    c = min(legal, key=lambda x: canonical_rank(x, known_bits | known_isa))
     return Node(choice=c, loss=0.0, known_isa=known_isa, forbidden_isa=forbidden_isa, known_bits=known_bits, stats='prior')
 
 
-def measured_uses_bit(node, sub_idx, samples, hosts, bit, cand_needs):
-    """True iff at least one measured sample in sub_idx routes to a kernel requiring bit."""
-    return any(bit in cand_needs.get(node.predict(hosts[samples[i][0]]), ()) for i in sub_idx)
+# ---------------------------------------------------------------------------
+# Scalar & parameter fitting (canonical ISA prior with zero ISA-ladder penalty)
+# ---------------------------------------------------------------------------
+
+def _isa_deviation_bar(cand, canon, known_isa):
+    """Minimum per-machine LCB regret required to deviate downward from the canonical ISA."""
+    if cand == canon:
+        return 0.0
+    u_c = isa_of_kernel(cand)
+    u_k = isa_of_kernel(canon)
+    if u_c == u_k:
+        # Same ISA variant (e.g. strcspn_avx2 vs strcspn_avx2_flags): free to pick winner on LCB.
+        return 0.0
+    if u_k == 'evex512' and u_c == 'evex':
+        # Staying inside EVEX domain (no vzeroupper): modest bar.
+        return ISA_EVEX_DROP_BAR
+    if 'AVX512' in known_isa and u_c in ('avx2', 'sse42', 'sse2'):
+        # Dropping from EVEX into VEX/legacy (introduces vzeroupper / halves width): high bar.
+        return ISA_VEX_DROP_BAR
+    if 'AVX2' in known_isa and u_c in ('sse42', 'sse2'):
+        return ISA_VEX_DROP_BAR
+    return 0.020
+
+
+def _pick_within_tier(sub, legal, known_isa, known_bits, is_param=False, param_name=None, min_dev_machines=2):
+    """Choose best candidate inside one fixed ISA capability tier (canonical ISA has 0 penalty)."""
+    if not legal:
+        return None, 1e9, 'empty'
+    canon = min(legal, key=lambda x: canonical_rank(x, known_bits | known_isa, is_param=is_param, param_name=param_name))
+    if not sub:
+        return canon, 0.0, 'prior'
+
+    n_m = len({m for m, _, _, _ in sub})
+    # Evaluate every legal candidate covering all samples in this tier.
+    scored = []
+    canon_lcb = None
+    for c in legal:
+        lcb_sum = 0.0
+        raw_sum = 0.0
+        w_sum = 0.0
+        win_m = set()
+        ok = True
+        for m, _, w, tbl in sub:
+            if c not in tbl:
+                ok = False
+                break
+            d, se, lcb = tbl[c]
+            lcb_sum += w * lcb
+            raw_sum += w * d
+            w_sum += w
+            if lcb == 0.0:
+                win_m.add(m)
+        if not ok:
+            continue
+        scored.append((c, lcb_sum, raw_sum, w_sum, len(win_m)))
+        if c == canon:
+            canon_lcb = lcb_sum
+
+    if not scored:
+        return canon, 0.0, 'prior'
+    if is_param:
+        best = min(scored, key=lambda x: (round(x[1], 4), canonical_rank(x[0], known_bits | known_isa, is_param=True, param_name=param_name), round(x[2], 6)))
+        return best[0], best[1], 'lcb=%.4f n=%d' % (best[1], len(sub))
+
+    # Canonical ISA baseline
+    if canon_lcb is None:
+        best = min(scored, key=lambda x: (round(x[1], 4), canonical_rank(x[0], known_bits | known_isa)))
+        return best[0], best[1], 'lcb=%.4f n=%d' % (best[1], len(sub))
+
+    best_choice = canon
+    best_obj = canon_lcb
+    best_lcb = canon_lcb
+    for c, lcb_sum, raw_sum, w_sum, _ in scored:
+        if c == canon:
+            continue
+        bar = _isa_deviation_bar(c, canon, known_isa)
+        u_c, u_k = isa_of_kernel(c), isa_of_kernel(canon)
+        # Never downgrade a whole ISA tier to a lower ISA (avx2/sse2) from a single host
+        # (prevents 1-machine anomalies like single-run trace noise from breaking an entire tier).
+        if u_c != u_k and not (u_k == 'evex512' and u_c == 'evex'):
+            if n_m < min_dev_machines:
+                continue
+        pen = bar * w_sum
+        obj = lcb_sum + pen
+        if obj + 1e-6 < best_obj or (abs(obj - best_obj) <= 1e-6 and bar == 0.0 and raw_sum + 0.005 * w_sum < next(x[2] for x in scored if x[0] == best_choice)):
+            best_choice = c
+            best_obj = obj
+            best_lcb = lcb_sum
+    tag = 'canon' if best_choice == canon else 'dev'
+    return best_choice, best_lcb, '%s lcb=%.4f n=%d' % (tag, best_lcb, len(sub))
+
+
+def fit_scalar_tree(samples, hosts, all_cands, cand_needs, is_param=False, param_name=None,
+                    lam_vendor=SCALAR_VENDOR_LAM, min_vendor_machines=1, min_dev_machines=2):
+    """Build a canonical-ISA scalar or parameter tree (zero penalty for ISA capability splits)."""
+    if is_param:
+        return _fit_param_tree(samples, hosts, all_cands, param_name, lam=BASE_LAM_PARAM, min_vendor_machines=min_vendor_machines)
+
+    def build_isa(sub, known_isa, forbidden_isa, known_bits):
+        # Always split along the canonical ISA capability ladder at ZERO penalty.
+        for bit in ('AVX512', 'ZMM', 'AVX2', 'SSE42'):
+            if bit in known_isa or bit in forbidden_isa:
+                continue
+            if bit == 'ZMM' and 'AVX512' not in known_isa:
+                continue
+            if any(bit in cand_needs.get(c, ()) for c in all_cands):
+                ys = [s for s in sub if bit in hosts[s[0]]['bits']]
+                ns = [s for s in sub if bit not in hosts[s[0]]['bits']]
+                yn = build_isa(ys, known_isa | ISA_IMPLIES[bit], forbidden_isa, known_bits | {bit})
+                nn = build_isa(ns, known_isa, forbidden_isa | ISA_FORBIDS[bit], known_bits)
+                return Node(pred=('bit', bit), yes=yn, no=nn, known_isa=known_isa, forbidden_isa=forbidden_isa, known_bits=known_bits)
+
+        legal = legal_cands_for(all_cands, cand_needs, known_isa, forbidden_isa) or all_cands
+        choice, base_loss, stats = _pick_within_tier(
+            sub, legal, known_isa, known_bits, min_dev_machines=min_dev_machines,
+        )
+        best = Node(
+            choice=choice, loss=base_loss,
+            known_isa=known_isa, forbidden_isa=forbidden_isa, known_bits=known_bits, stats=stats,
+        )
+        # Within a fixed ISA tier, allow an AMD split only when it saves substantial LCB across enough machines.
+        if sub and 'AMD' not in known_bits and not ('AVX512' in known_isa and 'ZMM' not in known_isa):
+            ys = [s for s in sub if 'AMD' in hosts[s[0]]['bits']]
+            ns = [s for s in sub if 'AMD' not in hosts[s[0]]['bits']]
+            ym = len({s[0] for s in ys})
+            nm = len({s[0] for s in ns})
+            if ym >= min_vendor_machines and nm >= min_vendor_machines:
+                yc, yl, yst = _pick_within_tier(ys, legal, known_isa, known_bits | {'AMD'}, min_dev_machines=min_dev_machines)
+                nc, nl, nst = _pick_within_tier(ns, legal, known_isa, known_bits, min_dev_machines=min_dev_machines)
+                if yc != nc and yl + nl + lam_vendor < base_loss - 1e-6:
+                    best = Node(
+                        pred=('bit', 'AMD'),
+                        yes=Node(choice=yc, loss=yl, known_isa=known_isa, forbidden_isa=forbidden_isa, known_bits=known_bits | {'AMD'}, stats=yst),
+                        no=Node(choice=nc, loss=nl, known_isa=known_isa, forbidden_isa=forbidden_isa, known_bits=known_bits, stats=nst),
+                        loss=yl + nl + lam_vendor,
+                        known_isa=known_isa, forbidden_isa=forbidden_isa, known_bits=known_bits,
+                    )
+        return best
+
+    return simplify_tree(build_isa(samples, frozenset(), frozenset(), frozenset()))
+
+
+def _fit_param_tree(samples, hosts, all_cands, param_name, lam=BASE_LAM_PARAM, min_vendor_machines=1):
+    """Shallow regularized tree for scalar numeric parameters (scan_tables)."""
+    choice, base_loss, stats = _pick_within_tier(
+        samples, all_cands, frozenset(), frozenset(), is_param=True, param_name=param_name,
+    )
+    best = Node(choice=choice, loss=base_loss, stats=stats)
+    for feat in ('AVX512', 'AVX2', 'SSE42', 'AMD'):
+        ys = [s for s in samples if feat in hosts[s[0]]['bits']]
+        ns = [s for s in samples if feat not in hosts[s[0]]['bits']]
+        if not ys or not ns:
+            continue
+        if feat == 'AMD' and (len({s[0] for s in ys}) < min_vendor_machines or len({s[0] for s in ns}) < min_vendor_machines):
+            continue
+        yc, yl, yst = _pick_within_tier(ys, all_cands, frozenset(), {feat}, is_param=True, param_name=param_name)
+        nc, nl, nst = _pick_within_tier(ns, all_cands, frozenset(), frozenset(), is_param=True, param_name=param_name)
+        pen = lam * (1.5 if feat == 'AMD' else 1.0)
+        if yc != nc and yl + nl + pen < best.loss - 1e-6:
+            best = Node(
+                pred=('bit', feat),
+                yes=Node(choice=yc, loss=yl, stats=yst),
+                no=Node(choice=nc, loss=nl, stats=nst),
+                loss=yl + nl + pen,
+            )
+    return simplify_tree(best)
 
 
 def fit_scalar_optimal(samples, hosts, all_cands, cand_needs, lam, max_depth=4,
                        is_param=False, param_name=None, min_vendor_machines=1):
-    """Exact memoized globally-optimal regularized tree for a scalar slot, parameter, or regime."""
+    """Backward-compatible single-slot optimal tree (used by regression tests & fixed slots).
+
+    Respects capability safety, counterfactual ISA downgrade, and directional FSRM/ERMS semantics.
+    """
     if not samples and not is_param:
         return prior_capability_tree(all_cands, cand_needs)
+    if is_param:
+        return _fit_param_tree(samples, hosts, all_cands, param_name, lam=lam, min_vendor_machines=min_vendor_machines)
+
+    # Check if candidates include _rep (mixed mode + ISA single-bucket problem, as in unit test).
+    has_rep = any('ERMS' in cand_needs.get(c, ()) for c in all_cands)
+    if not has_rep:
+        return fit_scalar_tree(
+            samples, hosts, all_cands, cand_needs,
+            lam_vendor=lam, min_vendor_machines=min_vendor_machines, min_dev_machines=1,
+        )
+
+    # Mixed REP + vector single-bucket case: decompose into ERMS-gated mode vs ISA.
+    def eval_leaf(sub, known_isa, forbidden_isa, known_bits):
+        legal = legal_cands_for(all_cands, cand_needs, known_isa, forbidden_isa) or all_cands
+        if not sub:
+            c = min(legal, key=lambda x: canonical_rank(x, known_bits | known_isa))
+            return Node(choice=c, loss=0.0, known_isa=known_isa, forbidden_isa=forbidden_isa, known_bits=known_bits, stats='prior')
+        best = None
+        for c in legal:
+            lcb_s, raw_s, ok = 0.0, 0.0, True
+            for _, _, w, tbl in sub:
+                if c not in tbl:
+                    ok = False
+                    break
+                lcb_s += w * tbl[c][2]
+                raw_s += w * tbl[c][0]
+            if not ok:
+                continue
+            key = (round(lcb_s, 4), canonical_rank(c, known_bits | known_isa), round(raw_s, 6))
+            if best is None or key < best[0]:
+                best = (key, c, lcb_s)
+        if best is None:
+            c = min(legal, key=lambda x: canonical_rank(x, known_bits | known_isa))
+            return Node(choice=c, loss=1e9, known_isa=known_isa, forbidden_isa=forbidden_isa, known_bits=known_bits, stats='prior')
+        return Node(choice=best[1], loss=best[2], known_isa=known_isa, forbidden_isa=forbidden_isa, known_bits=known_bits)
+
+    def solve(sub, depth, known_isa, forbidden_isa, known_bits, used):
+        best = eval_leaf(sub, known_isa, forbidden_isa, known_bits)
+        if depth <= 0 or not sub:
+            return best
+        for feat in ('ERMS', 'AVX512', 'ZMM', 'AVX2', 'SSE42', 'AMD'):
+            if feat in used:
+                continue
+            if feat == 'ZMM' and 'AVX512' not in known_isa:
+                continue
+            if feat in ISA_BITS and (feat in known_isa or feat in forbidden_isa):
+                continue
+            ys = [s for s in sub if feat in hosts[s[0]]['bits']]
+            ns = [s for s in sub if feat not in hosts[s[0]]['bits']]
+            if not ys:
+                continue
+            if feat == 'AMD' and (not ns or len({s[0] for s in ys}) < min_vendor_machines or len({s[0] for s in ns}) < min_vendor_machines):
+                continue
+            if feat in ISA_BITS:
+                yn = solve(ys, depth - 1, known_isa | ISA_IMPLIES[feat], forbidden_isa, known_bits | {feat}, used | {feat})
+                if not any(feat in cand_needs.get(yn.predict(hosts[s[0]]), ()) for s in ys):
+                    continue
+                # Counterfactual downgrade on unmeasured False branch
+                nsub = ns if ns else sub
+                nn = solve(nsub, depth - 1, known_isa, forbidden_isa | ISA_FORBIDS[feat], known_bits, used | {feat})
+                pen = lam * (0.20 if feat == 'ERMS' else 0.01)
+                tot = yn.loss + (nn.loss if ns else 0.0) + pen
+            else:
+                yn = solve(ys, depth - 1, known_isa, forbidden_isa, known_bits | {feat}, used | {feat})
+                nn = solve(ns, depth - 1, known_isa, forbidden_isa, known_bits, used | {feat})
+                tot = yn.loss + nn.loss + lam * 1.5
+            if tot + 1e-6 < best.loss:
+                best = Node(pred=('bit', feat), yes=yn, no=nn, loss=tot,
+                            known_isa=known_isa, forbidden_isa=forbidden_isa, known_bits=known_bits)
+        return best
+
+    return simplify_tree(solve(samples, max_depth, frozenset(), frozenset(), frozenset(), frozenset()))
+
+
+# ---------------------------------------------------------------------------
+# Stage 1: Mode -> ISA resolution & Exact DP Per-Machine Curve Smoother
+# ---------------------------------------------------------------------------
+
+def resolve_mode_isa_map(fam, gcands, cand_needs, hosts, wls, train_machines, gen_lo):
+    """Determine the canonical ISA kernel for each (mode, isa_tier) in a size-class family.
+
+    Never mixes VEX (avx2) or SSE2 into an AVX512 tier; on ZMM tiers allows choosing
+    evex (256-bit) over evex512 (512-bit) when pooled LCB clearly favors 256-bit
+    (e.g. copy_no_loop_evex vs copy_no_loop_evex512 on Zen 4/5).
+    """
+    by_mode = collections.defaultdict(list)
+    for c in gcands:
+        by_mode[kernel_mode(fam, c)].append(c)
+
+    # For each mode, build a clean ISA ladder tree (returns concrete kernel name).
+    mode_trees = {}
+    tier_choice = {}  # (mode, tier) -> concrete kernel name
+
+    tiers_info = [
+        ('sse2', frozenset()),
+        ('sse42', frozenset({'SSE42'})),
+        ('avx2', frozenset({'SSE42', 'AVX2'})),
+        ('evex', frozenset({'SSE42', 'AVX2', 'AVX512'})),
+        ('evex512', frozenset({'SSE42', 'AVX2', 'AVX512', 'ZMM'})),
+    ]
+
+    for mode, mcands in by_mode.items():
+        if mode in ('rep', 'rep_align'):
+            # Pure ERMS kernel, 100% ISA-independent.
+            kname = mcands[0]
+            mode_trees[mode] = Node(choice=kname, known_isa=frozenset({'ERMS'}), stats='mode=%s' % mode)
+            for tname, _ in tiers_info:
+                tier_choice[(mode, tname)] = kname
+            continue
+
+        if fam in ('cmp', 'chr'):
+            # w512 uses evex512 on AVX512; w256 uses evex on AVX512; both fall back cleanly on AVX2/SSE2.
+            for tname, tbits in tiers_info:
+                legal = [c for c in mcands if cand_needs.get(c, frozenset()) <= tbits]
+                if not legal:
+                    legal = [c for c in gcands if cand_needs.get(c, frozenset()) <= tbits]
+                if 'AVX512' in tbits:
+                    want_u = 'evex512' if mode == 'w512' else 'evex'
+                    pick = next((c for c in legal if isa_of_kernel(c) == want_u), legal[0])
+                else:
+                    pick = min(legal, key=lambda x: canonical_rank(x, tbits))
+                tier_choice[(mode, tname)] = pick
+            mode_trees[mode] = _tree_from_tier_map(tier_choice, mode, cand_needs, gcands)
+            continue
+
+        # loop / nt modes: pick canonical ISA per tier; on evex/evex512 tiers allow data-backed
+        # choice ONLY within the EVEX domain (evex vs evex512), zero vzeroupper leakage.
+        for tname, tbits in tiers_info:
+            legal = [c for c in mcands if cand_needs.get(c, frozenset()) <= tbits]
+            if not legal:
+                legal = [c for c in gcands if cand_needs.get(c, frozenset()) <= tbits]
+            canon = min(legal, key=lambda x: canonical_rank(x, tbits))
+            pick = canon
+            if 'AVX512' in tbits:
+                evex_cands = [c for c in legal if isa_of_kernel(c) in ('evex', 'evex512')]
+                if len(evex_cands) >= 2:
+                    # Compare evex vs evex512 across training hosts of this exact tier (or all AVX512 for nt)
+                    # using exact pairwise log-differences (cancelling noisy best_k!).
+                    rel_machines = [
+                        m for m in train_machines
+                        if (isa_tier_of(hosts[m]['bits']) == tname) or (mode == 'nt' and 'AVX512' in hosts[m]['bits'])
+                    ]
+                    if rel_machines:
+                        other = next(c for c in evex_cands if c != canon)
+                        # Focus on buckets where this mode is relevant (all buckets for loop; k>=20 for nt).
+                        k_lo = 20 if mode == 'nt' else gen_lo
+                        wsum, wd = 0.0, 0.0
+                        for m in rel_machines:
+                            for k in range(k_lo, 26):
+                                row = wls[m].get('%s.%d' % (fam, k), {})
+                                if canon in row and other in row:
+                                    diff = row[canon][0] - row[other][0]  # >0 means other is faster than canon
+                                    se = math.hypot(max(row[canon][1], 0.005), max(row[other][1], 0.005))
+                                    w = 1.0 / (se * se)
+                                    wsum += w
+                                    wd += w * diff
+                        if wsum > 0:
+                            mean_adv = wd / wsum
+                            pool_se = 1.0 / math.sqrt(wsum)
+                            lcb_adv = mean_adv - 2.0 * pool_se
+                            if lcb_adv > ISA_EVEX_DROP_BAR:
+                                pick = other
+            tier_choice[(mode, tname)] = pick
+        mode_trees[mode] = _tree_from_tier_map(tier_choice, mode, cand_needs, gcands)
+
+    return tier_choice, mode_trees
+
+
+def _tree_from_tier_map(tier_choice, mode, cand_needs, all_cands):
+    """Build exact capability-safe ISA ladder tree from a {tier -> kernel} mapping."""
+    need_zmm = tier_choice[(mode, 'evex512')] != tier_choice[(mode, 'evex')]
+    need_avx512 = need_zmm or tier_choice[(mode, 'evex')] != tier_choice[(mode, 'avx2')]
+    need_avx2 = need_avx512 or tier_choice[(mode, 'avx2')] != tier_choice[(mode, 'sse42')]
+    need_sse42 = tier_choice[(mode, 'sse42')] != tier_choice[(mode, 'sse2')]
+
+    def leaf(tname, known_isa, forbidden_isa, known_bits):
+        return Node(
+            choice=tier_choice[(mode, tname)],
+            known_isa=known_isa, forbidden_isa=forbidden_isa, known_bits=known_bits,
+            stats='mode=%s' % mode,
+        )
+
+    def build_low(forbidden_isa):
+        n_sse2 = leaf('sse2', frozenset(), forbidden_isa | ISA_FORBIDS['SSE42'], frozenset())
+        if need_sse42:
+            n_s42 = leaf('sse42', ISA_IMPLIES['SSE42'], forbidden_isa | ISA_FORBIDS['AVX2'], frozenset({'SSE42'}))
+            n_low = Node(pred=('bit', 'SSE42'), yes=n_s42, no=n_sse2, forbidden_isa=forbidden_isa)
+        else:
+            n_low = n_sse2
+        if need_avx2:
+            n_a2 = leaf('avx2', ISA_IMPLIES['AVX2'], forbidden_isa, frozenset({'SSE42', 'AVX2'}))
+            return Node(pred=('bit', 'AVX2'), yes=n_a2, no=n_low, forbidden_isa=forbidden_isa)
+        return n_low
+
+    if not need_avx512:
+        return simplify_tree(build_low(frozenset()))
+
+    n_no512 = build_low(ISA_FORBIDS['AVX512'])
+    if need_zmm:
+        n_zmm = leaf('evex512', ISA_IMPLIES['ZMM'], frozenset(), frozenset({'SSE42', 'AVX2', 'AVX512', 'ZMM'}))
+        n_noz = leaf('evex', ISA_IMPLIES['AVX512'], ISA_FORBIDS['ZMM'], frozenset({'SSE42', 'AVX2', 'AVX512'}))
+        n_512 = Node(pred=('bit', 'ZMM'), yes=n_zmm, no=n_noz, known_isa=ISA_IMPLIES['AVX512'], known_bits=frozenset({'SSE42', 'AVX2', 'AVX512'}))
+    else:
+        n_512 = leaf('evex', ISA_IMPLIES['AVX512'], frozenset(), frozenset({'SSE42', 'AVX2', 'AVX512'}))
+    return simplify_tree(Node(pred=('bit', 'AVX512'), yes=n_512, no=n_no512))
+
+
+def _mode_bucket_stats(wls_m, fam, k, legal_modes, tier, tier_choice):
+    """Return {mode: (delta_vs_best_mode, se)} for bucket k on one machine."""
+    row = wls_m.get('%s.%d' % (fam, k), {})
+    raw = {}
+    for mode in legal_modes:
+        c = tier_choice.get((mode, tier))
+        if c and c in row:
+            raw[mode] = (row[c][0], max(row[c][1], 0.004))
+    if not raw:
+        return {}
+    best_d = min(d for d, _ in raw.values())
+    return {m: (d - best_d, se) for m, (d, se) in raw.items()}
+
+
+def smooth_family_dp(fam, ks, host, wls_m, legal_modes, tier_choice,
+                     seg_pen=DP_SEG_PEN, min_len=DP_MIN_INTERIOR_LEN, max_segs=DP_MAX_SEGS):
+    """Stage-1 exact piecewise-constant DP smoother on abstract modes for one (host, family).
+
+    Returns (segments, smoothed_bucket_regrets):
+      segments = [(k0, k1, mode), ...]
+      smoothed_bucket_regrets[k][mode] = (regret_lcb, raw_diff_vs_dp_mode, se)
+    """
+    tier = isa_tier_of(host['bits'])
+    bstats = {}
+    valid_ks = []
+    for k in ks:
+        st = _mode_bucket_stats(wls_m, fam, k, legal_modes, tier, tier_choice)
+        if st:
+            bstats[k] = st
+            valid_ks.append(k)
+    if not valid_ks:
+        return [], {}
+
+    modes_present = sorted({m for st in bstats.values() for m in st}, key=lambda x: MODE_PRIOR_RANK.get(x, 9))
+    if len(modes_present) == 1:
+        only = modes_present[0]
+        return [(valid_ks[0], valid_ks[-1], only)], {k: {only: (0.0, 0.0, 0.004)} for k in valid_ks}
+
+    def seg_cost(seg_ks, mode):
+        wsum, wd, blcb_sum = 0.0, 0.0, 0.0
+        for k in seg_ks:
+            st = bstats[k]
+            if mode not in st:
+                return None
+            d, se = st[mode]
+            w = 1.0 / (se * se)
+            wsum += w
+            wd += w * d
+            trust = 1.0 / (1.0 + (se / 0.025) ** 2)
+            blcb_sum += trust * max(0.0, d - max(0.01, 2.0 * se))
+        mean_d = wd / wsum
+        pool_se = 1.0 / math.sqrt(wsum)
+        pool_lcb = max(0.0, mean_d - max(0.008, 2.0 * pool_se))
+        L = len(seg_ks)
+        tie = 0.0008 * MODE_PRIOR_RANK.get(mode, 5) * L
+        return max(L * pool_lcb, blcb_sum) + tie
+
+    n = len(valid_ks)
+    dp = [{} for _ in range(n + 1)]
+    dp[0][(0, None)] = (0.0, 0, None)
+
+    for i in range(1, n + 1):
+        for j in range(0, i):
+            L = i - j
+            if L < min_len and not (j == 0 or i == n):
+                continue
+            seg_ks = valid_ks[j:i]
+            for m in modes_present:
+                sc = seg_cost(seg_ks, m)
+                if sc is None:
+                    continue
+                for (s, pm), (pcost, _, _) in dp[j].items():
+                    if s >= max_segs or pm == m:
+                        continue
+                    pen = 0.0 if s == 0 else seg_pen
+                    tot = pcost + sc + pen
+                    key = (s + 1, m)
+                    if key not in dp[i] or tot < dp[i][key][0]:
+                        dp[i][key] = (tot, j, pm)
+
+    best_key = min(dp[n], key=lambda k: dp[n][k][0])
+    segs = []
+    cur_i = n
+    cur_s, cur_m = best_key
+    while cur_i > 0:
+        _, prev_j, prev_m = dp[cur_i][(cur_s, cur_m)]
+        segs.append((valid_ks[prev_j], valid_ks[cur_i - 1], cur_m))
+        cur_i = prev_j
+        cur_s -= 1
+        cur_m = prev_m
+    segs.reverse()
+
+    # Build denoised mode regrets relative to each segment's Stage-1 DP winner m_star.
+    # Subtracting delta(m_star) cancels the noisy single-bucket best_k baseline exactly;
+    # a 3-bucket local median filter inside each segment removes 1-bucket VM spikes
+    # without leaking distant sizes (e.g. k=9 NT cost) into tail buckets (k=22..23).
+    smoothed = {}
+    for k0, k1, m_star in segs:
+        seg_ks = [k for k in valid_ks if k0 <= k <= k1]
+        diffs = {m: {} for m in modes_present}
+        ses = {m: {} for m in modes_present}
+        for k in seg_ks:
+            st = bstats[k]
+            if m_star not in st:
+                continue
+            for m in modes_present:
+                if m in st:
+                    diffs[m][k] = 0.0 if m == m_star else (st[m][0] - st[m_star][0])
+                    ses[m][k] = st[m][1] if m == m_star else math.hypot(st[m][1], st[m_star][1])
+
+        for idx, k in enumerate(seg_ks):
+            row_out = {}
+            for m in modes_present:
+                if k not in diffs[m]:
+                    continue
+                if m == m_star:
+                    row_out[m] = (0.0, 0.0, ses[m][k])
+                    continue
+                d_k = diffs[m][k]
+                se_k = ses[m][k]
+                # 3-bucket interior median filter kills isolated 1-bucket spikes on m
+                if 0 < idx < len(seg_ks) - 1:
+                    kp, kn = seg_ks[idx - 1], seg_ks[idx + 1]
+                    if kp in diffs[m] and kn in diffs[m]:
+                        d_k = sorted((diffs[m][kp], d_k, diffs[m][kn]))[1]
+                reg = max(0.0, d_k - max(0.01, 2.0 * se_k))
+                row_out[m] = (reg, max(0.0, d_k), se_k)
+            smoothed[k] = row_out
+
+    return segs, smoothed
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: Decomposed Mode Tree Induction (NO ISA predicates!)
+# ---------------------------------------------------------------------------
+
+def _mode_leaf_best(sub, legal_modes):
+    """Choose best legal abstract mode minimizing denoised regret + tail protection."""
+    if not legal_modes:
+        return None, 1e9, 'empty'
+    if not sub:
+        m = min(legal_modes, key=lambda x: MODE_PRIOR_RANK.get(x, 9))
+        return m, 0.0, 'prior'
+
+    best = None
+    best_loss = 1e9
+    for mode in legal_modes:
+        reg_sum, raw_sum, ok = 0.0, 0.0, True
+        by_m = {}
+        for mach, _, tbl in sub:
+            if mode not in tbl:
+                ok = False
+                break
+            reg, raw, _ = tbl[mode]
+            reg_sum += reg
+            raw_sum += raw
+            by_m[mach] = by_m.get(mach, 0.0) + reg
+        if not ok:
+            continue
+        max_m = max(by_m.values()) if by_m else 0.0
+        eff = reg_sum + 0.20 * max_m
+        key = (round(eff, 4), MODE_PRIOR_RANK.get(mode, 9), round(raw_sum, 5))
+        if best is None or key < best[0]:
+            best = (key, mode, eff, reg_sum)
+            best_loss = eff
+    if best is None:
+        m = min(legal_modes, key=lambda x: MODE_PRIOR_RANK.get(x, 9))
+        return m, (0.0 if not sub else 1e9), 'prior'
+    return best[1], best_loss, 'reg=%.3f n=%d' % (best[3], len(sub))
+
+
+def _mode_pred_penalty(pred, lam):
+    if pred[0] == 'bit':
+        return lam * MODE_FEAT_PENALTY.get(pred[1], 1.1)
+    if pred[0] == 'cache_ge':
+        if pred[1] == 'l3_share_log2':
+            return lam * 0.80
+        if pred[1] in ('l2_log2', 'l1_log2'):
+            return lam * 0.85
+        return lam * 0.92
+    return lam
+
+
+def _mode_preds(sub, hosts, fam, legal_modes, known_erms, forbidden_erms, used_bits, min_hw_machines, allow_erms=True):
+    """Enumerate strictly physical (NON-ISA!) candidate predicates for Stage-2 mode induction."""
+    preds = []
+    has_rep = any(m in ('rep', 'rep_align') for m in legal_modes)
+    # 1. ERMS capability gate (only when ERMS is neither known nor forbidden and rep modes exist).
+    if allow_erms and not known_erms and not forbidden_erms and has_rep:
+        if any('ERMS' in hosts[mach]['bits'] for mach, _, _ in sub):
+            preds.append(('bit', 'ERMS'))
+
+    # 2. Architectural hardware bits (never ISA bits! Fast-REP bits only in REP-capable families).
+    hw_bits = ('FSRM', 'FSRS', 'FZRM', 'L3_INCL', 'AMD') if has_rep else ('AMD',)
+    for feat in hw_bits:
+        if feat in used_bits:
+            continue
+        if feat in ('FSRM', 'FSRS', 'FZRM') and forbidden_erms:
+            continue
+        ym = {mach for mach, _, _ in sub if feat in hosts[mach]['bits']}
+        nm = {mach for mach, _, _ in sub if feat not in hosts[mach]['bits']}
+        if len(ym) >= min_hw_machines and len(nm) >= min_hw_machines:
+            preds.append(('bit', feat))
+
+    # 3. Fixed size thresholds k >= T.
+    ks = sorted({k for _, k, _ in sub})
+    for t in ks[1:]:
+        preds.append(('k_ge', t))
+
+    # 4. Cache-relative thresholds k >= cache_log2 + off.
+    cache_specs = (
+        ('l1_log2', range(-2, 5)),
+        ('l2_log2', range(-4, 4)),
+        ('l3_share_log2', range(-1, 5)),
+        ('l3_log2', range(-4, 3)),
+    )
+    for field, offs in cache_specs:
+        for off in offs:
+            p = ('cache_ge', field, off)
+            y_cnt = sum(1 for mach, k, _ in sub if eval_pred(p, hosts[mach], k))
+            if 0 < y_cnt < len(sub):
+                preds.append(p)
+    return preds
+
+
+def fit_mode_tree(fam, samples, hosts, all_modes, lam, max_depth=4, min_hw_machines=1):
+    """Stage-2 regularized mode tree with physical monotonicity guards (ZERO ISA splits!)."""
+    if len(all_modes) <= 1:
+        only = all_modes[0] if all_modes else 'loop'
+        return Node(choice=only, loss=0.0, stats='single')
+    if not samples:
+        only = min(all_modes, key=lambda x: MODE_PRIOR_RANK.get(x, 9))
+        return Node(choice=only, loss=0.0, stats='prior')
+
+    def legal_for(known_erms, forbidden_erms):
+        return [
+            m for m in all_modes
+            if (not MODE_NEEDS[m] or known_erms) and not (MODE_NEEDS[m] and forbidden_erms)
+        ]
+
+    # Fast-REP bits (FSRM/FSRS/FZRM) must never reduce REP usage (prevents using FSRM as a fake AMD proxy).
+    def bad_fast_rep_split(feat, yn, nn, ys, ns):
+        if feat not in ('FSRM', 'FSRS', 'FZRM'):
+            return False
+        y_rate = sum(1 for m, k, _ in ys if yn.predict(hosts[m], k) in ('rep', 'rep_align')) / max(1, len(ys))
+        n_rate = sum(1 for m, k, _ in ns if nn.predict(hosts[m], k) in ('rep', 'rep_align')) / max(1, len(ns))
+        return y_rate < n_rate - 1e-6
+
+    # Non-temporal streaming (nt) is asymptotically monotonic in size k: once n enters nt at smaller k,
+    # making n even larger must never revert back to cached loop/rep!
+    def bad_nt_reversal(pred, yn, nn, ys, ns):
+        if pred[0] not in ('k_ge', 'cache_ge'):
+            return False
+        n_has_nt = any(nn.predict(hosts[m], k) == 'nt' for m, k, _ in ns)
+        if not n_has_nt:
+            return False
+        y_has_non_nt = any(yn.predict(hosts[m], k) != 'nt' for m, k, _ in ys)
+        return y_has_non_nt
+
     memo = {}
 
-    def solve(sub_idx, depth, known_isa, forbidden_isa, known_bits, used):
-        key = (sub_idx, depth, known_isa, forbidden_isa, known_bits)
+    def solve(sub_idx, depth, known_erms, forbidden_erms, used_bits):
+        key = (sub_idx, depth, known_erms, forbidden_erms, used_bits)
         if key in memo:
             return memo[key]
         sub = [samples[i] for i in sub_idx]
-        legal = legal_cands_for(all_cands, cand_needs, known_isa, forbidden_isa)
-        choice, base_loss = leaf_best(sub, legal, known_bits | known_isa, is_param=is_param, param_name=param_name)
-        if choice is None:
-            fb = legal or all_cands
-            choice = min(fb, key=lambda x: prior_key(x, known_bits | known_isa, is_param=is_param, param_name=param_name))
-        # Tiny raw-regret tie-breaker so pure ISA upgrades win when LCB is tied on both sides
-        raw_tie = 0.05 * sum(w * tbl[choice][0] for _, _, w, tbl in sub if choice in tbl)
-        best_node = Node(
-            choice=choice, loss=base_loss + raw_tie, known_isa=known_isa, forbidden_isa=forbidden_isa,
-            known_bits=known_bits, stats='loss=%.4f n=%d' % (base_loss, len(sub)),
-        )
-        if depth >= max_depth or not sub:
-            memo[key] = best_node
-            return best_node
+        legal = legal_for(known_erms, forbidden_erms)
+        choice, base_loss, stats = _mode_leaf_best(sub, legal)
+        best = Node(choice=choice, loss=base_loss, stats=stats)
+        if depth <= 0 or base_loss <= 1e-4 or len(sub) < 2:
+            memo[key] = best
+            return best
 
-        preds = []
-        for bit in ISA_BITS:
-            if bit in known_isa or bit in forbidden_isa or ('bit', bit) in used:
-                continue
-            if bit == 'ZMM' and 'AVX512' not in known_isa:
-                continue
-            if any(bit in cand_needs.get(c, ()) for c in all_cands) or (
-                is_param and any(bit in hosts[s[0]]['bits'] for s in sub) and any(bit not in hosts[s[0]]['bits'] for s in sub)
-            ):
-                preds.append((('bit', bit), not is_param))
-        for bit in MICROARCH_BITS:
-            p = ('bit', bit)
-            if p in used:
-                continue
-            if bit in ('FSRM', 'FSRS') and 'ERMS' not in known_isa:
-                continue
-            ym = {samples[i][0] for i in sub_idx if bit in hosts[samples[i][0]]['bits']}
-            nm = {samples[i][0] for i in sub_idx if bit not in hosts[samples[i][0]]['bits']}
-            if ym and nm:
-                if bit == 'AMD' and (len(ym) < min_vendor_machines or len(nm) < min_vendor_machines):
+        cands_p = _mode_preds(sub, hosts, fam, all_modes, known_erms, forbidden_erms, used_bits, min_hw_machines)
+        # Diverse candidate selection: keep ALL hardware bits + top 2 per threshold family
+        # so shifted cache thresholds never crowd out AMD or l3_share_log2!
+        by_group = collections.defaultdict(list)
+        for p in cands_p:
+            pen = _mode_pred_penalty(p, lam)
+            if p == ('bit', 'ERMS'):
+                y_idx = tuple(i for i in sub_idx if 'ERMS' in hosts[samples[i][0]]['bits'])
+                n_idx = tuple(i for i in sub_idx if 'ERMS' not in hosts[samples[i][0]]['bits'])
+                if not y_idx:
                     continue
-                preds.append((p, False))
-
-        for pred, is_cap in preds:
-            y_idx = tuple(i for i in sub_idx if eval_pred(pred, hosts[samples[i][0]]))
-            n_idx = tuple(i for i in sub_idx if not eval_pred(pred, hosts[samples[i][0]]))
-            if not is_cap and (not y_idx or not n_idx):
-                continue
-            if is_cap and not y_idx:
-                continue
-
-            bit = pred[1]
-            y_isa = known_isa | (ISA_IMPLIES[bit] if bit in ISA_IMPLIES else frozenset())
-            n_forb = forbidden_isa | (ISA_FORBIDS[bit] if bit in ISA_FORBIDS else frozenset())
-            y_bits = known_bits | {bit}
-
-            yes_node = solve(y_idx, depth + 1, y_isa, forbidden_isa, y_bits, used | {pred})
-            # Capability bits (SSE42/AVX2/AVX512/ZMM/ERMS) may only split when a measured sample
-            # on the yes-branch actually routes to a kernel requiring that bit.
-            if is_cap and not measured_uses_bit(yes_node, y_idx, samples, hosts, bit, cand_needs):
-                continue
-            # FSRM/FSRS strictly accelerate REP MOVSB/STOSB; never use them backwards to forbid REP.
-            if bit in ('FSRM', 'FSRS') and not measured_uses_bit(yes_node, y_idx, samples, hosts, 'ERMS', cand_needs):
-                continue
-            if n_idx:
-                no_node = solve(n_idx, depth + 1, known_isa, n_forb, known_bits, used | {pred})
-                tot = yes_node.loss + no_node.loss + pred_penalty(pred, lam)
+                _, yl, _ = _mode_leaf_best([samples[i] for i in y_idx], legal_for(True, False))
+                nl = _mode_leaf_best([samples[i] for i in n_idx], legal_for(False, True))[1] if n_idx else 0.0
+                by_group[('bit', p[1])].append((yl + nl + pen, p, y_idx, n_idx))
             else:
-                # Safe domain-prior fallback on unmeasured ISA tiers (avoids projecting
-                # AVX-512 vzeroupper penalties onto unmeasured !AVX512 / !ZMM / !ERMS CPUs).
-                no_node = prior_capability_tree(all_cands, cand_needs, known_isa, n_forb, known_bits)
-                tot = yes_node.loss + pred_penalty(pred, lam)
-
-            if yes_node.choice is not None and no_node.choice is not None and yes_node.choice == no_node.choice:
-                continue
-            if tot < best_node.loss - 1e-6:
-                best_node = Node(
-                    pred=pred, yes=yes_node, no=no_node, loss=tot,
-                    known_isa=known_isa, forbidden_isa=forbidden_isa, known_bits=known_bits,
-                )
-
-        memo[key] = best_node
-        return best_node
-
-    return solve(tuple(range(len(samples))), 0, frozenset(), frozenset(), frozenset(), frozenset())
-
-
-def fit_regime_tree(fam, samples, hosts, all_cands, cand_needs, gen_lo, lam, min_vendor_machines=1):
-    """Globally-optimal monotonic physical regime tree for a size-class family pick_<fam>(f, k).
-
-    Enforces memory-hierarchy monotonicity:
-      - copy_no / fill: small_vec (< k_mid) -> mid (k_mid <= k < k_nt) -> large_nt (>= k_nt)
-      - copy_of:        small_vec (< k_mid) -> mid (>= k_mid)
-      - copy_ob/cmp/chr: at most one monotonic size split (< k_split vs >= k_split)
-    Each regime selects its kernel via exact capability-safe fit_scalar_optimal().
-    """
-    if not samples:
-        return prior_capability_tree(all_cands, cand_needs)
-
-    all_idx = tuple(range(len(samples)))
-    ks_present = sorted({k for _, k, _, _ in samples})
-    regime_memo = {}
-
-    def fit_regime(sub_idx, cands):
-        ckey = (sub_idx, tuple(cands))
-        if ckey not in regime_memo:
-            sub = [samples[i] for i in sub_idx]
-            regime_memo[ckey] = fit_scalar_optimal(
-                sub, hosts, cands, cand_needs, lam=lam, max_depth=4,
-                min_vendor_machines=min_vendor_machines,
-            )
-        return regime_memo[ckey]
-
-    def wrap_if(pred, yes_node, no_node, loss):
-        if yes_node.choice is not None and no_node.choice is not None and yes_node.choice == no_node.choice:
-            return yes_node
-        return Node(pred=pred, yes=yes_node, no=no_node, loss=loss)
-
-    def monotone_pair(p_lo, p_hi):
-        for h in hosts.values():
-            for k in range(gen_lo, 26):
-                if eval_pred(p_hi, h, k) and not eval_pred(p_lo, h, k):
-                    return False
-        return True
-
-    if fam in ('copy_no', 'fill'):
-        small_cands = [c for c in all_cands if '_rep' not in c and '_nt_' not in c and '_probe_' not in c] or list(all_cands)
-        mid_cands = [c for c in all_cands if '_nt_' not in c] or list(all_cands)
-        large_cands = list(all_cands)
-        mid_preds = (
-            [None]
-            + [('k_ge', t) for t in range(max(gen_lo + 1, 10), 15) if t in ks_present]
-            + [('cache_ge', 'l1_log2', off) for off in range(-4, 1)]
-        )
-        # NT streaming threshold depends on per-core L3 share under load, not total multi-core socket L3.
-        nt_preds = [None] + [('k_ge', t) for t in (21, 22, 23) if t in ks_present]
-
-        # Deduplicate predicates that induce identical partitions on samples (preferring lower penalty)
-        def dedup_preds(preds):
-            seen = {}
-            out = [None] if None in preds else []
-            for p in preds:
-                if p is None:
+                y_idx = tuple(i for i in sub_idx if eval_pred(p, hosts[samples[i][0]], samples[i][1]))
+                n_idx = tuple(i for i in sub_idx if not eval_pred(p, hosts[samples[i][0]], samples[i][1]))
+                if len(y_idx) < 2 or len(n_idx) < 2:
                     continue
-                mask = tuple(eval_pred(p, hosts[samples[i][0]], samples[i][1]) for i in all_idx)
-                if not any(mask) or all(mask):
-                    continue
-                pen = pred_penalty(p, lam)
-                if mask not in seen or pen < seen[mask][0]:
-                    seen[mask] = (pen, p)
-            out += [p for _, p in seen.values()]
-            return out
+                _, yl, _ = _mode_leaf_best([samples[i] for i in y_idx], legal)
+                _, nl, _ = _mode_leaf_best([samples[i] for i in n_idx], legal)
+                grp = ('bit', p[1]) if p[0] == 'bit' else (p[0], p[1] if p[0] == 'cache_ge' else 'k')
+                by_group[grp].append((yl + nl + pen, p, y_idx, n_idx))
 
-        mid_preds = dedup_preds(mid_preds)
-        nt_preds = dedup_preds(nt_preds)
+        top = []
+        per_grp = 1 if depth >= 4 else 2
+        for grp, items in by_group.items():
+            items.sort(key=lambda x: x[0])
+            top.extend(items[:(1 if grp[0] == 'bit' else per_grp)])
+        top.sort(key=lambda x: x[0])
 
-        best = None
-        for p_nt in nt_preds:
-            if p_nt is not None:
-                large_idx = tuple(i for i in all_idx if eval_pred(p_nt, hosts[samples[i][0]], samples[i][1]))
-                below_nt = tuple(i for i in all_idx if not eval_pred(p_nt, hosts[samples[i][0]], samples[i][1]))
-                if not large_idx or not below_nt:
+        for _, p, y_idx, n_idx in top:
+            pen = _mode_pred_penalty(p, lam)
+            if p == ('bit', 'ERMS'):
+                y_depth = depth if not n_idx else depth - 1
+                yn = solve(y_idx, y_depth, True, False, used_bits | {'ERMS'})
+                nsub_idx = n_idx if n_idx else sub_idx
+                nn = solve(nsub_idx, depth - 1, False, True, used_bits | {'ERMS'})
+                uses_rep = any(yn.predict(hosts[samples[i][0]], samples[i][1]) in ('rep', 'rep_align') for i in y_idx)
+                if not uses_rep:
                     continue
-                t_large = fit_regime(large_idx, large_cands)
-                nt_pen = pred_penalty(p_nt, lam)
+                tot = yn.loss + (nn.loss if n_idx else 0.0) + pen
             else:
-                large_idx, below_nt, t_large, nt_pen = (), all_idx, None, 0.0
-
-            for p_mid in mid_preds:
-                if p_mid is not None:
-                    if p_nt is not None and not monotone_pair(p_mid, p_nt):
-                        continue
-                    mid_idx = tuple(i for i in below_nt if eval_pred(p_mid, hosts[samples[i][0]], samples[i][1]))
-                    small_idx = tuple(i for i in below_nt if not eval_pred(p_mid, hosts[samples[i][0]], samples[i][1]))
-                    if not mid_idx or not small_idx:
-                        continue
-                    t_mid = fit_regime(mid_idx, mid_cands)
-                    t_small = fit_regime(small_idx, small_cands)
-                    mid_pen = pred_penalty(p_mid, lam)
-                    sub_loss = t_mid.loss + t_small.loss + mid_pen
-                    sub_node = wrap_if(p_mid, t_mid, t_small, sub_loss)
-                else:
-                    t_mid = fit_regime(below_nt, mid_cands)
-                    sub_loss = t_mid.loss
-                    sub_node = t_mid
-
-                if p_nt is not None:
-                    tot = t_large.loss + sub_loss + nt_pen
-                    node = wrap_if(p_nt, t_large, sub_node, tot)
-                else:
-                    tot = sub_loss
-                    node = sub_node
-
-                if best is None or tot < best[0] - 1e-6:
-                    best = (tot, node)
-        return best[1]
-
-    if fam == 'copy_of':
-        small_cands = [c for c in all_cands if '_rep' not in c] or list(all_cands)
-        mid_cands = list(all_cands)
-        split_preds = (
-            [None]
-            + [('k_ge', t) for t in range(max(gen_lo + 1, 10), 17) if t in ks_present]
-            + [('cache_ge', 'l1_log2', off) for off in range(-4, 1)]
-        )
-        best = None
-        for p in split_preds:
-            if p is None:
-                node = fit_regime(all_idx, mid_cands)
-                tot = node.loss
-            else:
-                hi_idx = tuple(i for i in all_idx if eval_pred(p, hosts[samples[i][0]], samples[i][1]))
-                lo_idx = tuple(i for i in all_idx if not eval_pred(p, hosts[samples[i][0]], samples[i][1]))
-                if not hi_idx or not lo_idx:
+                nbits = used_bits | ({p[1]} if p[0] == 'bit' else frozenset())
+                yn = solve(y_idx, depth - 1, known_erms, forbidden_erms, nbits)
+                nn = solve(n_idx, depth - 1, known_erms, forbidden_erms, nbits)
+                ys = [samples[i] for i in y_idx]
+                ns = [samples[i] for i in n_idx]
+                if p[0] == 'bit' and bad_fast_rep_split(p[1], yn, nn, ys, ns):
                     continue
-                t_hi = fit_regime(hi_idx, mid_cands)
-                t_lo = fit_regime(lo_idx, small_cands)
-                tot = t_hi.loss + t_lo.loss + pred_penalty(p, lam)
-                node = wrap_if(p, t_hi, t_lo, tot)
-            if best is None or tot < best[0] - 1e-6:
-                best = (tot, node)
-        return best[1]
+                if bad_nt_reversal(p, yn, nn, ys, ns):
+                    continue
+                tot = yn.loss + nn.loss + pen
+            if tot + 1e-6 < best.loss:
+                best = Node(pred=p, yes=yn, no=nn, loss=tot)
 
-    # Pure vector families (copy_ob, cmp, chr): 1 regime or at most 1 clean size split.
-    split_preds = (
-        [None]
-        + [('k_ge', t) for t in ks_present[1:]]
-        + [('cache_ge', ck, off) for ck in ('l1_log2', 'l2_log2') for off in (-2, -1, 0, 1)]
+        memo[key] = best
+        return best
+
+    tree = solve(tuple(range(len(samples))), max_depth, False, False, frozenset())
+    return simplify_tree(tree)
+
+
+def compose_mode_and_isa(mode_node, mode_trees, known_bits=frozenset(), known_isa=frozenset(), forbidden_isa=frozenset()):
+    """Substitute each abstract mode leaf with its capability-safe ISA ladder subtree."""
+    if mode_node.choice is not None:
+        sub = mode_trees[mode_node.choice]
+        return _stamp_context(sub, known_bits=known_bits, known_isa=known_isa, forbidden_isa=forbidden_isa)
+    p = mode_node.pred
+    yk_bits = known_bits | ({p[1]} if p[0] == 'bit' else frozenset())
+    yk_isa = known_isa | (ISA_IMPLIES[p[1]] if p[0] == 'bit' and p[1] in ISA_IMPLIES else frozenset())
+    nf_isa = forbidden_isa | (ISA_FORBIDS[p[1]] if p[0] == 'bit' and p[1] in ISA_FORBIDS else frozenset())
+    yn = compose_mode_and_isa(mode_node.yes, mode_trees, yk_bits, yk_isa, forbidden_isa)
+    nn = compose_mode_and_isa(mode_node.no, mode_trees, known_bits, known_isa, nf_isa)
+    return simplify_tree(Node(pred=p, yes=yn, no=nn, known_isa=known_isa, forbidden_isa=forbidden_isa, known_bits=known_bits))
+
+
+def _stamp_context(node, known_bits=frozenset(), known_isa=frozenset(), forbidden_isa=frozenset()):
+    """Propagate outer branch facts (AMD, ERMS, etc.) into leaf metadata for clean JCC emission."""
+    if node.choice is not None:
+        return Node(
+            choice=node.choice,
+            loss=node.loss,
+            known_isa=node.known_isa | known_isa,
+            forbidden_isa=node.forbidden_isa | forbidden_isa,
+            known_bits=node.known_bits | known_bits,
+            stats=node.stats,
+        )
+    p = node.pred
+    yk_bits = known_bits | ({p[1]} if p[0] == 'bit' else frozenset())
+    yk_isa = known_isa | (ISA_IMPLIES[p[1]] if p[0] == 'bit' and p[1] in ISA_IMPLIES else frozenset())
+    nf_isa = forbidden_isa | (ISA_FORBIDS[p[1]] if p[0] == 'bit' and p[1] in ISA_FORBIDS else frozenset())
+    return Node(
+        pred=p,
+        yes=_stamp_context(node.yes, yk_bits, yk_isa, forbidden_isa),
+        no=_stamp_context(node.no, known_bits, known_isa, nf_isa),
+        loss=node.loss,
+        known_isa=node.known_isa | known_isa,
+        forbidden_isa=node.forbidden_isa | forbidden_isa,
+        known_bits=node.known_bits | known_bits,
     )
-    best = None
-    for p in split_preds:
-        if p is None:
-            node = fit_regime(all_idx, all_cands)
-            tot = node.loss
-        else:
-            hi_idx = tuple(i for i in all_idx if eval_pred(p, hosts[samples[i][0]], samples[i][1]))
-            lo_idx = tuple(i for i in all_idx if not eval_pred(p, hosts[samples[i][0]], samples[i][1]))
-            if len(hi_idx) < 2 or len(lo_idx) < 2:
-                continue
-            t_hi = fit_regime(hi_idx, all_cands)
-            t_lo = fit_regime(lo_idx, all_cands)
-            tot = t_hi.loss + t_lo.loss + 2.0 * pred_penalty(p, lam)
-            node = wrap_if(p, t_hi, t_lo, tot)
-        if best is None or tot < best[0] - 1e-6:
-            best = (tot, node)
-    return best[1]
 
 
 def fit_model(src, hosts, wls, train_machines):
-    """Induce all scalar, parameter, fixed-unroll, and size-class if-trees on train_machines."""
-    n_m = max(1, len(train_machines))
-    # Gentle MDL scaling as fleet grows; require >= 2 machines per side on vendor splits once fleet >= 5.
-    scale = math.sqrt(n_m / 3.0) if n_m > 3 else 1.0
-    min_vendor = 2 if n_m >= 5 else 1
+    """Fit full 2-stage DP + Mode x ISA dispatch model on train_machines."""
+    n_m = len(train_machines)
+    scale = math.sqrt(max(1, n_m) / 5.0)
+    min_hw = 1 if n_m <= 6 else max(2, int(round(0.05 * n_m)))
+    min_dev = 2 if n_m >= 2 else 1
 
     scalar_trees = {}
     for slot in src.slots:
         cands = sorted({objective.strip_jcc(c) for c in src.candidates[slot]})
         samples = [(m, None, 1.0, wls[m][slot]) for m in train_machines if slot in wls[m]]
-        scalar_trees[slot] = fit_scalar_optimal(
+        scalar_trees[slot] = fit_scalar_tree(
             samples, hosts, cands, src.base_needs,
-            lam=BASE_LAM_SCALAR * scale, max_depth=4, min_vendor_machines=min_vendor,
+            lam_vendor=SCALAR_VENDOR_LAM * scale,
+            min_vendor_machines=min_hw,
+            min_dev_machines=min_dev,
         )
 
     param_trees = {}
     for p in src.params:
-        cands = list(SETTINGS[p])
         samples = [(m, None, 1.0, wls[m][p]) for m in train_machines if p in wls[m]]
-        param_trees[p] = fit_scalar_optimal(
-            samples, hosts, cands, {},
-            lam=BASE_LAM_PARAM * scale, max_depth=3, is_param=True, param_name=p,
-            min_vendor_machines=min_vendor,
+        param_trees[p] = _fit_param_tree(
+            samples, hosts, SETTINGS[p], p, lam=BASE_LAM_PARAM * scale, min_vendor_machines=min_hw,
         )
 
     fixed_trees = {}
     class_trees = {}
+    mode_trees_by_fam = {}
+    dp_smooth_by_fam = {}
     family_meta = {}
+
     for fam in FAMILIES:
         fixed_ks, gen_lo, cand_ranges = src.family_structure(fam)
         family_meta[fam] = (fixed_ks, gen_lo, cand_ranges)
+        # Low buckets k < gen_lo are only reachable from pure SSE2 entries: always safe SSE2 prior.
         for kf in fixed_ks:
-            kcands = sorted(c for c, (lo, hi) in cand_ranges.items() if lo <= kf <= hi)
-            samples = [(m, kf, 1.0, wls[m]['%s.%d' % (fam, kf)]) for m in train_machines if '%s.%d' % (fam, kf) in wls[m]]
-            fixed_trees[(fam, kf)] = fit_scalar_optimal(
-                samples, hosts, kcands, src.base_needs,
-                lam=BASE_LAM_SCALAR * scale, max_depth=4, min_vendor_machines=min_vendor,
-            )
-        # General range k >= gen_lo (every candidate covers [gen_lo, 63])
+            kcands = sorted(c for c, (lo, hi) in cand_ranges.items() if lo <= kf <= hi and 'ERMS' not in src.base_needs.get(c, ()))
+            if not kcands:
+                kcands = sorted(c for c, (lo, hi) in cand_ranges.items() if lo <= kf <= hi)
+            fixed_trees[(fam, kf)] = prior_capability_tree(kcands, src.base_needs)
+
         gcands = sorted(c for c, (lo, hi) in cand_ranges.items() if lo <= gen_lo and hi >= 63)
-        samples = [
-            (m, k, 1.0, wls[m]['%s.%d' % (fam, k)])
-            for m in train_machines for k in range(gen_lo, 26)
-            if '%s.%d' % (fam, k) in wls[m]
-        ]
-        class_trees[fam] = fit_regime_tree(
-            fam, samples, hosts, gcands, src.base_needs, gen_lo,
-            lam=BASE_LAM_CLASS * scale, min_vendor_machines=min_vendor,
-        )
+        all_modes = sorted({kernel_mode(fam, c) for c in gcands}, key=lambda x: MODE_PRIOR_RANK.get(x, 9))
+        tier_choice, isa_trees = resolve_mode_isa_map(fam, gcands, src.base_needs, hosts, wls, train_machines, gen_lo)
+
+        # Stage 1: DP smooth every training host's curve for this family.
+        dp_info = {}
+        stage2_samples = []
+        for m in train_machines:
+            h = hosts[m]
+            if fam in ('cmp', 'chr') and 'AVX512' not in h['bits']:
+                # Non-AVX512 hosts cannot distinguish w256 vs w512; keep them out of width tree fitting.
+                continue
+            ks = [k for k in range(gen_lo, 26) if '%s.%d' % (fam, k) in wls[m]]
+            legal_m = [mode for mode in all_modes if MODE_NEEDS[mode] <= h['bits']]
+            segs, smoothed = smooth_family_dp(fam, ks, h, wls[m], legal_m, tier_choice)
+            dp_info[m] = (segs, smoothed)
+            for k, row in smoothed.items():
+                stage2_samples.append((m, k, row))
+        dp_smooth_by_fam[fam] = dp_info
+
+        # Stage 2: Fit physical mode tree & compose with canonical ISA ladders.
+        if fam in ('cmp', 'chr'):
+            width_tree = fit_mode_tree(
+                fam, stage2_samples, hosts, ['w256', 'w512'],
+                lam=BASE_LAM_WIDTH * scale, max_depth=3, min_hw_machines=min_hw,
+            )
+            mode_trees_by_fam[fam] = width_tree
+            # Hoist AVX512 outside the width tree so non-AVX512 CPUs never test k_wide!
+            hi_tree = _replace_leaves(width_tree, {'w256': tier_choice[('w256', 'evex')], 'w512': tier_choice[('w512', 'evex512')]},
+                                      known_isa=ISA_IMPLIES['AVX512'], known_bits=frozenset({'SSE42', 'AVX2', 'AVX512'}))
+            lo_a2 = Node(choice=tier_choice[('w256', 'avx2')], known_isa=ISA_IMPLIES['AVX2'],
+                         forbidden_isa=ISA_FORBIDS['AVX512'], known_bits=frozenset({'SSE42', 'AVX2'}), stats='canon')
+            lo_s2 = Node(choice=tier_choice[('w256', 'sse2')], known_isa=frozenset(),
+                         forbidden_isa=ISA_FORBIDS['AVX2'], known_bits=frozenset(), stats='canon')
+            lo_tree = Node(pred=('bit', 'AVX2'), yes=lo_a2, no=lo_s2, forbidden_isa=ISA_FORBIDS['AVX512'])
+            class_trees[fam] = simplify_tree(Node(pred=('bit', 'AVX512'), yes=hi_tree, no=lo_tree))
+        else:
+            mtree = fit_mode_tree(
+                fam, stage2_samples, hosts, all_modes,
+                lam=BASE_LAM_MODE * scale, max_depth=4, min_hw_machines=min_hw,
+            )
+            mode_trees_by_fam[fam] = mtree
+            class_trees[fam] = compose_mode_and_isa(mtree, isa_trees)
 
     return {
         'scalar': scalar_trees,
         'param': param_trees,
         'fixed': fixed_trees,
         'class': class_trees,
+        'mode_trees': mode_trees_by_fam,
+        'dp_smooth': dp_smooth_by_fam,
         'family_meta': family_meta,
     }
 
 
+def _replace_leaves(node, mapping, known_isa=frozenset(), forbidden_isa=frozenset(), known_bits=frozenset()):
+    if node.choice is not None:
+        return Node(
+            choice=mapping[node.choice], loss=node.loss,
+            known_isa=known_isa, forbidden_isa=forbidden_isa, known_bits=known_bits, stats=node.stats,
+        )
+    p = node.pred
+    yk = known_bits | ({p[1]} if p[0] == 'bit' else frozenset())
+    return simplify_tree(Node(
+        pred=p,
+        yes=_replace_leaves(node.yes, mapping, known_isa, forbidden_isa, yk),
+        no=_replace_leaves(node.no, mapping, known_isa, forbidden_isa, known_bits),
+        known_isa=known_isa, forbidden_isa=forbidden_isa, known_bits=known_bits,
+    ))
+
+
+# ---------------------------------------------------------------------------
+# CPU bitset enumeration, bundle extraction, prediction, strict validation
+# ---------------------------------------------------------------------------
+
 def valid_cpu_bitsets():
-    """All physically valid x86-64 CPUID feature combinations for bundle enumeration."""
+    """All physically valid x86-64 CPUID feature combinations for bundle/dispatch verification."""
     tiers = [
         frozenset(),
         frozenset({'SSE42'}),
@@ -726,7 +1330,6 @@ def valid_cpu_bitsets():
     ]
     out = []
     for tier in tiers:
-        # On x86-64, AVX512 without ZMM only exists on Intel Skylake/Cascade Lake (never AMD).
         amd_opts = (False,) if ('AVX512' in tier and 'ZMM' not in tier) else (False, True)
         for amd in amd_opts:
             jcc_opts = (False, True) if (not amd and 'AVX2' in tier and 'ZMM' not in tier) else (False,)
@@ -736,18 +1339,25 @@ def valid_cpu_bitsets():
                     for fsrm in fsrm_opts:
                         fsrs_opts = (False, True) if erms else (False,)
                         for fsrs in fsrs_opts:
-                            b = set(tier)
-                            if amd:
-                                b.add('AMD')
-                            if jcc:
-                                b.add('JCC')
-                            if erms:
-                                b.add('ERMS')
-                            if fsrm:
-                                b.add('FSRM')
-                            if fsrs:
-                                b.add('FSRS')
-                            out.append(frozenset(b))
+                            fzrm_opts = (False, True) if fsrm else (False,)
+                            for fzrm in fzrm_opts:
+                                for l3_incl in (False, True):
+                                    b = set(tier)
+                                    if amd:
+                                        b.add('AMD')
+                                    if jcc:
+                                        b.add('JCC')
+                                    if erms:
+                                        b.add('ERMS')
+                                    if fsrm:
+                                        b.add('FSRM')
+                                    if fsrs:
+                                        b.add('FSRS')
+                                    if fzrm:
+                                        b.add('FZRM')
+                                    if l3_incl:
+                                        b.add('L3_INCL')
+                                    out.append(frozenset(b))
     return out
 
 
@@ -771,16 +1381,15 @@ def extract_bundles(src, model):
     bundles = []
     by_key = {}
     bit_to_bundle = {}
-    # Order bitsets from lowest tier to highest so base is ALWAYS index 0 and names are canonical!
     all_bitsets = sorted(
         valid_cpu_bitsets(),
         key=lambda b: (
             'AVX512' in b, 'ZMM' in b, 'AVX2' in b, 'SSE42' in b,
-            'JCC' in b, 'AMD' in b, 'ERMS' in b, 'FSRM' in b, 'FSRS' in b,
+            'JCC' in b, 'AMD' in b, 'ERMS' in b, 'FSRM' in b, 'FSRS' in b, 'FZRM' in b, 'L3_INCL' in b,
         ),
     )
     for bits in all_bitsets:
-        host = {'bits': bits, 'l1_log2': 15, 'l2_log2': 18, 'l3_log2': 24}
+        host = {'bits': bits, 'l1_log2': 15, 'l2_log2': 18, 'l3_log2': 24, 'l3_share_log2': 20}
         jcc = 'JCC' in bits
         fns = tuple(
             model['scalar'][s].predict(host) + ('_jcc' if jcc else '')
@@ -789,10 +1398,9 @@ def extract_bundles(src, model):
         params = tuple(model['param'][p].predict(host) for p in src.params)
         key = (fns, params, jcc)
         if key not in by_key:
-            # Only distinguish a vendor or REP feature if it changes the table.
             bname = bundle_name_of(bits)
             if any(b['name'] == bname for b in bundles):
-                suffix = [x.lower() for x in ('AMD', 'ERMS', 'FSRM', 'FSRS') if x in bits]
+                suffix = [x.lower() for x in ('AMD', 'ERMS', 'FSRM', 'FSRS', 'FZRM', 'L3_INCL') if x in bits]
                 bname += '_' + ('_'.join(suffix) or str(len(bundles)))
             needs = set()
             for fn in fns:
@@ -808,15 +1416,12 @@ def extract_bundles(src, model):
             })
         bit_to_bundle[bits] = by_key[key]
 
-    # Exact minimal decision tree for str_pick_bundle(f) -> u32
-    # Fixed capability-safe split order guarantees safety even for arbitrary synthetic bitmasks.
-    split_order = ('AVX512', 'ZMM', 'AVX2', 'SSE42', 'AMD', 'JCC', 'ERMS', 'FSRM', 'FSRS')
+    split_order = ('AVX512', 'ZMM', 'AVX2', 'SSE42', 'AMD', 'JCC', 'ERMS', 'FSRM', 'FSRS', 'FZRM', 'L3_INCL')
 
     def build_picker(bsets, used=frozenset()):
         targets = {bit_to_bundle[b] for b in bsets}
         if len(targets) == 1:
             return Node(choice=str(next(iter(targets))))
-        # Pick the first capability-safe predicate in split_order that actually separates targets
         best = None
         for feat in split_order:
             if feat in used:
@@ -825,7 +1430,6 @@ def extract_bundles(src, model):
             ns = [b for b in bsets if feat not in b]
             if not ys or not ns:
                 continue
-            # Always guard higher ISA by lower ISA (e.g. don't test ZMM before AVX512)
             if feat == 'ZMM' and 'AVX512' not in used:
                 continue
             if feat == 'JCC' and 'AVX2' not in used and 'AVX512' not in used:
@@ -842,9 +1446,7 @@ def extract_bundles(src, model):
             if node.n_leaves() == len(targets):
                 break
         if best is None:
-            # Fallback pick most common safe bundle
-            c = min(targets)
-            return Node(choice=str(c))
+            return Node(choice=str(min(targets)))
         return best
 
     picker = build_picker(all_bitsets)
@@ -852,7 +1454,7 @@ def extract_bundles(src, model):
 
 
 def predict_host(src, model, host):
-    """Predict full 371-slot table + params for any host facts dict."""
+    """Predict full table + params for any host facts dict."""
     jcc = 'JCC' in host['bits']
     suf = '_jcc' if jcc else ''
     out = {}
@@ -891,9 +1493,16 @@ def validate_run(src, run, host_wls=None):
     else:
         try:
             l1d, l2, l3 = int(run.meta['l1d_kb']), int(run.meta['l2_kb']), int(run.meta['l3_kb'])
+            l3_sh = int(run.meta['l3_sharing'])
             fsrm, fsrs = int(run.meta['fsrm']), int(run.meta['fsrs'])
-            if l1d <= 0 or l2 <= 0 or l3 <= 0 or fsrm not in (0, 1) or fsrs not in (0, 1):
-                errors.append('%s: invalid metadata values l1d=%d l2=%d l3=%d fsrm=%d fsrs=%d' % (tag, l1d, l2, l3, fsrm, fsrs))
+            fzrm, l3_incl = int(run.meta['fzrm']), int(run.meta['l3_incl'])
+            for hkey in ('eax1', 'ecx1', 'ebx7', 'ecx7', 'edx7', 'eax7_1', 'ecx81', 'eax821', 'cache_flags'):
+                int(run.meta[hkey], 0)
+            if (l1d <= 0 or l2 <= 0 or l3 <= 0 or l3_sh < 0
+                    or fsrm not in (0, 1) or fsrs not in (0, 1) or fzrm not in (0, 1) or l3_incl not in (0, 1)):
+                errors.append('%s: invalid metadata values l1d=%d l2=%d l3=%d l3_sh=%d fsrm=%d fsrs=%d fzrm=%d l3_incl=%d' % (
+                    tag, l1d, l2, l3, l3_sh, fsrm, fsrs, fzrm, l3_incl,
+                ))
         except ValueError as exc:
             errors.append('%s: non-integer metadata: %s' % (tag, exc))
 
@@ -929,13 +1538,7 @@ def validate_run(src, run, host_wls=None):
             tag, len(missing_slots), ', '.join(missing_slots[:8]),
         ))
 
-    extra_cands = []
-    missing_cands = []
-    bad_jcc = []
-    bad_skip = []
-    missing_meas = []
-    incomplete_wls = []
-
+    extra_cands, missing_cands, bad_jcc, bad_skip, missing_meas, incomplete_wls = [], [], [], [], [], []
     for slot, exp in sorted(exp_map.items()):
         is_param = slot in src.params
         if slot in run.cands:
@@ -964,11 +1567,10 @@ def validate_run(src, run, host_wls=None):
         if len(exp) < 2:
             continue
 
-        # Determine whether explicit S (skip) is allowed for this slot.
         can_skip = False
         if '.' in slot:
             _, ks = slot.split('.', 1)
-            can_skip = ks.isdigit() and int(ks) < src.grid_from
+            can_skip = ks.isdigit() and int(ks) < src.class_from
         elif slot in src.param_kernels:
             kname = src.param_kernels[slot]
             can_skip = not (set(UNITS[src.unit[kname]]) <= bits)
@@ -1060,20 +1662,14 @@ def decide(root=ROOT, fleet_dir=None, exclude=(), bootstrap=False, expected_slug
 
 
 def diff_predictions(pred_a, pred_b):
-    """Compact human-readable list of differing slots between two predict_host() dicts.
-
-    Groups consecutive size classes of the same family with identical (a, b) pair,
-    e.g. 'copy_no[12..21]: copy_no_rep -> copy_no_loop_avx2'.
-    """
+    """Compact human-readable list of differing slots between two predict_host() dicts."""
     diffs = []
-    # Scalar & param slots first
     for k in pred_a:
         if '.' in k:
             continue
         va, vb = pred_a[k], pred_b.get(k)
         if va != vb:
             diffs.append('%s: %s -> %s' % (k, va, vb))
-    # Size-class families grouped by contiguous k runs
     for fam in FAMILIES:
         runs = []
         for k in range(64):
@@ -1109,8 +1705,7 @@ def make(root=ROOT, fleet_dir=None, exclude=(), bootstrap=False):
             out.append(indent + '.%s = %s,' % (s, fmt_param(bundle['params'][s])))
         return '\n'.join(out)
 
-    # Initial safe SSE2 str_table (used before @ctor runs)
-    base_host = {'bits': frozenset(), 'l1_log2': 15, 'l2_log2': 18, 'l3_log2': 24}
+    base_host = {'bits': frozenset(), 'l1_log2': 15, 'l2_log2': 18, 'l3_log2': 24, 'l3_share_log2': 20}
     base_pred = predict_host(src, model, base_host)
 
     def fmt_initial_table(indent):
@@ -1144,7 +1739,6 @@ def make(root=ROOT, fleet_dir=None, exclude=(), bootstrap=False):
         ]
     text += ['}', '']
 
-    # Emit exact bundle picker if-tree
     text += [
         '@internal',
         'fn str_pick_bundle(f: *const str_facts) -> u32 {',
@@ -1153,25 +1747,25 @@ def make(root=ROOT, fleet_dir=None, exclude=(), bootstrap=False):
         '',
     ]
 
-    # Emit fixed single-bucket unroll pickers + general size-class regime if-trees
     for fam in FAMILIES:
         fty = FAMILY_TYPE[fam]
         fixed_ks, gen_lo, _ = model['family_meta'][fam]
         for kf in fixed_ks:
             text += [
+                '@noinline',
                 'fn pick_%s_%d(f: *const str_facts) -> %s {' % (fam, kf, fty),
                 model['fixed'][(fam, kf)].emit_sk('    ', jcc_mode=True),
                 '}',
                 '',
             ]
         text += [
+            '@noinline',
             'fn pick_%s(f: *const str_facts, k: u32) -> %s {' % (fam, fty),
             model['class'][fam].emit_sk('    ', jcc_mode=True),
             '}',
             '',
         ]
 
-    # Emit str_build_table(t, f, b): populates scalar slots from bundle + size classes on the fly!
     text += [
         '@internal',
         'fn str_build_table(t: *str_table, f: *const str_facts, b: *const str_bundle) {',
@@ -1184,7 +1778,6 @@ def make(root=ROOT, fleet_dir=None, exclude=(), bootstrap=False):
         fixed_ks, _, _ = model['family_meta'][fam]
         for kf in fixed_ks:
             text.append('    t.%s[%d] = pick_%s_%d(f)' % (fam, kf, fam, kf))
-    # Group families with the same gen_lo into compact loops
     by_lo = collections.defaultdict(list)
     for fam in FAMILIES:
         _, gen_lo, _ = model['family_meta'][fam]
@@ -1197,7 +1790,6 @@ def make(root=ROOT, fleet_dir=None, exclude=(), bootstrap=False):
         text.append('    }')
     text += ['}', '']
 
-    # Test-only candidate & kernel discovery tables for dev/lab/bench.c
     text += [
         'when STR_TEST {',
         '    pub const str_candidates: []str_config = {',
@@ -1228,6 +1820,10 @@ def make(root=ROOT, fleet_dir=None, exclude=(), bootstrap=False):
     return '\n'.join(text + [''])
 
 
+# ---------------------------------------------------------------------------
+# Diagnostics, Visualization, Audit & Cross-Validation (--why / --raw / --smooth / --audit)
+# ---------------------------------------------------------------------------
+
 def _eval_model_on_host(src, model, host, host_wls):
     s_reg = []
     for s in src.slots:
@@ -1250,14 +1846,144 @@ def _eval_model_on_host(src, model, host, host_wls):
     return s_reg, c_reg
 
 
+def _char_of_kernel(name):
+    isa = isa_of_kernel(name)
+    if '_rep_align' in name:
+        return 'rep', 'a'
+    if name.endswith('_rep'):
+        return 'rep', 'R'
+    if '_nt_' in name:
+        return isa, 'N'
+    if '_loop_' in name:
+        return isa, 'L'
+    if '_128_' in name:
+        return isa, 'F'
+    if name.endswith('_flags'):
+        return isa, 'f'
+    return isa, {'sse2': 'S', 'sse42': '4', 'avx2': 'A', 'evex': 'E', 'evex512': 'Z'}.get(isa, '?')
+
+
+def raw_view(root=ROOT, fleet_dir=None, color=True):
+    """ANSI 1-char-per-bucket map of raw fleet winners (color = ISA, char = mode)."""
+    src = Sources(root)
+    fdir = Path(fleet_dir) if fleet_dir else Path(root) / 'dev/lab/fleet'
+    runs = objective.load_fleet(fdir)
+    hosts, wls = objective.machine_wls(runs, src.bits)
+    by_m = {r.machine: r for r in runs}
+    paint = lambda isa, ch: ('%s%s%s' % (ANSI_COLORS[isa], ch, ANSI_RESET)) if color else ch
+    dim = lambda ch: ('%s%s%s' % (ANSI_DIM, ch, ANSI_RESET)) if color else ch
+    lines = []
+    if color:
+        lines.append('ISA (color): ' + '  '.join('%s%s%s' % (ANSI_COLORS[u], u, ANSI_RESET) for u in ('sse2', 'sse42', 'avx2', 'evex', 'evex512', 'rep')))
+    lines.append('Mode (char): L=loop  R=rep  a=rep_align  N=nt  F=fix128  -=skip  .=none')
+    lines.append('k (tens):    ' + ''.join(str(k // 10) for k in range(26)))
+    lines.append('k (ones):    ' + ''.join(str(k % 10) for k in range(26)))
+    for fam in FAMILIES:
+        lines.append('\n=== %s ===' % fam)
+        for m in sorted(hosts):
+            r = by_m[m]
+            row = []
+            for k in range(26):
+                slot = '%s.%d' % (fam, k)
+                if slot in wls[m]:
+                    best = min(wls[m][slot], key=lambda c: wls[m][slot][c][0])
+                    isa, ch = _char_of_kernel(best)
+                    row.append(paint(isa, ch))
+                elif slot in r.skipped:
+                    row.append(dim('-'))
+                else:
+                    row.append(dim('.'))
+            lines.append('%-28s %s' % (m[:28], ''.join(row)))
+    return '\n'.join(lines) + '\n'
+
+
+def smooth_view(root=ROOT, fleet_dir=None):
+    """Display Stage-1 DP smoothed runs per host & family alongside raw/LCB regret."""
+    src, hosts, wls, model, _, _ = decide(root, fleet_dir)
+    lines = []
+    for fam in FAMILIES:
+        lines.append('\n=== %s (Stage-1 DP smoothed) ===' % fam)
+        dp_info = model['dp_smooth'][fam]
+        for m in sorted(hosts):
+            if m not in dp_info:
+                lines.append('  %-28s  (canonical non-AVX512)' % m[:28])
+                continue
+            segs, _ = dp_info[m]
+            h = hosts[m]
+            _, gen_lo, cand_ranges = src.family_structure(fam)
+            gcands = sorted(c for c, (lo, hi) in cand_ranges.items() if lo <= gen_lo and hi >= 63)
+            tier_choice, _ = resolve_mode_isa_map(fam, gcands, src.base_needs, hosts, wls, sorted(hosts), gen_lo)
+            tier = isa_tier_of(h['bits'])
+            tot_raw, tot_lcb, n_k = 0.0, 0.0, 0
+            parts = []
+            for k0, k1, mode in segs:
+                c = tier_choice[(mode, tier)]
+                parts.append('%d..%d:%s(%s)' % (k0, k1, mode, isa_of_kernel(c)))
+                for k in range(k0, k1 + 1):
+                    row = wls[m].get('%s.%d' % (fam, k), {})
+                    if c in row:
+                        tot_raw += row[c][0]
+                        tot_lcb += row[c][2]
+                        n_k += 1
+            lines.append('  %-28s  raw=%4.2f%%  lcb=%4.2f%%  |  %s' % (
+                m[:28], 100.0 * tot_raw / max(1, n_k), 100.0 * tot_lcb / max(1, n_k), ' -> '.join(parts),
+            ))
+    return '\n'.join(lines) + '\n'
+
+
+def audit_view(root=ROOT, fleet_dir=None):
+    """Compare induced model vs Stage-1 DP oracle & flag scalar anomalies vs canonical ISA."""
+    src, hosts, wls, model, _, _ = decide(root, fleet_dir)
+    lines = ['=== CLASS MODEL AUDIT (induced model vs raw WLS LCB) ===']
+    for m in sorted(hosts):
+        h = hosts[m]
+        misses = []
+        tot_lcb, n_k = 0.0, 0
+        for fam in FAMILIES:
+            _, gen_lo, _ = model['family_meta'][fam]
+            for k in range(gen_lo, 26):
+                slot = '%s.%d' % (fam, k)
+                if slot not in wls[m]:
+                    continue
+                p = model['class'][fam].predict(h, k)
+                d, _, lcb = wls[m][slot].get(p, (0.5, 0.0, 0.5))
+                tot_lcb += lcb
+                n_k += 1
+                if lcb >= 0.03:
+                    best = min(wls[m][slot], key=lambda c: wls[m][slot][c][0])
+                    misses.append('%s.%d(%s +%0.1f%% vs %s)' % (fam, k, p[len(fam) + 1:], 100.0 * lcb, best[len(fam) + 1:]))
+        lines.append('  %-28s  mean_lcb=%.2f%%  misses(>=3%%)=%d%s' % (
+            m[:28], 100.0 * tot_lcb / max(1, n_k), len(misses),
+            ('  [' + ', '.join(misses[:5]) + (' ...' if len(misses) > 5 else '') + ']') if misses else '',
+        ))
+    lines.append('\n=== SCALAR ANOMALIES (chosen kernel has LCB >= 2% vs best measured) ===')
+    any_anom = False
+    for m in sorted(hosts):
+        h = hosts[m]
+        for s in src.slots:
+            row = wls[m].get(s, {})
+            if not row:
+                continue
+            p = model['scalar'][s].predict(h)
+            if p in row and row[p][2] >= 0.02:
+                any_anom = True
+                best = min(row, key=lambda c: row[c][0])
+                lines.append('  %-28s  %-14s  chosen=%-22s  best=%-22s  delta=+%.1f%% (lcb=+%.1f%%)' % (
+                    m[:28], s, p, best, 100.0 * row[p][0], 100.0 * row[p][2],
+                ))
+    if not any_anom:
+        lines.append('  (none)')
+    return '\n'.join(lines) + '\n'
+
+
 def why(root=ROOT, fleet_dir=None):
     src, hosts, wls, model, bundles, picker = decide(root, fleet_dir)
     lines = []
     say = lines.append
     say('machines (%d): %s' % (
         len(hosts),
-        '; '.join('%s (L1=%dK L2=%dK L3=%dK bits=%s)' % (
-            m, h['l1d_kb'], h['l2_kb'], h['l3_kb'], ','.join(sorted(h['bits']))
+        '; '.join('%s (L1=%dK L2=%dK L3=%dK L3/sh=%dK bits=%s)' % (
+            m, h['l1d_kb'], h['l2_kb'], h['l3_kb'], h['l3_share_kb'], ','.join(sorted(h['bits']))
         ) for m, h in hosts.items()),
     ))
     say('reachable entry bundles (%d): %s' % (len(bundles), ', '.join(b['name'] for b in bundles)))
@@ -1265,7 +1991,12 @@ def why(root=ROOT, fleet_dir=None):
     say('=== BUNDLE PICKER ===')
     say(picker.dump_why('  '))
     say('')
-    say('=== SIZE-CLASS TREES ===')
+    say('=== STAGE-2 MODE TREES (physical predicates only, before ISA composition) ===')
+    for fam in FAMILIES:
+        say('--- %s mode tree (leaves=%d) ---' % (fam, model['mode_trees'][fam].n_leaves()))
+        say(model['mode_trees'][fam].dump_why('  '))
+    say('')
+    say('=== COMPOSED SIZE-CLASS TREES ===')
     for fam in FAMILIES:
         fixed_ks, gen_lo, _ = model['family_meta'][fam]
         say('--- %s (gen k >= %d, leaves=%d) ---' % (fam, gen_lo, model['class'][fam].n_leaves()))
@@ -1297,6 +2028,23 @@ def why(root=ROOT, fleet_dir=None):
             cm = 100.0 * sum(r for f in FAMILIES for _, _, r in cr[f]) / max(1, sum(len(cr[f]) for f in FAMILIES))
             fs = '  '.join('%s=%.2f%%' % (f, 100.0 * sum(r for _, _, r in cr[f]) / max(1, len(cr[f]))) for f in FAMILIES)
             say('  held out %-26s: scalar=%.2f%%  class=%.2f%%  (%s)' % (test_m, sm, cm, fs))
+        # Leave-One-Microarchitecture-Out when multiple machines share (vendor, family, model)
+        by_arch = collections.defaultdict(list)
+        for m in all_m:
+            by_arch[hosts[m]['arch_key']].append(m)
+        if len(by_arch) >= 2 and any(len(ms) > 1 for ms in by_arch.values()):
+            say('')
+            say('=== LEAVE-ONE-ARCH-OUT (LOAO-CV) GENERALIZATION ===')
+            for akey, group in sorted(by_arch.items()):
+                train_m = [m for m in all_m if m not in group]
+                lm = fit_model(src, hosts, wls, train_m)
+                for test_m in group:
+                    sr, cr = _eval_model_on_host(src, lm, hosts[test_m], wls[test_m])
+                    sm = 100.0 * sum(r for _, _, r in sr) / max(1, len(sr))
+                    cm = 100.0 * sum(r for f in FAMILIES for _, _, r in cr[f]) / max(1, sum(len(cr[f]) for f in FAMILIES))
+                    say('  held out arch %s (%-22s): scalar=%.2f%%  class=%.2f%%' % (
+                        'fam=%x/mod=%x' % (akey[1], akey[2]), test_m[:22], sm, cm,
+                    ))
     return '\n'.join(lines) + '\n'
 
 
@@ -1304,12 +2052,25 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('out', nargs='?', help='output path (default stdout)')
     ap.add_argument('--why', action='store_true')
+    ap.add_argument('--raw', action='store_true', help='ANSI 1-char-per-bucket map of raw fleet winners')
+    ap.add_argument('--smooth', action='store_true', help='Stage-1 DP smoothed runs per host & family')
+    ap.add_argument('--audit', action='store_true', help='audit model vs DP oracle and flag scalar anomalies')
+    ap.add_argument('--no-color', action='store_true', help='disable ANSI color in --raw')
     ap.add_argument('--bootstrap', action='store_true', help='emit capability-prior configs.sk without reading fleet')
     ap.add_argument('--fleet', default='', help='fleet directory (default dev/lab/fleet)')
     ap.add_argument('--exclude', default='', help='comma-separated machine slugs to hold out from training')
     args = ap.parse_args()
     fdir = args.fleet or None
     excl = tuple(x.strip() for x in args.exclude.split(',') if x.strip())
+    if args.raw:
+        sys.stdout.write(raw_view(ROOT, fdir, color=not args.no_color))
+        return
+    if args.smooth:
+        sys.stdout.write(smooth_view(ROOT, fdir))
+        return
+    if args.audit:
+        sys.stdout.write(audit_view(ROOT, fdir))
+        return
     if args.why:
         sys.stdout.write(why(ROOT, fdir))
         return

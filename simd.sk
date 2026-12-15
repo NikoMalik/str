@@ -254,9 +254,9 @@ pub fn simd_fill_loop(d: *u8, v: vec, n: usize) -> *void {
     return d
 }
 
-// 1-byte and 2-byte strspn / strcspn scanners across SSE2 (16B) and AVX2 (32B).
+// 1-byte and 2-byte strspn / strcspn scanners across SSE2 (16B), AVX2/EVEX (32B), and EVEX-512 (64B).
 
-@isa(sse2, avx2)
+@isa(sse2, avx2, evex, evex512)
 @requires(from >= s)
 pub fn strcspn_1(from: *const u8, s: *const u8, c: u8) -> usize {
     let needle = vec.splat(i8(c))
@@ -279,7 +279,7 @@ pub fn strcspn_1(from: *const u8, s: *const u8, c: u8) -> usize {
     }
 }
 
-@isa(sse2, avx2)
+@isa(sse2, avx2, evex, evex512)
 @requires(from >= s)
 pub fn strcspn_2(from: *const u8, s: *const u8, c0: u8, c1: u8) -> usize {
     let n0 = vec.splat(i8(c0))
@@ -303,7 +303,7 @@ pub fn strcspn_2(from: *const u8, s: *const u8, c0: u8, c1: u8) -> usize {
     }
 }
 
-@isa(sse2, avx2)
+@isa(sse2, avx2, evex, evex512)
 @requires(from >= s)
 pub fn strspn_1(from: *const u8, s: *const u8, c: u8) -> usize {
     let needle = vec.splat(i8(c))
@@ -324,7 +324,7 @@ pub fn strspn_1(from: *const u8, s: *const u8, c: u8) -> usize {
     }
 }
 
-@isa(sse2, avx2)
+@isa(sse2, avx2, evex, evex512)
 @requires(from >= s)
 pub fn strspn_2(from: *const u8, s: *const u8, c0: u8, c1: u8) -> usize {
     let n0 = vec.splat(i8(c0))
@@ -926,120 +926,31 @@ pub fn strcat(dst: *u8, src: *const u8) -> *u8 {
     return simd_strcat_long(dst, src)
 }
 
-// Unified fixed-size and loop/streaming copy & fill size-class kernels.
-
-@isa(avx2, evex512)
-@kernel(copy_no, 6..6)
-@returns(d)
-pub fn copy_no_128(d: *u8, s: *const u8, n: usize) -> *void {
-    simd_copy_128(d, s, n)
-    return d
-}
-
-@isa(avx2, evex512)
-@kernel(copy_of, 6..6)
-@returns(d)
-pub fn copy_of_128(d: *u8, s: *const u8, n: usize) -> *void {
-    simd_copy_128(d, s, n)
-    return d
-}
-
-@isa(avx2, evex512)
-@kernel(copy_ob, 6..6)
-@returns(d)
-pub fn copy_ob_128(d: *u8, s: *const u8, n: usize) -> *void {
-    simd_copy_128(d, s, n)
-    return d
-}
-
-@isa(avx2, evex512)
-@kernel(copy_no, 7..7)
-@returns(d)
-pub fn copy_no_256(d: *u8, s: *const u8, n: usize) -> *void {
-    simd_copy_256(d, s, n)
-    return d
-}
-
-@isa(avx2, evex512)
-@kernel(copy_of, 7..7)
-@returns(d)
-pub fn copy_of_256(d: *u8, s: *const u8, n: usize) -> *void {
-    simd_copy_256(d, s, n)
-    return d
-}
-
-@isa(avx2, evex512)
-@kernel(copy_ob, 7..7)
-@returns(d)
-pub fn copy_ob_256(d: *u8, s: *const u8, n: usize) -> *void {
-    simd_copy_256(d, s, n)
-    return d
-}
-
-@isa(avx2, evex512)
-@kernel(copy_no, 8..8)
-@returns(d)
-pub fn copy_no_512(d: *u8, s: *const u8, n: usize) -> *void {
-    simd_copy_512(d, s, n)
-    return d
-}
-
-@isa(avx2, evex512)
-@kernel(copy_of, 8..8)
-@returns(d)
-pub fn copy_of_512(d: *u8, s: *const u8, n: usize) -> *void {
-    simd_copy_512(d, s, n)
-    return d
-}
-
-@isa(avx2, evex512)
-@kernel(copy_ob, 8..8)
-@returns(d)
-pub fn copy_ob_512(d: *u8, s: *const u8, n: usize) -> *void {
-    simd_copy_512(d, s, n)
-    return d
-}
-
-@isa(avx2, evex512)
-@kernel(fill, 7..7)
-@returns(d)
-pub fn fill_256(d: *u8, c: i32, n: usize) -> *void {
-    if vec.BYTES == 64 {
-        let p2 = pack2.splat(i8(c))
-        store(d, p2)
-        store(d + n - 128, p2)
-    } else {
-        let p4 = pack4.splat(i8(c))
-        store(d, p4)
-        store(d + n - 128, p4)
-    }
-
-    return d
-}
+// Unified loop/streaming copy & fill size-class kernels (all AVX2+ entries jump here for n > 512, k >= 9).
 
 @isa(avx2, evex)
-@kernel(copy_no, 8..63)
+@kernel(copy_no, 9..63)
 @returns(d)
 pub fn copy_no_loop(d: *u8, s: *const u8, n: usize) -> *void {
     return simd_copy_forward(d, s, n)
 }
 
 @isa(avx2, evex)
-@kernel(copy_of, 8..63)
+@kernel(copy_of, 9..63)
 @returns(d)
 pub fn copy_of_loop(d: *u8, s: *const u8, n: usize) -> *void {
     return simd_copy_forward(d, s, n)
 }
 
 @isa(avx2, evex)
-@kernel(copy_ob, 8..63)
+@kernel(copy_ob, 9..63)
 @returns(d)
 pub fn copy_ob_loop(d: *u8, s: *const u8, n: usize) -> *void {
     return simd_copy_backward(d, s, n)
 }
 
 @isa(avx2, evex, evex512)
-@kernel(copy_no, 8..63)
+@kernel(copy_no, 9..63)
 @returns(d)
 pub fn copy_no_nt(d: *u8, s: *const u8, n: usize) -> *void {
     let h0 = vec.load(s)
@@ -1074,14 +985,14 @@ pub fn copy_no_nt(d: *u8, s: *const u8, n: usize) -> *void {
 }
 
 @isa(avx2, evex)
-@kernel(fill, 7..63)
+@kernel(fill, 9..63)
 @returns(d)
 pub fn fill_loop(d: *u8, c: i32, n: usize) -> *void {
     return simd_fill_loop(d, vec.splat(i8(c)), n)
 }
 
 @isa(avx2, evex, evex512)
-@kernel(fill, 8..63)
+@kernel(fill, 9..63)
 @returns(d)
 pub fn fill_nt(d: *u8, c: i32, n: usize) -> *void {
     let p4 = pack4.splat(i8(c))

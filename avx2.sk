@@ -321,8 +321,8 @@ pub fn memcpy_avx2(dst: *void, src: *const void, n: usize) -> *void {
         simd_copy_128(d, s, n)
     } else if n <= 256 {
         simd_copy_256(d, s, n)
-    } else if n <= 2048 {
-        return simd_copy_forward(d, s, n)
+    } else if n <= 512 {
+        simd_copy_512(d, s, n)
     } else {
         return str_table.copy_no[size_class(n)](d, s, n)
     }
@@ -343,10 +343,10 @@ pub fn memmove_avx2(dst: *void, src: *const void, n: usize) -> *void {
         simd_copy_128(d, s, n)
     } else if n <= 256 {
         simd_copy_256(d, s, n)
+    } else if n <= 512 {
+        simd_copy_512(d, s, n)
     } else if overlap_back(d, s, n) {
         return str_table.copy_ob[size_class(n)](d, s, n)
-    } else if n <= 2048 {
-        return simd_copy_forward(d, s, n)
     } else if overlap_forth(d, s, n) {
         return str_table.copy_of[size_class(n)](d, s, n)
     } else {
@@ -354,173 +354,6 @@ pub fn memmove_avx2(dst: *void, src: *const void, n: usize) -> *void {
     }
 
     return dst
-}
-
-enum { BY_LOOP, BY_REP, BY_WAYS }
-
-@inline
-fn fenced_ticks() -> u64 {
-    mfence()
-    lfence()
-    return rdtsc()
-}
-
-@inline
-@returns(d)
-fn copy_rep_aligned(d: *u8, s: *const u8, n: usize) -> *void {
-    let h0 = v16.load(s)
-    let h1 = v16.load(s + 16)
-    let h2 = v16.load(s + 32)
-    let h3 = v16.load(s + 48)
-    let skew = 64 - (usize(d) & 63)
-    rep_movsb(d + skew, s + skew, n - skew)
-    store(d, h0)
-    store(d + 16, h1)
-    store(d + 32, h2)
-    store(d + 48, h3)
-    return d
-}
-
-@kernel(copy_no, 8..63)
-@returns(d)
-pub fn copy_no_rep_align(d: *u8, s: *const u8, n: usize) -> *void {
-    return copy_rep_aligned(d, s, n)
-}
-
-@kernel(copy_of, 8..63)
-@returns(d)
-pub fn copy_of_rep_align(d: *u8, s: *const u8, n: usize) -> *void {
-    unlikely if usize(s - d) < 64 {
-        return copy_of_loop_avx2(d, s, n)
-    }
-
-    return copy_rep_aligned(d, s, n)
-}
-
-@inline
-fn copy_by(way: i32, p0: *u8, stop: *u8, s0: *const u8) {
-    if way == BY_REP {
-        rep_movsb(p0, s0, usize(stop - p0))
-    } else {
-        var p = p0
-        var s = s0
-
-        @unroll(1)
-        while p < stop {
-            let x0 = v32.load(s)
-            let x1 = v32.load(s + 32)
-            let x2 = v32.load(s + 64)
-            let x3 = v32.load(s + 96)
-            storea(p, x0)
-            storea(p + 32, x1)
-            storea(p + 64, x2)
-            storea(p + 96, x3)
-            p += 128
-            s += 128
-        }
-    }
-}
-
-@kernel(copy_no, 8..63)
-@returns(d)
-@cold
-pub fn copy_no_probe_avx2(d: *u8, s: *const u8, n: usize) -> *void {
-    let h0 = v32.load(s)
-    let h1 = v32.load(s + 32)
-    let tail = pack4.load(s + n - 128)
-    let skew = 64 - (usize(d) & 63)
-    var dp = d + skew
-    let end = d + n - 128
-    var sp = s + skew
-    let part = str_table.copy_probe
-    var way: i32 = BY_LOOP
-
-    while usize(end - dp) / usize(BY_WAYS) >= part {
-        var t = fenced_ticks()
-        var least = ~0u64
-
-        for w in 0..BY_WAYS {
-            copy_by(w, dp, dp + part, sp)
-            dp += part
-            sp += part
-            let u = fenced_ticks()
-
-            if u - t < least {
-                least = u - t
-                way = w
-            }
-
-            t = u
-        }
-
-        let left = usize(end - dp) & ~127usize
-        let span = select(left < (part << 7), left, part << 7)
-        copy_by(way, dp, dp + span, sp)
-        dp += span
-        sp += span
-    }
-
-    copy_by(way, dp, end, sp)
-    store(end, tail)
-    store(d, h0)
-    store(d + 32, h1)
-    return d
-}
-
-@inline
-fn fill_by(way: i32, p0: *u8, stop: *u8, v: v32, c: i32) {
-    if way == BY_REP {
-        rep_stosb(p0, c, usize(stop - p0))
-    } else {
-        var p = p0
-
-        @unroll(1)
-        while p < stop {
-            storea(p, v)
-            storea(p + 32, v)
-            storea(p + 64, v)
-            storea(p + 96, v)
-            p += 128
-        }
-    }
-}
-
-@kernel(fill, 8..63)
-@returns(d)
-pub fn fill_probe_avx2(d: *u8, c: i32, n: usize) -> *void {
-    let v = v32.splat(i8(c))
-    let end = d + n - 128
-    var p: *u8 = align_down(d, 32) + 32
-    let part = str_table.fill_probe
-    var way: i32 = BY_LOOP
-    store(d, v)
-
-    while usize(end - p) / usize(BY_WAYS) >= part {
-        var t = fenced_ticks()
-        var least = ~0u64
-
-        for w in 0..BY_WAYS {
-            fill_by(w, p, p + part, v, c)
-            p += part
-            let u = fenced_ticks()
-
-            if u - t < least {
-                least = u - t
-                way = w
-            }
-
-            t = u
-        }
-
-        let left = usize(end - p) & ~127usize
-        let stop = p + select(left < (part << 7), left, part << 7)
-        fill_by(way, p, stop, v, c)
-        p = stop
-    }
-
-    fill_by(way, p, end, v, c)
-    store(end, pack4.splat(v))
-    return d
 }
 
 @returns(dst)
@@ -546,8 +379,12 @@ pub fn memset_avx2(dst: *void, c: i32, n: usize) -> *void {
         let p4 = pack4.splat(v)
         store(d, p4)
         store(d + n - 128, p4)
-    } else if n <= 2048 {
-        return simd_fill_loop(d, v, n)
+    } else if n <= 512 {
+        let p4 = pack4.splat(v)
+        store(d, p4)
+        store(d + 128, p4)
+        store(d + n - 256, p4)
+        store(d + n - 128, p4)
     } else {
         return str_table.fill[size_class(n)](d, c, n)
     }

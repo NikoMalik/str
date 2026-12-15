@@ -16,7 +16,25 @@ LOOKS = 2
 RES_BAND = 0.004
 HYSTERESIS = 0.25
 NEVER = (1 << 64) - 1
-REQUIRED_META = ('started', 'l1d_kb', 'l2_kb', 'l3_kb', 'fsrm', 'fsrs')
+REQUIRED_META = (
+    'started', 'vendor', 'eax1', 'ecx1', 'ebx7', 'ecx7', 'edx7', 'eax7_1',
+    'ecx81', 'eax821', 'l1d_kb', 'l2_kb', 'l3_kb', 'l3_sharing', 'cache_flags',
+    'fsrm', 'fsrs', 'fzrm', 'l3_incl',
+)
+
+
+def l3_share_kb_of(l2_kb, l3_kb, l3_sharing, ecx1):
+    """Matches l3_share_kb_of() in dispatch.sk bit-for-bit."""
+    kb = int(l3_kb)
+    if kb:
+        if (int(ecx1) >> 31) & 1:
+            if kb >= 8192:
+                kb >>= 3
+        elif int(l3_sharing) > 0:
+            kb //= int(l3_sharing)
+    if kb < int(l2_kb):
+        kb = int(l2_kb)
+    return kb
 
 
 def log2_kb_bytes(kb, fallback):
@@ -189,7 +207,7 @@ def cand_facts(v):
 def rank(v, facts, order):
     jcc, unit, num = cand_facts(v)
     base = v.split('+')[0]
-    special = 1 if ('_nt_' in base or '_probe_' in base) else 0
+    special = 1 if '_nt_' in base else 0
     if unit < 0:
         pref = 6
     else:
@@ -360,24 +378,50 @@ def machine_wls(runs, bit_map, res=RES_BAND, z=2.0):
         l1d_kb = int(meta['l1d_kb'])
         l2_kb = int(meta['l2_kb'])
         l3_kb = int(meta['l3_kb'])
+        l3_sharing = int(meta['l3_sharing'])
+        ecx1 = int(meta['ecx1'], 0)
+        eax1 = int(meta['eax1'], 0)
+        cache_flags = int(meta['cache_flags'], 0)
         fsrm = int(meta['fsrm'])
         fsrs = int(meta['fsrs'])
-        if l1d_kb <= 0 or l2_kb <= 0 or l3_kb <= 0 or fsrm not in (0, 1) or fsrs not in (0, 1):
-            raise ValueError('%s: invalid metadata l1d_kb=%d l2_kb=%d l3_kb=%d fsrm=%d fsrs=%d' % (
-                m, l1d_kb, l2_kb, l3_kb, fsrm, fsrs,
+        fzrm = int(meta['fzrm'])
+        l3_incl = int(meta['l3_incl'])
+        if (l1d_kb <= 0 or l2_kb <= 0 or l3_kb <= 0 or l3_sharing < 0
+                or fsrm not in (0, 1) or fsrs not in (0, 1) or fzrm not in (0, 1) or l3_incl not in (0, 1)):
+            raise ValueError('%s: invalid metadata l1d_kb=%d l2_kb=%d l3_kb=%d l3_sharing=%d fsrm=%d fsrs=%d fzrm=%d l3_incl=%d' % (
+                m, l1d_kb, l2_kb, l3_kb, l3_sharing, fsrm, fsrs, fzrm, l3_incl,
             ))
         if fsrm:
             bits.add('FSRM')
         if fsrs:
             bits.add('FSRS')
+        if fzrm:
+            bits.add('FZRM')
+        if l3_incl:
+            bits.add('L3_INCL')
+        l3_share_kb = l3_share_kb_of(l2_kb, l3_kb, l3_sharing, ecx1)
+        fam = (eax1 >> 8) & 0xf
+        if fam == 0xf:
+            fam += (eax1 >> 20) & 0xff
+        mod = ((eax1 >> 4) & 0xf) | ((eax1 >> 12) & 0xf0)
         hosts[m] = {
             'bits': frozenset(bits),
+            'vendor': meta['vendor'],
+            'eax1': eax1,
+            'ecx1': ecx1,
+            'family': fam,
+            'model': mod,
+            'arch_key': (meta['vendor'], fam, mod),
             'l1d_kb': l1d_kb,
             'l2_kb': l2_kb,
             'l3_kb': l3_kb,
+            'l3_sharing': l3_sharing,
+            'l3_share_kb': l3_share_kb,
+            'cache_flags': cache_flags,
             'l1_log2': log2_kb_bytes(l1d_kb, 15),
             'l2_log2': log2_kb_bytes(l2_kb, 18),
             'l3_log2': log2_kb_bytes(l3_kb, 24),
+            'l3_share_log2': log2_kb_bytes(l3_share_kb, 20),
             'nruns': len(mruns),
         }
 

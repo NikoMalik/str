@@ -222,7 +222,7 @@ def main():
     ap.add_argument('--tag', required=True, type=tag_name)
     ap.add_argument('--hosts', default=','.join(HOSTS))
     ap.add_argument('--runs', type=int, default=1)
-    ap.add_argument('--only', default='', help='comma-separated phases (default: full validate,trace,grid,accept)')
+    ap.add_argument('--only', default='', help='comma-separated phases (default: full validate,trace,accept)')
     ap.add_argument('--slots', default='')
     ap.add_argument('--workers', default='auto')
     ap.add_argument('--smt', type=int, default=1)

@@ -17,11 +17,20 @@ from opt.library import Config, slot_target
 
 
 def check(obj, probe, table, src, model, bundles, picker):
-    caches = ((14, 17, 21), (15, 18, 24), (15, 19, 23), (16, 20, 24), (16, 21, 26), (15, 22, 27))
-    hosts = [dict(bits=b, l1_log2=l1, l2_log2=l2, l3_log2=l3)
-             for b in rules.valid_cpu_bitsets() for l1, l2, l3 in caches]
-    facts = b''.join(struct.pack('<4I', sum(src.bits[b] for b in h['bits']), h['l1_log2'], h['l2_log2'], h['l3_log2'])
-                     for h in hosts)
+    caches = (
+        (14, 17, 21, 19),
+        (15, 18, 24, 20),
+        (15, 19, 23, 20),
+        (16, 20, 24, 21),
+        (16, 21, 26, 22),
+        (15, 22, 27, 23),
+    )
+    hosts = [dict(bits=b, l1_log2=l1, l2_log2=l2, l3_log2=l3, l3_share_log2=l3s)
+             for b in rules.valid_cpu_bitsets() for l1, l2, l3, l3s in caches]
+    facts = b''.join(
+        struct.pack('<5I', sum(src.bits[b] for b in h['bits']), h['l1_log2'], h['l2_log2'], h['l3_log2'], h['l3_share_log2'])
+        for h in hosts
+    )
     data = subprocess.check_output([probe], input=facts)
     symbols = {s.name: s.value for s in elf.read(obj).symbols if s.type == 'STT_FUNC'}
     text = struct.unpack_from('<Q', data)[0] - symbols['str_memcpy']

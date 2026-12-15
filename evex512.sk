@@ -160,7 +160,7 @@ pub fn copy_ob_loop_evex512(d: *u8, s: *const u8, n: usize) -> *void {
     return simd_copy_backward(d, s, n)
 }
 
-@kernel(fill, 8..63)
+@kernel(fill, 9..63)
 @returns(d)
 pub fn fill_loop_evex512(d: *u8, c: i32, n: usize) -> *void {
     return simd_fill_loop(d, v64.splat(i8(c)), n)
@@ -201,8 +201,11 @@ pub fn memset_evex512(dst: *void, c: i32, n: usize) -> *void {
         return dst
     }
 
-    if n <= 2048 {
-        return simd_fill_loop(d, v, n)
+    if n <= 512 {
+        let p4 = pack4.splat(v)
+        store(d, p4)
+        store(d + n - 256, p4)
+        return dst
     }
 
     return str_table.fill[size_class(n)](d, c, n)

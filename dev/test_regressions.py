@@ -606,7 +606,27 @@ class LabTest(unittest.TestCase):
         def render_run(drop_meta=(), drop_val=False, bad_val=False, extra_slots=(), drop_slots=(),
                        extra_cand=None, drop_cand=None, drop_t_cand=None, bad_skip=None):
             lines = ['H facts=0x%x config=avx2' % facts]
-            meta = {'started': '1700000000', 'l1d_kb': '32', 'l2_kb': '256', 'l3_kb': '16384', 'fsrm': '0', 'fsrs': '0'}
+            meta = {
+                'started': '1700000000',
+                'vendor': '0x756e6547:0x49656e69:0x6c65746e',
+                'eax1': '0x000406f1',
+                'ecx1': '0x7ffefbff',
+                'ebx7': '0x021cbfbb',
+                'ecx7': '0x00000000',
+                'edx7': '0x9c000400',
+                'eax7_1': '0x00000000',
+                'ecx81': '0x00000121',
+                'eax821': '0x00000000',
+                'l1d_kb': '32',
+                'l2_kb': '256',
+                'l3_kb': '16384',
+                'l3_sharing': '16',
+                'cache_flags': '0x2',
+                'fsrm': '0',
+                'fsrs': '0',
+                'fzrm': '0',
+                'l3_incl': '1',
+            }
             for k, v in meta.items():
                 if k not in drop_meta:
                     lines.append('F key=%s value=%s' % (k, v))
@@ -620,7 +640,7 @@ class LabTest(unittest.TestCase):
                     cs = cs + [extra_cand[1]]
                 if drop_cand and drop_cand[0] == slot:
                     cs = [c for c in cs if c != drop_cand[1]]
-                lines.append('C slot=%s where=grid cands=%s' % (slot, ','.join(cs)))
+                lines.append('C slot=%s where=class cands=%s' % (slot, ','.join(cs)))
                 if len(cs) < 2:
                     continue
                 if bad_skip == slot:
@@ -629,8 +649,8 @@ class LabTest(unittest.TestCase):
                 t_cs = [c for c in cs if not (drop_t_cand and drop_t_cand == (slot, c))]
                 leader = t_cs[0]
                 for c in t_cs[1:]:
-                    lines.append('T slot=%s where=grid stage=1 cand=%s leader=%s runs=10 ratio_ppm=1000 se_ppm=100 verdict=slower' % (slot, c, leader))
-                lines.append('W slot=%s where=grid winner=%s best=%s ties=- decided=%d challengers=%d' % (slot, leader, leader, len(t_cs) - 1, len(t_cs) - 1))
+                    lines.append('T slot=%s where=class stage=1 cand=%s leader=%s runs=10 ratio_ppm=1000 se_ppm=100 verdict=slower' % (slot, c, leader))
+                lines.append('W slot=%s where=class winner=%s best=%s ties=- decided=%d challengers=%d' % (slot, leader, leader, len(t_cs) - 1, len(t_cs) - 1))
             for slot in extra_slots:
                 lines.append('C slot=%s where=trace cands=foo_sse2,foo_avx2' % slot)
             return '\n'.join(lines) + '\n'
@@ -665,6 +685,73 @@ class LabTest(unittest.TestCase):
         check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(drop_cand=('memcpy', 'memcpy_avx2'))), 'missing new candidate')
         check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(drop_t_cand=('copy_no.12', 'copy_no_rep'))), 'disconnected/incomplete T pairs')
         check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(bad_skip='cmp.15')), 'required slot\\(s\\) skipped')
+
+    def test_two_stage_dp_and_mode_isa_orthogonality(self):
+        # 1. Canonical ISA prior must never downgrade AVX2 -> SSE2 or EVEX -> AVX2 on noise (LCB == 0).
+        hosts = {
+            'bdw1': {'bits': frozenset({'SSE42', 'AVX2', 'ERMS'}), 'l1_log2': 15, 'l2_log2': 18, 'l3_log2': 25, 'l3_share_log2': 20},
+            'bdw2': {'bits': frozenset({'SSE42', 'AVX2', 'ERMS'}), 'l1_log2': 15, 'l2_log2': 18, 'l3_log2': 25, 'l3_share_log2': 20},
+            'skx': {'bits': frozenset({'SSE42', 'AVX2', 'AVX512', 'ERMS'}), 'l1_log2': 15, 'l2_log2': 20, 'l3_log2': 25, 'l3_share_log2': 20},
+            'zen4': {'bits': frozenset({'SSE42', 'AVX2', 'AVX512', 'ZMM', 'ERMS', 'FSRM', 'AMD'}), 'l1_log2': 16, 'l2_log2': 19, 'l3_log2': 24, 'l3_share_log2': 21},
+        }
+        cands = ['memcpy_sse2', 'memcpy_avx2', 'memcpy_evex', 'memcpy_evex512']
+        needs = {
+            'memcpy_sse2': frozenset(),
+            'memcpy_avx2': frozenset({'SSE42', 'AVX2'}),
+            'memcpy_evex': frozenset({'SSE42', 'AVX2', 'AVX512'}),
+            'memcpy_evex512': frozenset({'SSE42', 'AVX2', 'AVX512', 'ZMM'}),
+        }
+        noisy_samples = [
+            ('bdw1', None, 1.0, {'memcpy_sse2': (0.0, 0.005, 0.0), 'memcpy_avx2': (0.003, 0.005, 0.0)}),
+            ('bdw2', None, 1.0, {'memcpy_sse2': (0.0, 0.005, 0.0), 'memcpy_avx2': (0.002, 0.005, 0.0)}),
+            ('skx', None, 1.0, {'memcpy_avx2': (0.0, 0.005, 0.0), 'memcpy_evex': (0.004, 0.005, 0.0), 'memcpy_sse2': (0.005, 0.005, 0.0)}),
+            ('zen4', None, 1.0, {'memcpy_avx2': (0.0, 0.005, 0.0), 'memcpy_evex': (0.002, 0.005, 0.0), 'memcpy_evex512': (0.003, 0.005, 0.0), 'memcpy_sse2': (0.004, 0.005, 0.0)}),
+        ]
+        stree = rules.fit_scalar_tree(noisy_samples, hosts, cands, needs)
+        self.assertEqual(stree.predict(hosts['bdw1']), 'memcpy_avx2')
+        self.assertEqual(stree.predict(hosts['skx']), 'memcpy_evex')
+        self.assertEqual(stree.predict(hosts['zen4']), 'memcpy_evex512')
+
+        # 2. Stage-1 DP smoother must remove a 1-bucket high-SE VM spike while preserving real regimes.
+        tier_choice = {
+            ('loop', 'evex512'): 'fill_loop_evex512',
+            ('rep', 'evex512'): 'fill_rep',
+            ('nt', 'evex512'): 'fill_nt_evex512',
+        }
+        wls_m = {}
+        for k in range(9, 24):
+            if k == 13:
+                # 1-bucket VM noise spike favoring rep
+                wls_m['fill.%d' % k] = {
+                    'fill_loop_evex512': (0.14, 0.035, 0.07),
+                    'fill_rep': (0.0, 0.035, 0.0),
+                    'fill_nt_evex512': (1.40, 0.02, 1.36),
+                }
+            else:
+                wls_m['fill.%d' % k] = {
+                    'fill_loop_evex512': (0.0, 0.008, 0.0),
+                    'fill_rep': (0.02, 0.012, 0.0),
+                    'fill_nt_evex512': (1.40, 0.02, 1.36),
+                }
+        segs, smoothed = rules.smooth_family_dp('fill', list(range(9, 24)), hosts['zen4'], wls_m, ['loop', 'rep', 'nt'], tier_choice)
+        self.assertEqual(segs, [(9, 23, 'loop')])
+        self.assertEqual(smoothed[13]['loop'][0], 0.0)
+
+        # 3. Stage-2 mode tree must NEVER split on ISA bits (AVX512 cannot merge Intel SKX with AMD Zen4).
+        mode_samples = []
+        for m, win in (('bdw1', 'rep'), ('bdw2', 'rep'), ('skx', 'rep'), ('zen4', 'loop')):
+            for k in range(11, 20):
+                row = {'loop': (0.0, 0.0, 0.005), 'rep': (0.20, 0.20, 0.005)} if win == 'loop' else {'rep': (0.0, 0.0, 0.005), 'loop': (0.20, 0.20, 0.005)}
+                mode_samples.append((m, k, row))
+        mtree = rules.fit_mode_tree('copy_no', mode_samples, hosts, ['loop', 'rep'], lam=0.065)
+        self.assertEqual(mtree.predict(hosts['skx'], 15), 'rep')
+        self.assertEqual(mtree.predict(hosts['zen4'], 15), 'loop')
+        self.assertEqual(mtree.predict(hosts['bdw1'], 15), 'rep')
+        # Verify no ISA bit appears anywhere in the mode tree.
+        def collect_preds(n):
+            return [] if n.choice is not None else [n.pred] + collect_preds(n.yes) + collect_preds(n.no)
+        for p in collect_preds(mtree):
+            self.assertFalse(p[0] == 'bit' and p[1] in ('SSE42', 'AVX2', 'AVX512', 'ZMM'), f'illegal ISA split in mode tree: {p}')
 
 
 if __name__ == '__main__':

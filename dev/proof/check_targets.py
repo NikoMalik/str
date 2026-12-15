@@ -3,11 +3,22 @@
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
 import machine
 import node
 import prove
 import targets
+
+
+def check_dependencies(label, actual, supplied, indirect=False):
+    if missing := actual - supplied:
+        raise ValueError(f'{label}: missing dependencies {sorted(missing)}')
+    # Size-class loops are selected at runtime. All direct contracts,
+    # including calls to padded copies, must be visible in the ELF.
+    if not indirect and (unused := supplied - actual):
+        raise ValueError(f'{label}: unused dependencies {sorted(unused)}')
 
 
 def check(img):
@@ -29,15 +40,13 @@ def check(img):
                 raise ValueError(f'{spec}/{config}: missing symbol {func}')
             called = prove.contract_callees(spec, img, img.symbols[func])
             supplied = {targets.FUNCS[d][config] for d in targets.deps(spec, config)}
-            missing = {img.names[addr] for addr in called} - supplied
-            if missing:
-                raise ValueError(f'{spec}/{config}: missing dependencies {sorted(missing)}')
+            actual = {img.names[addr] for addr in called}
+            indirect = bool(getattr(prove.SPECS[spec], 'table_slots', ()))
+            check_dependencies(f'{spec}/{config}', actual, supplied, indirect)
             count += 1
     for spec, func in targets.DERIVED.items():
         supplied = {(f, d) for d in targets.DERIVED_DEPS[spec] for f in targets.FUNCS[d].values()}
-        missing = set(node.derived_requirements(img, spec, func)) - supplied
-        if missing:
-            raise ValueError(f'{spec}: missing dependencies {sorted(missing)}')
+        check_dependencies(spec, set(node.derived_requirements(img, spec, func)), supplied)
     return f'checked {count} targets, {len(targets.DERIVED)} derived wrappers and {len(targets.SMOKE)} smoke cases'
 
 

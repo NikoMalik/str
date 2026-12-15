@@ -412,6 +412,14 @@ class Scan:
         return [self.s, self.z] + ([self.n] if self.bounded else [])
 
 
+def strlen_tail_checks(spec, st, start, lo, at):
+    a = st.gpr['rdi']
+    return [('strlen_tail is given the string start', [S.not_(S.eq(st.gpr['rsi'], start))]),
+            ('strlen_tail needs a 16-aligned pointer', [S.not_(S.is_zero(S.band(a, const(64, 15))))]),
+            ('strlen_tail starts past the string start', [S.ule(a, start)]),
+            ('no NUL before the strlen_tail pointer', span(spec, st, lo, S.sub(a, start), at))]
+
+
 class Strlen(Scan):
 
     def params(self):
@@ -427,13 +435,8 @@ class Strlen(Scan):
         return {t: self.c_tail for t in named_targets(img, entry, ('strlen_tail_',))}
 
     def c_tail(self, prover, st):
-        a = st.gpr['rdi']
         lo = S.sub(st.front_lo, self.s) if st.front_lo is not None else const(64, 0)
-        out = [('strlen_tail is given s', [S.not_(S.eq(st.gpr['rsi'], self.s))]),
-               ('strlen_tail\'s a 16-aligned', [S.not_(S.is_zero(S.band(a, const(64, 15))))]),
-               ('strlen_tail\'s a past s', [S.ule(a, self.s)]),
-               ('no NUL before strlen_tail\'s a', self.some_match(lo, S.sub(a, self.s), st))]
-        return tail_call(self, prover, st, out)
+        return tail_call(self, prover, st, strlen_tail_checks(self, st, self.s, lo, self.at))
 
 
 class StrlenTail(Strlen):
@@ -490,6 +493,11 @@ class MemchrLarge(Memchr):
         d = large_head(self.s)
         return params, assume + [S.ult(d, self.n)] + [S.or_(S.ule(d, const(64, j)), S.not_(self.at(const(64, j)))) for j in range(32)]
 
+    def keep_unrolling(self, prev, now):
+        # The short alignment and tail loops consume a single vector. Their
+        # guard can see a pointer past the end. Induct on the four-load loop.
+        return len(now.loads) - len(prev.loads) == 1
+
     def contracts(self, img, entry):
         return {}
 
@@ -518,10 +526,11 @@ class Strnlen(Scan):
 
     def c_large(self, prover, st):
         frm = st.gpr['rsi']
-        d = S.add(S.sub(frm, self.s), large_head(frm))
+        delta = S.sub(frm, self.s)
+        d = S.add(delta, large_head(frm))
         out = [('strnlen_large is given s', [S.not_(S.eq(st.gpr['rdi'], self.s))]),
                ('strnlen_large is given from at or past s', [S.ult(frm, self.s)]),
-               ('strnlen_large\'s head within 256 bytes of s', [S.ult(const(64, 256), d)]),
+               ('strnlen_large head length does not wrap', [S.ult(d, delta)]),
                ('strnlen_large is given n', [S.not_(S.eq(st.gpr['rdx'], self.n))]),
                ('strnlen_large\'s n past its head', [S.ule(self.n, d)])]
         lo = S.sub(st.front_lo, self.s) if st.front_lo is not None else const(64, 0)
@@ -536,8 +545,13 @@ class StrnlenLarge(Strnlen):
         delta = var('fdelta', 64)
         self.frm = S.add(self.s, delta)
         d = S.add(delta, large_head(self.frm))
-        return [self.s, self.frm, self.n], assume + [S.ule(delta, const(64, 256)), S.ule(d, const(64, 256)), S.ult(d, self.n)] + \
-            [S.or_(S.ule(d, const(64, j)), S.not_(self.at(const(64, j)))) for j in range(256)]
+        # The caller has ruled out NULs through align_down(from, 16) + 32
+        # (exclusive). Rounding to 32 can revisit its final 16 bytes.
+        known = S.sub(d, const(64, 16))
+        self.front0 = S.add(self.s, known)
+        assume += [S.ule(delta, d), S.ult(d, self.n), S.ule(d, self.z)]
+        assume += [S.not_(self.at(S.add(known, const(64, j)))) for j in range(16)]
+        return [self.s, self.frm, self.n], assume
 
     def contracts(self, img, entry):
         return {}
@@ -1216,7 +1230,7 @@ def named_targets(img, entry, fns):
                 break
             tgt = j.get('branch_target')
             if tgt is not None:
-                fn = names.get(tgt, '').split('.', 1)[-1]
+                fn = names.get(tgt, '').split('.', 1)[-1].removesuffix('_jcc')
                 if tgt != entry and (fn in fns or any(fn.startswith(x) for x in fns if x.endswith('_'))):
                     out[tgt] = fn
                 else:
@@ -1278,7 +1292,9 @@ class StrCat(Writer):
         for tgt in contract_targets(img, entry):
             n = names.get(tgt, '')
             fn = n.split('.', 1)[-1]
-            if fn.startswith('strlen'):
+            if fn.startswith('strlen_tail_'):
+                out[tgt] = self.c_strlen_tail
+            elif fn.startswith('strlen'):
                 out[tgt] = self.c_strlen
             elif fn.startswith('strcpy_long'):
                 out[tgt] = self.c_strcpy_long
@@ -1288,11 +1304,21 @@ class StrCat(Writer):
 
     def c_strlen(self, prover, st):
         prover.prove(st, [('strlen is called on d', [S.not_(S.eq(st.gpr['rdi'], self.d))])], self.show())
+        self.length_result(st)
+
+    def c_strlen_tail(self, prover, st):
+        checks = strlen_tail_checks(self, st, self.d, const(64, 0), self.dnul)
+        prover.prove(st, checks, self.show())
+        self.length_result(st, S.sub(st.gpr['rdi'], self.d))
+
+    def length_result(self, st, scanned=None):
         if st.stores:
             raise Failure('strlen of d after stores')
         self.calls += 1
         r = var('len%d' % self.calls, 64)
         st.pc += [self.dnul(r), S.ule(r, self.z0)]
+        if scanned is not None:
+            st.pc.append(S.ule(scanned, r))
         st.facts = getattr(st, 'facts', []) + [('d', const(64, 0), r)]
         st.dfront = r
         X.call_return(st, r, 'c%d_' % self.calls)

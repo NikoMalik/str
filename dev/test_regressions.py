@@ -100,6 +100,30 @@ class BuildTest(unittest.TestCase):
 
 
 class ProofTest(unittest.TestCase):
+    def test_padded_truffle_contracts(self):
+        from proof import prove
+
+        def jump(addr):
+            return dict(mnemonic='jmp', branch_target={0: 10, 10: 20}[addr])
+
+        for suffix in ('', '_jcc'):
+            with self.subTest(suffix=suffix):
+                cfg = 'avx2' + suffix
+                symbols = {cfg + '.' + name + suffix: addr for name, addr in [('truffle_scan32', 10), ('truffle_scan', 20)]}
+                img = SimpleNamespace(symbols=symbols, decode=jump)
+                self.assertEqual(prove.contract_callees('strcspn', img, 0), {10})
+                self.assertEqual(prove.contract_callees('truffle_scan32', img, 10), {20})
+
+    def test_contract_dependencies_match_both_ways(self):
+        from proof import check_targets
+
+        check = check_targets.check_dependencies
+        check('memchr', set(), {'chr_loop_sse2'}, indirect=True)
+        with self.assertRaisesRegex(ValueError, 'missing dependencies'):
+            check('memchr', {'unexpected'}, set(), indirect=True)
+        with self.assertRaisesRegex(ValueError, 'unused dependencies'):
+            check('truffle_scan32', set(), {'avx2_jcc.truffle_scan_jcc'})
+
     def test_smoke_report_requires_both_alignments(self):
         from proof import report
 

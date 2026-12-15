@@ -19,7 +19,7 @@ Install Bitwuzla or Z3 for these checks. To choose the solver explicitly,
 use `python3 dev/strcc.py . -I .build/configs.sk --prove --solver z3`.
 
 `prove_symbolic` runs `prove_ir`, links the release archive with `ld.lld`,
-checks the proof targets and runs all 24 cases in `targets.SMOKE` through
+checks the proof targets and runs all cases in `targets.SMOKE` through
 the x86-64 emulator. It also checks the SMT rewrites on 3,000 random
 expressions against Z3. A difference or an undecided query fails that check.
 The machine-code prover requires Z3 and can also use Bitwuzla. The smoke
@@ -33,7 +33,8 @@ kernels, including AVX-512.
 
 `proof_check_targets` verifies the symbols, bundle pointers and contract
 dependencies against `.build/proof/libstr.elf` before the extended proofs
-run. It does not invoke a solver. The extended graph has 164
+run. It rejects missing and unused direct dependencies, including those
+of the JCC-padded functions. It does not invoke a solver. The extended graph has 164
 function/configuration pairs and 12 derived wrappers. It uses representative
 loops for the size-class arrays. Bundles sharing the exact same ELF symbol,
 specification, bounds and callees reuse one solver result.
@@ -156,25 +157,24 @@ constants there: a class of strcspn avx2, 525 paths in 1292 s with six
 checking threads, 82% of it the walk's branch queries (a two-way branch
 whose one way is dead takes the other with no query).
 
-Past 64 bytes of text (2048 for a set of up to 16) the avx2 family hands
-the rest to truffle_scan32: walked as part of strspn, its tables' loop is a
-way per count and the scan's loop is explored again on each of them, in
-every way the code got there (strspn avx2: more than a hundred arrivals, in
-each of 16 classes; not done in days). So it is proved apart, in three
-tiers, each a node with the next one's proof behind it. truffle_scan, for
-any tables: the tables' 32 bytes unknown, a byte's bit in them what "in the
-set" means, members 0 or 1 unknown; one class, one loop by induction: 96 s.
-truffle_scan32: its 33 ways, in each the tables it hands on say of a free
-byte x exactly "x is one of the first count lanes" (or the NUL, for
-members), its other arguments passed on; 5 s (its tables in the red zone
-and a jump to truffle_scan: a tail call, rsp at the return address and the
-path proving the slot's bytes it, the stores having gone below). And the caller: at its jump
-to truffle_scan32, count and the two registers say of a free byte exactly
-what the spec's set does, members the spec's, no stop before from, the
-callee-saved registers as at the entry and rsp at the return address; the
-path ends there. Mutants of each tier (a table's position or bit, the NUL's
-entry, a step of the scan, members or the mask's not) are refuted at the
-check they break.
+The AVX2 `strcspn` implementation can pass the remaining text to
+`truffle_scan32` after the initial block comparisons. For sets of 17 to 32
+bytes it tries four aligned blocks after the head. For shorter sets it
+uses special cases or the bundle's `scan_tables` threshold. The AVX2 and
+EVEX bundles use the SSE4.2 implementation of `strspn`, which has no such
+dependency. The separate proofs avoid exploring the scan loop for every
+set length at every call site.
+
+1. `truffle_scan` works for arbitrary tables and both values of `members`.
+   The proof takes membership from the corresponding table bit and proves
+   the scan loop by induction.
+2. `truffle_scan32` proves that its two tables encode the first `count`
+   input bytes, including the NUL when `members` is set. It checks all 33
+   possible counts, the arguments of the tail call and the return address.
+3. At the jump to `truffle_scan32`, the caller proves that its registers
+   and count describe the set, that it selected the right stopping rule,
+   and that there was no earlier stop. It also checks the callee-saved
+   registers and the stack pointer.
 
 strcmp likewise: its first blocks hand the rest to strcmp_tail, whose
 contract (any pointers) is strcmp's own; walked as part of strcmp it was
@@ -198,6 +198,24 @@ bytes equal). The first blocks are then one class of seconds to minutes
 seconds to minutes. Mutants: a size test moved (memset 112, memmove 48,
 memcmp 112), strlen's a off its 16-byte boundary, memchr's n not less
 what it scanned.
+
+The alignment loop of `chr_loop_evex512` advances one vector at a time.
+Its pointer can pass the end of the buffer before the next loop guard.
+The prover unrolls the short single-vector loops and proves the four-vector
+loop by induction. Every executed load still has to stay in accessible pages.
+
+At a jump to `strnlen_large(s, from, n)`, the caller proves that
+`from >= s`, that the prefix length `A - s` with
+`A = align_down(from, 16) + 32` fits without wrapping and is less than
+`n`, and that no NUL occurs in `[s, A)`. With 63 bytes left in the page
+the EVEX512 path can scan those bytes and five more full vectors, a total
+of 383 bytes. The kernel proof starts at `A - 16` and keeps the final 16
+nonzero bytes explicit because the 32-byte alignment can revisit them.
+
+AVX2 `strcat` finds the end of the destination inline and can call
+`strlen_tail(a, dst)` directly. It proves the same alignment, start pointer
+and NUL-free prefix conditions as `strlen`. The other bundles call
+`strlen(dst)` on the long path.
 
 `strcpy` hands the rest of the string to `strcpy_long` at a pointer `a`.
 The ordinary contract allows 1 through 128 known nonzero bytes before `a`.
@@ -331,7 +349,7 @@ strspn refuted "no match in the iteration" on that).
 |------|----------------|
 | `strlen` | the answer is the offset of the first NUL; every load in the pages of `[s, s + len]` (C11: the string may end at its NUL next to an unmapped page) |
 | `memchr` | the first `(u8)c` in `[s, s + n)` or null; loads within the pages up to the match (C11 lets the object end at it) or of the n bytes; nothing read for n = 0 |
-| `strnlen` | the offset of the first NUL in `[s, s + n)`, else n; loads as memchr's; nothing read for n = 0; its kernel `strnlen_large(s, from, n)` under its precondition (no NUL in `[s, A)`, `A = align_down(from, 16) + 32` within 256 bytes of s, n past `A - s`), taken by a tail call |
+| `strnlen` | the offset of the first NUL in `[s, s + n)` or n, the same load restrictions as `memchr`, and the prefix contract above for the tail call to `strnlen_large` |
 | `memset` | every byte of `[d, d + n)` written with `(u8)c`, nothing else written, the answer `d` |
 | `memcpy` | every byte of `d` the corresponding byte of `s`, nothing else written, loads in the pages of `[s, s + n)`; the objects apart |
 | `memmove` | the same with the objects overlapping in any way: one memory, every byte written the source's as it was before the call |
@@ -342,8 +360,8 @@ strspn refuted "no match in the iteration" on that).
 | `strcpy` | the string with its NUL at `d`, nothing else written, the source read up to its NUL's page; the objects apart; strcpy_long by its contract |
 | `strcpy_long` | finishes the copy under the ordinary or pre-copied EVEX512 prefix contract above, with no NUL in `[s, a)` |
 | `strcat` | `d`'s bytes before its NUL kept, `s` with its NUL copied from there; the callees by their contracts |
-| `strspn`, `strcspn` | the length of the prefix in (not in) the set; sets of up to 32 bytes; in the avx2 family with truffle_scan32 and, for an empty set, strlen by their contracts |
-| `strspn_long`, `strcspn_long` | the same for sets of more than 32 bytes, any length |
+| `strspn`, `strcspn` | length of the prefix accepted by the set or avoiding the set, respectively, up to 32 set bytes (one in the base bundle). AVX2 `strcspn` uses the contracts of `truffle_scan32` and, for an empty set, `strlen` |
+| `strspn_long`, `strcspn_long` | the same for any set longer than the short case allows |
 | `truffle_scan` | for any two 16-byte tables and members 0 or 1, from any pointer, any stop past it: the answer `from - s` plus the offset of the first byte the tables say yes of (members) or no of; loads from from's page up to that byte's; nothing written |
 | `truffle_scan32` | count at most 32: the tables say of every byte whether it is one of the first count lanes of the two registers (or the NUL, for members), truffle_scan is handed them and from, s, members; its answer returned; nothing read but the frame |
 | `bcmp`, `bcopy`, `bzero`, `explicit_bzero` | a jump to memcmp, memmove, memset with the arguments of the definition |

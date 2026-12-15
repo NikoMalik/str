@@ -90,7 +90,7 @@ SLOT_SPECS = {
 }
 
 DEPS = {
-    'strcat': ('strlen', 'strlen_tail', 'strcpy', 'strcpy_long'),
+    'strcat': ('strlen', 'strcpy'),
     'strcmp': ('strcmp_tail',),
     'strcpy': ('strcpy_long',),
     'truffle_scan32': ('truffle_scan',),
@@ -102,10 +102,6 @@ DEPS = {
     'memmove': ('copy_no',),
     'memcmp': ('memcmp_large',),
 }
-TRUFFLE_DEPS = {
-    'strspn': ('truffle_scan32',),
-    'strcspn': ('truffle_scan32', 'strlen'),
-}
 
 SLOW = (
     'strspn', 'strcspn', 'strcpy_long', 'strcmp_tail', 'strcmp', 'strcpy',
@@ -115,14 +111,17 @@ SLOW = (
     'strlen_tail', 'fill_large',
 )
 
-# Fast parallel machine-code inductive proof suite for local `./build -j8 prove`
-# (finishes in ~1-2 minutes across 8 cores, covering every ISA tier, indirect
-# str_table[64] size-class jump contracts, loop induction, and derived wrappers).
+# Machine-code smoke checks cover every ISA tier, indirect size-class
+# jumps, loop induction, calls to padded helpers and derived wrappers.
 SMOKE = (
     ('strlen_sse2', 'base.strlen_sse2', 'strlen', ('--induct', '--classes', '1')),
     ('strlen_avx2', 'avx2.strlen_avx2', 'strlen', ('--induct', '--classes', '1')),
     ('strlen_evex512', 'evex512.strlen_evex512', 'strlen', ('--induct', '--classes', '1')),
     ('strlen_tail_avx2', 'strlen_tail_avx2', 'strlen_tail', ('--induct', '--align', '0')),
+    # 63 bytes to the page end plus five full vectors before strnlen_large.
+    ('strnlen_evex512', 'evex512.strnlen_evex512', 'strnlen', ('--induct', '--classes', '4096', '--align', '4033')),
+    # At the last byte of a page, strcat can call strlen_tail directly.
+    ('strcat_avx2', 'avx2.strcat_avx2', 'strcat', ('--induct', '--classes', '4096', '--align', '4095')),
     # The longest and shortest prefixes passed by the four-vector path.
     ('strcpy_evex512', 'evex512.strcpy_evex512', 'strcpy', ('--induct', '--classes', '64', '--align', '0,63')),
     ('memcpy_sse2', 'base.memcpy_sse2', 'memcpy', ('--induct', '--classes', '1')),
@@ -136,6 +135,9 @@ SMOKE = (
     ('memset_evex512', 'evex512.memset_evex512', 'memset', ('--induct', '--classes', '1')),
     ('memcmp_avx2', 'avx2.memcmp_avx2', 'memcmp', ('--induct', '--classes', '1')),
     ('memchr_avx2', 'avx2.memchr_avx2', 'memchr', ('--induct', '--classes', '1')),
+    # The alignment loop can test a pointer beyond the end before exiting.
+    ('chr_loop_evex512', 'chr_loop_evex512', 'memchr_large', ('--induct', '--classes', '256', '--align', '1')),
+    ('truffle_scan32_avx2_jcc', 'avx2_jcc.truffle_scan32_jcc', 'truffle_scan32', ('--induct', '--classes', '1')),
     ('copy_no_128_avx2', 'copy_no_128_avx2', 'copy_no', ('--class-lo', '6', '--class-hi', '6', '--align', '0')),
     ('copy_no_loop_avx2', 'copy_no_loop_avx2', 'copy_no', ('--induct', '--class-lo', '8', '--align', '0')),
     ('copy_ob_loop_evex', 'copy_ob_loop_evex', 'copy_ob', ('--max', '384', '--class-lo', '8', '--align', '0')),
@@ -148,8 +150,10 @@ SMOKE = (
 
 
 def deps(spec, config):
-    if config in TRUFFLE and spec in TRUFFLE_DEPS:
-        return TRUFFLE_DEPS[spec]
+    if spec == 'strcat' and config in ('avx2', 'avx2_jcc'):
+        return ('strlen_tail', 'strcpy', 'strcpy_long')
+    if spec == 'strcspn' and config in TRUFFLE:
+        return ('truffle_scan32', 'strlen')
     return DEPS.get(spec, ())
 
 

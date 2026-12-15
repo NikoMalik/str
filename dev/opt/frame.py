@@ -15,11 +15,18 @@ def layout_slots(mf):
     return (offset + align - 1) & -align, align
 
 
-def frame(mf):
+ALIGNED_STACK_OPS = frozenset({
+    'movdqa', 'vmovdqa', 'vmovdqa64', 'movaps', 'vmovaps', 'movapd', 'vmovapd', 'movntdq', 'vmovntdq',
+})
+
+
+def frame(mf, align_call=True):
     saved = [r for r in mir.abi.callee_saved if r in mf.used]
     calls = any(i.kind == 'call' for b in mf.blocks for i in b.ins)
     total, align = layout_slots(mf)
-    rsp_mod16 = (8 + 8 * len(saved)) % 16
+    need_slot_align = align > 8 and mir.abi.stack_align > 8
+    need_call_align = calls and align_call and mir.abi.stack_align > 8
+    rsp_mod16 = (8 + 8 * len(saved)) % 16 if (need_slot_align or need_call_align) else 0
     leaf = not calls and total + rsp_mod16 <= RED_ZONE
     if leaf:
         adjust = 0
@@ -59,6 +66,10 @@ def frame(mf):
         b.ins = out
     mf.frame_size = adjust
     mf.saved = saved
+    mf.needs_align16 = bool(need_slot_align) or any(
+        i.op in ALIGNED_STACK_OPS and any(isinstance(o, Mem) and (o.base == 'rsp' or o.index == 'rsp') for o in i.ops)
+        for b in mf.blocks for i in b.ins
+    )
 
 
 def stack_changes(mf):

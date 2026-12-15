@@ -619,13 +619,16 @@ def verify_codegen(compiled_placed, table_slots=None, slot_targets=None):
         return cands[0] if len(cands) == 1 else None
 
     direct_writes = {}
+    direct_align16 = {}
     edges = {}
     unknown_out = set()
+    aligned_ops = frozenset({'movdqa', 'vmovdqa', 'vmovdqa64', 'movaps', 'vmovaps', 'movapd', 'vmovapd', 'movntdq', 'vmovntdq'})
     checked = 0
     for unit, isa, fn, jcc, start, code, mf, relocs in items:
         checked += 1
         node = (unit, fn.name)
         writes = set()
+        needs_a16 = bool(mf is not None and any(s.align > 8 for s in getattr(mf, 'slots', ())))
         node_edges = set()
         insns = x86.decode(code, start)
         reloc_list = [(start + off, rtype, sym, addend) for off, rtype, sym, addend in relocs]
@@ -645,6 +648,8 @@ def verify_codegen(compiled_placed, table_slots=None, slot_targets=None):
                 raise ValueError('codegen lint: %s (%s) uses %s encoding at %#x: %s' % (fn.name, isa, enc, lo, gas))
             if isa == 'avx2' and enc == 'EVEX':
                 raise ValueError('codegen lint: %s (%s) uses EVEX encoding at %#x: %s' % (fn.name, isa, lo, gas))
+            if mn in aligned_ops and any(m['base'] == 'rsp' or m['index'] == 'rsp' for m in ins['mems']):
+                needs_a16 = True
             if jcc and ins['flow'] in ('ConditionalBranch', 'UnconditionalBranch', 'Call', 'IndirectCall', 'Return', 'IndirectBranch'):
                 jlo = lo
                 if ins['flow'] == 'ConditionalBranch' and i and insns[i - 1]['mnemonic'] in asm.FUSIBLE:
@@ -690,11 +695,13 @@ def verify_codegen(compiled_placed, table_slots=None, slot_targets=None):
             elif ins['flow'] != 'Next':
                 lea_table.clear()
         direct_writes[node] = writes
+        direct_align16[node] = needs_a16
         edges[node] = node_edges
 
     for field, targets in slot_targets.items():
         tnode = ('table', field)
         direct_writes[tnode] = set()
+        direct_align16[tnode] = False
         tedges = set()
         if not targets:
             unknown_out.add(tnode)
@@ -707,21 +714,27 @@ def verify_codegen(compiled_placed, table_slots=None, slot_targets=None):
         edges[tnode] = tedges
 
     actual = {n: (set(caller_saved) if n in unknown_out else set(w)) for n, w in direct_writes.items()}
+    actual_align16 = {n: (True if n in unknown_out else a) for n, a in direct_align16.items()}
     changed = True
     while changed:
         changed = False
         for n, es in edges.items():
             before = len(actual[n])
+            before_a16 = actual_align16[n]
             for e in es:
                 actual[n].update(actual.get(e, caller_saved))
-            if len(actual[n]) != before:
+                if actual_align16.get(e, True):
+                    actual_align16[n] = True
+            if len(actual[n]) != before or actual_align16[n] != before_a16:
                 changed = True
 
     calls_checked = 0
     narrowed = 0
+    unaligned_calls = 0
     for unit, isa, fn, jcc, start, code, mf, relocs in items:
         if mf is None:
             continue
+        aligned_at_call = ((8 + 8 * len(getattr(mf, 'saved', ())) + getattr(mf, 'frame_size', 0)) % 16 == 0)
         for b in mf.blocks:
             for ins in b.ins:
                 if ins.kind != 'call':
@@ -738,9 +751,18 @@ def verify_codegen(compiled_placed, table_slots=None, slot_targets=None):
                             fn.name, ins.call_key, sorted(caller_saved - assumed), sorted(needed - assumed),
                         )
                     )
+                if not aligned_at_call:
+                    unaligned_calls += 1
+                    callee_a16 = actual_align16.get(rn, True) if rn is not None else True
+                    if callee_a16:
+                        raise ValueError(
+                            'codegen lint: %s calls %s with unaligned rsp, but callee requires 16B stack alignment' % (
+                                fn.name, ins.call_key,
+                            )
+                        )
     return (
-        'lint: OK (%d functions, %d calls/%d IPA-narrowed: 0 zmm leaks, 0 evex vzeroupper/low-bank, '
-        '0 illegal encodings, 0 jcc crossings, 0 clobber violations)' % (checked, calls_checked, narrowed)
+        'lint: OK (%d functions, %d calls/%d IPA-narrowed/%d no-align16: 0 zmm leaks, 0 evex vzeroupper/low-bank, '
+        '0 illegal encodings, 0 jcc crossings, 0 clobber/align violations)' % (checked, calls_checked, narrowed, unaligned_calls)
     )
 
 
@@ -804,46 +826,64 @@ def build_object(modules, functions, api, abi='sysv', variants=None, table_slots
             cg[('table', f)] = es
 
         node_clobbers = {}
+        node_align16 = {}
         mf_of = {}
         for comp in tarjan_sccs(node_set, cg):
             cyclic = len(comp) > 1 or (len(comp) == 1 and comp[0] in cg.get(comp[0], ()))
             if cyclic:
                 for n in comp:
                     node_clobbers[n] = set(caller_saved)
+                    node_align16[n] = True
             for n in comp:
                 if n[0] == 'table':
                     field = n[1]
                     targets = slot_targets.get(field, ())
                     if not targets:
                         node_clobbers[n] = set(caller_saved)
+                        node_align16[n] = True
                     else:
                         u = set()
+                        a16 = False
                         for t in targets:
                             rn = resolve_ir_key('dispatch', t)
                             u.update(node_clobbers.get(rn, caller_saved) if rn is not None else caller_saved)
+                            if rn is None or node_align16.get(rn, True):
+                                a16 = True
                         node_clobbers[n] = u
+                        node_align16[n] = a16
                     continue
                 unit, isa, fn, prof, jcc, group = fn_by_key[n]
                 local_clobbers = {'str_table.' + f: node_clobbers[('table', f)]
                                   for f in slot_targets if ('table', f) in node_clobbers}
+                local_align16 = {'str_table.' + f: node_align16[('table', f)]
+                                 for f in slot_targets if ('table', f) in node_align16}
                 for name, cands in fn_names.items():
                     if len(cands) == 1 and cands[0] in node_clobbers:
                         local_clobbers[name] = node_clobbers[cands[0]]
+                        local_align16[name] = node_align16[cands[0]]
                 for u2, name in fn_by_key:
                     if u2 == unit and (u2, name) in node_clobbers:
                         local_clobbers[name] = node_clobbers[(u2, name)]
-                mf = prepare_function(fn, isa, profile=prof, call_clobbers=local_clobbers, table_slots=table_slots)
+                        local_align16[name] = node_align16[(u2, name)]
+                mf = prepare_function(
+                    fn, isa, profile=prof, call_clobbers=local_clobbers,
+                    table_slots=table_slots, call_align16=local_align16,
+                )
                 mf_of[n] = mf
                 if not cyclic:
                     clob = set()
+                    a16 = bool(mf.needs_align16)
                     for b in mf.blocks:
                         for ins in b.ins:
                             if ins.kind in ('call', 'tail'):
                                 rn = resolve_ir_key(unit, ins.call_key) if ins.call_key else None
                                 clob.update(node_clobbers.get(rn, caller_saved) if rn is not None else caller_saved)
+                                if rn is None or node_align16.get(rn, True):
+                                    a16 = True
                             else:
                                 clob.update(r for r in ins.defs() if isinstance(r, str) and r in caller_saved)
                     node_clobbers[n] = clob
+                    node_align16[n] = a16
         prepared = [(unit, isa, fn, prof, jcc, group, mf_of[(unit, fn.name)])
                     for unit, isa, fn, prof, jcc, group in functions]
     clean_tails = {fn.name for _, _, fn, _, _, _, mf in prepared if always_cleans_ymm(mf)}

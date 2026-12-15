@@ -701,7 +701,7 @@ fn table_build(table: *u8, set_in: *const u8) {
     let zero = v16.zero()
 
     for var i = 0; i < 256; i += 16 {
-        storea(table + i, zero)
+        store(table + i, zero)
     }
 
     var set = set_in
@@ -713,7 +713,7 @@ fn table_build(table: *u8, set_in: *const u8) {
 }
 
 pub fn strspn_table_sse2(s: *const u8, set: *const u8) -> usize {
-    @aligned(16) var table: [256]u8
+    var table: [256]u8
     table_build(table, set)
 
     if !table[s[0]] {
@@ -756,7 +756,7 @@ pub fn strspn_table_sse2(s: *const u8, set: *const u8) -> usize {
 }
 
 pub fn strcspn_table_sse2(s: *const u8, set: *const u8) -> usize {
-    @aligned(16) var table: [256]u8
+    var table: [256]u8
     table_build(table, set)
     table[0] = 1
 

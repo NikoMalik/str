@@ -39,11 +39,11 @@ fn truffle_tables32(set1: v16, set2: v16, count: usize, with_nul: bool) -> (v16,
         16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
     )
     var t = v16.from_u32(i32(with_nul)).widen256()
-    @aligned(32) var p: [32]u8
-    @aligned(32) var v: [32]u8
+    var p: [32]u8
+    var v: [32]u8
 
-    storea(p, pos)
-    storea(v, val)
+    store(p, pos)
+    store(v, val)
 
     for var k: usize = 0; k < count; k += 1 {
         t = t | (iota.eq(v32.splat(i8(p[k]))) & v32.splat(i8(v[k])))

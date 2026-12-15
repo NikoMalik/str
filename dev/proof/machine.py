@@ -16,7 +16,7 @@ for _i, _n in enumerate(('ah', 'ch', 'dh', 'bh')):
     GPR[_n] = (x86.R64[_i], 8, 8)
 
 RET_MARK = 0xdead0000beef0000
-RSP0 = S.concat(var('rsp0_hi', 60), const(4, 8))
+RSP0 = S.concat(var('rsp0_hi', 61), const(3, 0))
 CALLEE_SAVED = ('rbx', 'rbp', 'r12', 'r13', 'r14', 'r15')
 
 

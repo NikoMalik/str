@@ -1935,7 +1935,7 @@ class TruffleScan32:
         pre = [('truffle_scan is given from', [S.not_(S.eq(st.gpr['rdi'], self.frm))]),
                ('truffle_scan is given s', [S.not_(S.eq(st.gpr['rsi'], self.sp))]),
                ('truffle_scan is given members', [S.not_(S.eq(S.extract(st.gpr['rdx'], 31, 0), S.zext(self.members, 32)))]),
-               ('the stack aligned at the call', [S.not_(S.eq(S.band(st.gpr['rsp'], const(64, 15)), const(64, 8)))]),
+               ('the stack aligned at the call', [S.not_(S.is_zero(S.band(st.gpr['rsp'], const(64, 7))))]),
                ('the tables say which bytes are in the set', [S.not_(S.eq(truffle_bit(tables, x), self.want(x)))])]
         if st.gpr['rsp'] is X.RSP0:
             return tail_call(self, prover, st, pre)

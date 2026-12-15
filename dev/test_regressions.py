@@ -78,6 +78,20 @@ class CodegenTest(unittest.TestCase):
                 callee_entry,
                 ('u', 'sse2', SimpleNamespace(name='caller'), False, 0x200, caller_code, bad_mf, [(1, 'R_X86_64_PC32', 'callee', -4)]),
             ])
+        # Unaligned caller (saved=0, frame_size=0) calling a callee with movdqa %xmm0, (%rsp) must fail lint.
+        a16_callee = ('u', 'sse2', SimpleNamespace(name='a16'), False, 0x300, bytes.fromhex('66 0f 7f 04 24 c3'), None, ())
+        a16_call = Ins('call', kind='call', imp_def={'rax'}, call_key='a16')
+        unaligned_mf = SimpleNamespace(blocks=[SimpleNamespace(ins=[a16_call])], saved=[], frame_size=0, slots=[])
+        aligned_mf = SimpleNamespace(blocks=[SimpleNamespace(ins=[a16_call])], saved=[], frame_size=8, slots=[])
+        verify_codegen([
+            a16_callee,
+            ('u', 'sse2', SimpleNamespace(name='caller_ok'), False, 0x400, caller_code, aligned_mf, [(1, 'R_X86_64_PC32', 'a16', -4)]),
+        ])
+        with self.assertRaisesRegex(ValueError, '16B stack alignment'):
+            verify_codegen([
+                a16_callee,
+                ('u', 'sse2', SimpleNamespace(name='caller_bad'), False, 0x500, caller_code, unaligned_mf, [(1, 'R_X86_64_PC32', 'a16', -4)]),
+            ])
 
 
 class BuildTest(unittest.TestCase):

@@ -100,6 +100,72 @@ class BuildTest(unittest.TestCase):
 
 
 class ProofTest(unittest.TestCase):
+    def test_smoke_report_requires_both_alignments(self):
+        from proof import report
+
+        case = next(c for c in report.targets.SMOKE if c[0] == 'strcpy_evex512')
+        name, func, spec, _ = case
+        first = dict(func=func, spec=spec, result='proved', classes=64, align=0, max='induct', paths=1, seconds=0)
+        last = dict(first, align=63)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(report.targets, 'SMOKE', [case]), \
+                patch.object(sys, 'argv', ['report.py', '--build', tmp, '--check-smoke']), contextlib.redirect_stdout(io.StringIO()):
+            path = Path(tmp) / 'proof/asm' / (name + '.txt')
+            path.parent.mkdir(parents=True)
+            for rows, rc in [([first], 1), ([first, first], 1), ([first, dict(last, prefix='0')], 1),
+                             ([first, dict(last, max=256)], 1), ([last, first], 0)]:
+                path.write_text(''.join('RESULT ' + json.dumps(row) + '\n' for row in rows))
+                with self.subTest(rows=rows), self.assertRaises(SystemExit) as result:
+                    report.main()
+                self.assertEqual(result.exception.code, rc)
+        self.assertFalse(report.extended_complete([first], 64))
+
+    def test_undecided_rewrite_is_not_a_pass(self):
+        from proof import check_smt
+
+        smt = check_smt.S
+        out = io.StringIO()
+        with patch.object(smt, 'INCREMENTAL', False), patch.object(smt, 'TIMEOUT'), patch.object(smt, 'Solver') as solver, \
+                patch.object(sys, 'argv', ['check_smt.py', '--n', '10']), contextlib.redirect_stdout(out):
+            solver.return_value.check.return_value = 'unknown'
+            with self.assertRaises(SystemExit) as result:
+                check_smt.main()
+            self.assertTrue(smt.INCREMENTAL)
+            solver.return_value.close.assert_called_once_with()
+            self.assertNotEqual(result.exception.code, 0)
+            self.assertIn('undecided', out.getvalue())
+            self.assertNotIn('agree', out.getvalue())
+
+    def test_interval_comparisons_bypass_folding(self):
+        from proof import check_smt
+
+        smt = check_smt.S
+        term = smt.band(smt.var('source', 64), smt.const(64, 63))
+        with patch.object(smt, 'interval', side_effect=AssertionError('circular interval check')):
+            query = check_smt.outside(term, (0, 0))
+        self.assertEqual(query.op, 'or_b')
+        self.assertEqual([part.op for part in query.args], ['slt', 'slt'])
+        self.assertIs(query.args[0].args[0], term)
+        self.assertIs(query.args[1].args[1], term)
+
+    def test_rewrite_retries_with_the_original_alignment(self):
+        from proof import check_smt
+
+        smt = check_smt.S
+        base = smt.concat(smt.var('aligned_hi', 58), smt.const(6, 0))
+        original = check_smt.raw('and', 64, base, smt.const(64, 63))
+        free = {base.id: smt.var('free', 64)}
+        for answer in ('sat', 'unknown', 'unsat'):
+            queries = []
+
+            def check(cond, **kw):
+                queries.append(smt.variables(cond))
+                return answer if len(queries) == 1 else 'unsat'
+
+            with self.subTest(answer=answer):
+                result = check_smt.difference(SimpleNamespace(check=check), smt.const(64, 0), original, free)
+                self.assertEqual(result, 'unsat')
+                self.assertEqual(queries, [{'free'}] if answer == 'unsat' else [{'free'}, {'aligned_hi'}])
+
     def test_strcpy_frontier(self):
         from proof import prove
 

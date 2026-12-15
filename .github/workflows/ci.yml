@@ -31,11 +31,11 @@ jobs:
       - name: Check generated dispatch tables
         run: python3 dev/lab/check_dispatch.py
 
-      - name: Verify the IR and check proof targets against the linked ELF
+      - name: Verify the IR and linked x86-64 code
         run: |
-          if ! command -v ld.lld; then
+          if ! command -v ld.lld || ! command -v z3; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends lld
+            sudo apt-get install -y --no-install-recommends lld z3
           fi
           curl --fail --location --retry 3 --silent --show-error \
             https://github.com/bitwuzla/bitwuzla/releases/download/0.9.1/Bitwuzla-Linux-x86_64-static.zip \
@@ -44,8 +44,11 @@ jobs:
           unzip -p "$RUNNER_TEMP/bitwuzla.zip" '*/bin/bitwuzla' > "$RUNNER_TEMP/bitwuzla"
           chmod +x "$RUNNER_TEMP/bitwuzla"
           "$RUNNER_TEMP/bitwuzla" --version
-          PATH="$RUNNER_TEMP:$PATH" ./build -j2 prove_ir proof_check_targets
-          cat .build/proof/targets.txt
+          z3 --version
+          PATH="$RUNNER_TEMP:$PATH" ./build -j2 prove_symbolic
+          head -n 1 .build/proof/ir_report.txt
+          cat .build/proof/targets.txt .build/proof/check_smt.txt
+          python3 dev/proof/report.py --check-smoke
 
       - name: Reports
         if: always()

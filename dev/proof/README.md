@@ -2,11 +2,13 @@
 
 ```sh
 ./build -j8 prove            # both layers and hardware replay
+./build -j8 prove_symbolic   # both layers without hardware replay (CI)
 ./build -j8 prove_ir         # compiler proofs
 ./build proof_check_targets  # check symbols and contract dependencies
 ./build -j8 prove_asm        # machine-code smoke suite and replay
 ./build -j8 proof_mempcpy    # a single extended graph with all its dependencies
 ./build -j8 proof            # all extended graphs, potentially very slow
+python3 dev/proof/report.py --check-smoke  # require all requested alignments
 python3 dev/proof/report.py --summary
 ```
 
@@ -16,13 +18,18 @@ The current package has 142 checks across SSE2, AVX2, EVEX and EVEX512.
 Install Bitwuzla or Z3 for these checks. To choose the solver explicitly,
 use `python3 dev/strcc.py . -I .build/configs.sk --prove --solver z3`.
 
-`prove_asm` links the release archive with `ld.lld`. It runs the 24 cases in
-`targets.SMOKE`, checks the SMT rewrites against Z3 and compares the emulator
-with the native oracle. Use a host that can execute the selected kernels,
-including AVX-512, with the lab toolchain and sysroot. The machine-code
-prover needs Z3 and can also use Bitwuzla. The smoke cases include bounded
-checks, individual alignments and unbounded proofs by induction. See
-`targets.py` for the precise scope of each case.
+`prove_symbolic` runs `prove_ir`, links the release archive with `ld.lld`,
+checks the proof targets and runs all 24 cases in `targets.SMOKE` through
+the x86-64 emulator. It also checks the SMT rewrites on 3,000 random
+expressions against Z3. A difference or an undecided query fails that check.
+The machine-code prover requires Z3 and can also use Bitwuzla. The smoke
+cases include bounded checks, individual alignments and unbounded proofs
+by induction. See `targets.py` for the precise scope of each case.
+
+`prove_asm` runs the machine-code checks and compares the emulator with
+the native oracle. `prove` adds `prove_ir` to that suite. Both targets need
+the lab toolchain, the sysroot and a host that can execute the selected
+kernels, including AVX-512.
 
 `proof_check_targets` verifies the symbols, bundle pointers and contract
 dependencies against `.build/proof/libstr.elf` before the extended proofs
@@ -383,8 +390,12 @@ no loop).
 - the instruction semantics in `machine.py`, checked against the hardware by
   `replay.py` (random inputs run natively by the oracle and through the
   machine, results and memory compared);
-- the term layer's rewrites (`smt.py`), checked by `check_smt.py` (random
-  expressions folded and raw, z3 asked for a difference);
+- the term layer's rewrites (`smt.py`). For each generated expression
+  `check_smt.py` compares each folded operation with the raw operation on
+  its checked children. It first tries an unrestricted base address.
+  If that proof fails, it retries with the original alignment. It sends
+  interval bounds to Z3 as raw comparisons so the interval optimizer
+  cannot discard its own check;
 - the specs as written in `prove.py`;
 - mutants of the code (patched instructions) are refuted with
   counterexamples: a proof that cannot fail proves nothing.

@@ -50,12 +50,14 @@ dev/lab/lab.py solve .lab/t1/out.txt
 ```sh
 python3 dev/lab/check_dispatch.py   # compare compiled decisions with the Python model
 ./build proof_check_targets         # check proof symbols and dependencies against the ELF
+./build -j8 prove_symbolic          # IR and machine-code smoke proofs, no native execution
 ./build -j8 prove                   # IR proofs, machine-code smoke suite and hardware replay
 ```
 
 The dispatch check uses the host C compiler and falls back to the lab
-toolchain and sysroot when system headers are missing. The ELF check
-uses `ld.lld`. CI runs both checks and the IR proofs. See the
+toolchain and sysroot when system headers are missing. CI runs the dispatch
+check and `prove_symbolic` with `ld.lld`, Z3 and Bitwuzla. The symbolic
+proofs can check AVX-512 instructions on a host without AVX-512. See the
 [proof guide](dev/proof/README.md) for solver requirements, CPU requirements
 and the optional extended proof graph.
 

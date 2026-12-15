@@ -26,14 +26,32 @@ def extended():
         yield spec, func, spec, targets.DERIVED_CASES.get(spec, 1)
 
 
-def report(title, out, cases, summary):
+def smoke_complete(rows, flags):
+    def option(key, default=None):
+        return flags[flags.index(key) + 1] if key in flags else default
+
+    classes = int(option('--classes', rows[0].get('classes') or 0))
+    align = option('--align', 'all')
+    expected = set(range(classes)) if align == 'all' else set(map(int, align.split(',')))
+    limit = 'induct' if '--induct' in flags else int(option('--max', 256))
+    bounds = dict(classes=classes, max=limit)
+    for key, flag in [('class_lo', '--class-lo'), ('class_hi', '--class-hi')]:
+        bounds[key] = int(option(flag)) if flag in flags else None
+    return (len(rows) == len(expected) and {r.get('align') for r in rows} == expected
+            and all(r.get(k) == v for r in rows for k, v in bounds.items()))
+
+
+def extended_complete(rows, classes):
+    return (len(rows) == 1 and rows[0].get('classes') == classes and rows[0].get('max') == 'induct'
+            and (classes == 1 or 'align' not in rows[0]))
+
+
+def report(title, out, cases, summary, complete):
     done, missing = [], []
-    for name, func, spec, classes in cases:
+    for name, func, spec, expected in cases:
         rows = results(out / (name + '.txt'))
-        ok = rows and all((r['func'], r['spec'], r['result']) == (func, spec, 'proved') for r in rows)
-        if classes is not None:
-            ok = ok and len(rows) == 1 and rows[0].get('classes') == classes and rows[0].get('max') == 'induct'
-        if ok:
+        ok = rows and all((r.get('func'), r.get('spec'), r.get('result')) == (func, spec, 'proved') and not r.get('prefix') for r in rows)
+        if ok and complete(rows, expected):
             paths = sum(r['paths'] for r in rows)
             seconds = sum(r['seconds'] for r in rows)
             done.append(f'{name:26} {func:35} {paths:6} paths {seconds:9.1f} s')
@@ -47,17 +65,20 @@ def report(title, out, cases, summary):
             print(f'Missing or out of date ({len(missing)})')
             for line in missing:
                 print('  ' + line)
+    return not missing
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--build', type=Path, default=HERE.parent.parent / '.build')
     ap.add_argument('--summary', action='store_true')
+    ap.add_argument('--check-smoke', action='store_true', help='report only the smoke suite and fail if it is incomplete')
     args = ap.parse_args()
     out = args.build / 'proof'
-    smoke = ((name, func, spec, None) for name, func, spec, _ in targets.SMOKE)
-    report('Smoke', out / 'asm', smoke, args.summary)
-    report('Extended', out, extended(), args.summary)
+    ok = report('Smoke', out / 'asm', targets.SMOKE, args.summary, smoke_complete)
+    if args.check_smoke:
+        raise SystemExit(0 if ok else 1)
+    report('Extended', out, extended(), args.summary, extended_complete)
 
 
 if __name__ == '__main__':

@@ -251,7 +251,7 @@ proof_check_smt = command(
     name="proof_check_smt",
     inputs=["$(S)/dev/proof/check_smt.py", "$(S)/dev/proof/smt.py"],
     outputs=["$(B)/proof/check_smt.txt"],
-    cmd=["sh", "-c", 'python3 "$0" --n 300 > "$1"', "$(S)/dev/proof/check_smt.py", "$(B)/proof/check_smt.txt"],
+    cmd=["sh", "-c", 'python3 "$0" --n 3000 > "$1"', "$(S)/dev/proof/check_smt.py", "$(B)/proof/check_smt.txt"],
     descr="PR",
     color="light-magenta",
 )
@@ -289,7 +289,10 @@ prove_asm_nodes = [
     for pname, pfunc, pspec, pextra in proof_targets.SMOKE
 ]
 
-asm_checks = [proof_elf, proof_oracle, proof_check_targets, proof_check_smt, proof_replay, *prove_asm_nodes]
+# Symbolic execution does not require the target ISA or the lab sysroot.
+asm_symbolic = [proof_elf, proof_check_targets, proof_check_smt, *prove_asm_nodes]
+group("prove_symbolic", prove_ir, *asm_symbolic)
+asm_checks = [*asm_symbolic, proof_oracle, proof_replay]
 group("prove_asm", *asm_checks)
 group("prove", prove_ir, *asm_checks)
 

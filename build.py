@@ -7,15 +7,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "dev
 from lab import arch as lab_arch
 from proof import targets as proof_targets
 
-FLEET = [*build.glob("$(S)/dev/lab/fleet/*.txt.xz"),
-         *build.glob("$(S)/dev/lab/fleet/*.txt.gz"),
-         *build.glob("$(S)/dev/lab/fleet/*.txt")]
+FLEET = [*build.glob("$(S)/dev/lab/fleet/*")]
 
 SK_SOURCES = [*build.glob("$(S)/*.sk")]
 
 RULES_SOURCES = [
     *SK_SOURCES,
-    "$(S)/dev/rules.py", "$(S)/dev/lab/objective.py", *build.glob("$(S)/dev/opt/*.py"), *FLEET,
+    "$(S)/dev/rules.py", "$(S)/dev/lab/objective.py", "$(S)/dev/lab/bench.c", "$(S)/dev/lab/run.py",
+    *build.glob("$(S)/dev/opt/*.py"), *FLEET,
 ]
 
 SOURCES = [*SK_SOURCES, "$(S)/dev/phases.json", "$(S)/dev/profiles.json", "$(S)/dev/strcc.py",

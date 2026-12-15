@@ -11,6 +11,7 @@ import gzip
 import hashlib
 import json
 import lzma
+import os
 import shlex
 import subprocess
 import sys
@@ -20,6 +21,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
+sys.path.insert(0, str(ROOT / 'dev'))
+sys.path.insert(0, str(HERE))
+import objective  # noqa: E402
+import rules  # noqa: E402
 BUILD = ROOT / '.build/lab'
 FLEET = HERE / 'fleet'
 STATE = '/root/lab/freq.state'
@@ -88,7 +93,7 @@ def upload_remote(host, remote_dir, binary, workload, bin_name='bench'):
     sh(ssh_cmd(host) + ['chmod +x %s/%s' % (shlex.quote(remote_dir), shlex.quote(bin_name))])
 
 
-def run_one_host(name, args, binary, workload, info, failed, remote_bin='bench', run_indices=None, skip_upload=False):
+def run_one_host(name, args, binary, workload, info, failed, remote_bin='bench', run_indices=None, skip_upload=False, sources=None):
     if name not in HOSTS:
         failed[name] = 'unknown host %s' % name
         return
@@ -192,9 +197,18 @@ def run_one_host(name, args, binary, workload, info, failed, remote_bin='bench',
             ), indent=2) + '\n')
 
             if args.save_fleet:
+                run_obj = objective.Run(out_path)
+                verrs = rules.validate_run(sources or rules.Sources(ROOT), run_obj)
+                if verrs:
+                    raise RuntimeError('refusing to save invalid fleet run for %s:\n  %s' % (name, '\n  '.join(verrs)))
                 FLEET.mkdir(parents=True, exist_ok=True)
-                fpath = FLEET / ('%s.%s.txt.xz' % (h['slug'], digest))
-                fpath.write_bytes(lzma.compress(raw_bytes, preset=6))
+                fpath = FLEET / ('%s.txt.xz' % h['slug'])
+                tmp_path = rdir / ('%s.txt.xz.tmp' % h['slug'])
+                tmp_path.write_bytes(lzma.compress(raw_bytes, preset=6))
+                for old in list(FLEET.glob('%s.*' % h['slug'])):
+                    if old != fpath:
+                        old.unlink()
+                os.replace(tmp_path, fpath)
                 print('%s[%d/%d]: done in %.0fs -> %s (fleet: %s)' % (name, run_idx + 1, args.runs, elapsed, out_path, fpath.name), flush=True)
             else:
                 print('%s[%d/%d]: done in %.0fs -> %s' % (name, run_idx + 1, args.runs, elapsed, out_path), flush=True)
@@ -206,7 +220,7 @@ def run_one_host(name, args, binary, workload, info, failed, remote_bin='bench',
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--tag', required=True, type=tag_name)
-    ap.add_argument('--hosts', default='local,lab1,lab2,lab3')
+    ap.add_argument('--hosts', default=','.join(HOSTS))
     ap.add_argument('--runs', type=int, default=1)
     ap.add_argument('--only', default='', help='comma-separated phases (default: full validate,trace,grid,accept)')
     ap.add_argument('--slots', default='')
@@ -237,7 +251,17 @@ def main():
     hosts = [h.strip() for h in args.hosts.split(',') if h.strip()]
     if args.runs < 1 or not hosts or len(hosts) != len(set(hosts)):
         ap.error('expected at least one run and distinct hosts')
-    threads = [threading.Thread(target=run_one_host, args=(h, args, binary, workload, info, failed)) for h in hosts]
+    sources = None
+    if args.save_fleet:
+        if args.runs != 1:
+            ap.error('--save-fleet requires --runs 1 (one canonical file per host)')
+        if args.slots:
+            ap.error('--save-fleet cannot be combined with --slots')
+        sources = rules.Sources(ROOT)
+    threads = [
+        threading.Thread(target=run_one_host, args=(h, args, binary, workload, info, failed), kwargs={'sources': sources})
+        for h in hosts
+    ]
     try:
         for t in threads:
             t.start()
@@ -246,6 +270,12 @@ def main():
     finally:
         if args.clock == 'hold' and 'local' in hosts and LOCAL_STATE.exists():
             subprocess.run(['sudo', sys.executable, str(HERE / 'freq.py'), 'restore', '--state', str(LOCAL_STATE)])
+    if args.save_fleet and not failed and set(hosts) == set(HOSTS):
+        try:
+            rules.decide(ROOT)
+        except Exception as exc:
+            failed['fleet'] = repr(exc)
+            print('fleet validation FAILED: %s' % exc, flush=True)
     print('failed: %s' % (failed or 'none'))
     return 1 if failed else 0
 

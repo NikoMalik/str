@@ -595,6 +595,77 @@ class LabTest(unittest.TestCase):
         self.assertLess(d_emu['locality'] * 2.5, d_full['locality'])
         self.assertLess(d_emu['markov'] * 2.0, d_full['markov'])
 
+    def test_fleet_strict_validation(self):
+        import objective
+
+        src = rules.Sources(DEV.parent)
+        facts = src.bits['SSE42'] | src.bits['AVX2'] | src.bits['ERMS']
+        bits = {name for name, val in src.bits.items() if facts & val}
+        exp_map = src.expected_slots(bits)
+
+        def render_run(drop_meta=(), drop_val=False, bad_val=False, extra_slots=(), drop_slots=(),
+                       extra_cand=None, drop_cand=None, drop_t_cand=None, bad_skip=None):
+            lines = ['H facts=0x%x config=avx2' % facts]
+            meta = {'started': '1700000000', 'l1d_kb': '32', 'l2_kb': '256', 'l3_kb': '16384', 'fsrm': '0', 'fsrs': '0'}
+            for k, v in meta.items():
+                if k not in drop_meta:
+                    lines.append('F key=%s value=%s' % (k, v))
+            if not drop_val:
+                lines.append('V done bad=%d' % (1 if bad_val else 0))
+            for slot, exp in sorted(exp_map.items()):
+                if slot in drop_slots:
+                    continue
+                cs = sorted(exp)
+                if extra_cand and extra_cand[0] == slot:
+                    cs = cs + [extra_cand[1]]
+                if drop_cand and drop_cand[0] == slot:
+                    cs = [c for c in cs if c != drop_cand[1]]
+                lines.append('C slot=%s where=grid cands=%s' % (slot, ','.join(cs)))
+                if len(cs) < 2:
+                    continue
+                if bad_skip == slot:
+                    lines.append('S slot=%s where=none reach=0 focus=0 under=1000' % slot)
+                    continue
+                t_cs = [c for c in cs if not (drop_t_cand and drop_t_cand == (slot, c))]
+                leader = t_cs[0]
+                for c in t_cs[1:]:
+                    lines.append('T slot=%s where=grid stage=1 cand=%s leader=%s runs=10 ratio_ppm=1000 se_ppm=100 verdict=slower' % (slot, c, leader))
+                lines.append('W slot=%s where=grid winner=%s best=%s ties=- decided=%d challengers=%d' % (slot, leader, leader, len(t_cs) - 1, len(t_cs) - 1))
+            for slot in extra_slots:
+                lines.append('C slot=%s where=trace cands=foo_sse2,foo_avx2' % slot)
+            return '\n'.join(lines) + '\n'
+
+        def check_ok(text):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'test-host.txt').write_text(text)
+                rules.decide(DEV.parent, p, expected_slugs={'test-host'})
+
+        def check_fail(setup_fn, pattern, expected_slugs={'test-host'}):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                setup_fn(p)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    rules.decide(DEV.parent, p, expected_slugs=expected_slugs)
+
+        good = render_run()
+        check_ok(good)
+        check_fail(lambda p: None, 'empty')
+        check_fail(lambda p: ((p / 'test-host.txt').write_text(good), (p / 'junk.bak').write_text('x')), 'unexpected file')
+        check_fail(lambda p: (p / 'test-host.deadbeef.txt').write_text(good), 'versioned/extra')
+        check_fail(lambda p: ((p / 'test-host.txt').write_text(good), (p / 'test-host.txt.gz').write_bytes(objective.gzip.compress(good.encode()))), 'duplicate')
+        check_fail(lambda p: (p / 'test-host.txt').write_text(good), 'missing fleet file', expected_slugs={'test-host', 'new-host'})
+        check_fail(lambda p: ((p / 'test-host.txt').write_text(good), (p / 'extra-host.txt').write_text(good)), 'extra host', expected_slugs={'test-host'})
+        check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(drop_meta=('l1d_kb',))), 'missing required')
+        check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(drop_val=True)), 'missing validation')
+        check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(bad_val=True)), 'failed validation')
+        check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(extra_slots=('obsolete_slot',))), 'extra/obsolete slot')
+        check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(drop_slots=('chr.23',))), 'missing new slot')
+        check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(extra_cand=('memcpy', 'memcpy_old'))), 'extra/obsolete candidate')
+        check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(drop_cand=('memcpy', 'memcpy_avx2'))), 'missing new candidate')
+        check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(drop_t_cand=('copy_no.12', 'copy_no_rep'))), 'disconnected/incomplete T pairs')
+        check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(bad_skip='cmp.15')), 'required slot\\(s\\) skipped')
+
 
 if __name__ == '__main__':
     unittest.main()

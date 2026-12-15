@@ -266,21 +266,21 @@ def shipped_for_host(host, lines, path=''):
     src, _, _, model, _, _ = rules.decide(ROOT)
     raw_bits = int(host.get('facts', '0'), 0)
     meta = {x['key']: x['value'] for x in lines if x['kind'] == 'F' and 'key' in x and 'value' in x}
-    stem = Path(path).name
-    for ext in ('.xz', '.gz', '.txt'):
-        if stem.endswith(ext):
-            stem = stem[:-len(ext)]
-    fb = objective.LEGACY_HOST_META.get(objective.machine_of(stem), {})
+    missing = [k for k in objective.REQUIRED_META if k not in meta or meta[k] == '']
+    if not raw_bits or missing:
+        raise SystemExit('%s: missing required CPUID metadata (%s)' % (
+            path or '<bench>', ', '.join((['facts'] if not raw_bits else []) + missing),
+        ))
     bits = {name for name, val in src.bits.items() if raw_bits & val}
-    if int(meta.get('fsrm', fb.get('fsrm', 0)) or 0):
+    if int(meta['fsrm']):
         bits.add('FSRM')
-    if int(meta.get('fsrs', fb.get('fsrs', 0)) or 0):
+    if int(meta['fsrs']):
         bits.add('FSRS')
     h = {
         'bits': frozenset(bits),
-        'l1_log2': objective.log2_kb_bytes(int(meta.get('l1d_kb', fb.get('l1d_kb', 0)) or 0), 15),
-        'l2_log2': objective.log2_kb_bytes(int(meta.get('l2_kb', fb.get('l2_kb', 0)) or 0), 18),
-        'l3_log2': objective.log2_kb_bytes(int(meta.get('l3_kb', fb.get('l3_kb', 0)) or 0), 24),
+        'l1_log2': objective.log2_kb_bytes(int(meta['l1d_kb']), 15),
+        'l2_log2': objective.log2_kb_bytes(int(meta['l2_kb']), 18),
+        'l3_log2': objective.log2_kb_bytes(int(meta['l3_kb']), 24),
     }
     return rules.predict_host(src, model, h)
 

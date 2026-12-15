@@ -16,14 +16,7 @@ LOOKS = 2
 RES_BAND = 0.004
 HYSTERESIS = 0.25
 NEVER = (1 << 64) - 1
-
-# Cache/REP metadata fallback for legacy fleet logs captured before bench.c logged
-# l1d_kb/l2_kb/fsrm/fsrs directly from CPUID. New runs always override from F lines.
-LEGACY_HOST_META = {
-    'intel-xeon-e5-2696-v4-lab1': {'l1d_kb': 32, 'l2_kb': 256, 'l3_kb': 56320, 'fsrm': 0, 'fsrs': 0},
-    'intel-xeon-gold-6148-lab2': {'l1d_kb': 32, 'l2_kb': 1024, 'l3_kb': 28160, 'fsrm': 0, 'fsrs': 0},
-    'amd-ryzen-ai-9-hx-370-local': {'l1d_kb': 48, 'l2_kb': 1024, 'l3_kb': 16384, 'fsrm': 1, 'fsrs': 0},
-}
+REQUIRED_META = ('started', 'l1d_kb', 'l2_kb', 'l3_kb', 'fsrm', 'fsrs')
 
 
 def log2_kb_bytes(kb, fallback):
@@ -77,8 +70,11 @@ class Run:
         self.cands = {}       # slot -> [cand, ...]
         self.winners = {}     # slot -> winner
         self.where = {}       # slot -> where
+        self.skipped = {}     # slot -> kv
         self.pairs = collections.defaultdict(list)  # slot -> [(leader, cand, log_ratio, se, runs, verdict, stage), ...]
         self.accept = {}      # what -> dict
+        self.validate_done = None  # int bad count from 'V done bad=N', or None if missing
+        self.validate_errors = []  # raw failing V lines
 
         # Keep only the FINAL look of each (slot, stage, leader, cand) comparison!
         last_t = {}
@@ -116,6 +112,21 @@ class Run:
                 if slot:
                     self.winners[slot] = norm_cand(kv.get('winner', ''))
                     self.where[slot] = kv.get('where', '')
+            elif kind == 'S':
+                slot = kv.get('slot', '')
+                if slot:
+                    self.skipped[slot] = kv
+            elif kind == 'V':
+                if 'bad' in kv:
+                    try:
+                        self.validate_done = int(kv['bad'])
+                    except ValueError:
+                        self.validate_errors.append(line)
+                    else:
+                        if self.validate_done != 0:
+                            self.validate_errors.append(line)
+                elif 'WRONG' in parts or 'FAILED' in parts or 'tune_bad' in parts:
+                    self.validate_errors.append(line)
             elif kind == 'A':
                 self.accept[kv.get('what', 'cut')] = kv
 
@@ -129,10 +140,39 @@ class Run:
 
 def load_fleet(fleet_dir):
     p = Path(fleet_dir)
-    if not p.exists():
-        return []
-    files = sorted(list(p.glob('*.txt.xz')) + list(p.glob('*.txt.gz')) + list(p.glob('*.txt')))
-    return [Run(f) for f in files]
+    if not p.exists() or not p.is_dir():
+        raise ValueError('fleet directory does not exist: %s' % p)
+    entries = sorted(p.iterdir(), key=lambda x: x.name)
+    files = []
+    errors = []
+    for entry in entries:
+        if not entry.is_file():
+            errors.append('unexpected non-file entry in fleet: %s' % entry.name)
+            continue
+        name = entry.name
+        if not (name.endswith('.txt.xz') or name.endswith('.txt.gz') or name.endswith('.txt')):
+            errors.append('unexpected file in fleet: %s (expected <slug>.txt.xz)' % name)
+            continue
+        stem = name
+        for ext in ('.xz', '.gz', '.txt'):
+            if stem.endswith(ext):
+                stem = stem[:-len(ext)]
+        if '.' in stem:
+            errors.append('unexpected versioned/extra fleet filename: %s (expected canonical %s.txt.xz)' % (name, machine_of(stem)))
+            continue
+        files.append(entry)
+    if errors:
+        raise ValueError('fleet directory invalid (%s):\n  %s' % (p, '\n  '.join(errors)))
+    if not files:
+        raise ValueError('fleet directory is empty: %s' % p)
+    runs = [Run(f) for f in files]
+    by_machine = collections.defaultdict(list)
+    for r in runs:
+        by_machine[r.machine].append(r.path.name)
+    dups = ['%s: %s' % (m, ', '.join(sorted(ns))) for m, ns in sorted(by_machine.items()) if len(ns) > 1]
+    if dups:
+        raise ValueError('duplicate fleet files for machine(s):\n  %s' % '\n  '.join(dups))
+    return runs
 
 
 def cand_facts(v):
@@ -306,19 +346,29 @@ def machine_wls(runs, bit_map, res=RES_BAND, z=2.0):
     wls = {}
     for m, mruns in sorted(by_machine.items()):
         mruns = sorted(mruns, key=lambda r: (r.started, r.name))
-        fb = LEGACY_HOST_META.get(m, {})
         meta = {}
         raw_bits = 0
         for r in mruns:
             raw_bits |= r.facts
             meta.update(r.meta)
+        missing_meta = [k for k in REQUIRED_META if k not in meta or meta[k] == '']
+        if not raw_bits or missing_meta:
+            raise ValueError('%s: missing required CPUID metadata (%s)' % (
+                m, ', '.join((['facts'] if not raw_bits else []) + missing_meta),
+            ))
         bits = {name for name, val in bit_map.items() if raw_bits & val}
-        l1d_kb = int(meta.get('l1d_kb', fb.get('l1d_kb', 0)) or 0)
-        l2_kb = int(meta.get('l2_kb', fb.get('l2_kb', 0)) or 0)
-        l3_kb = int(meta.get('l3_kb', fb.get('l3_kb', 0)) or 0)
-        if int(meta.get('fsrm', fb.get('fsrm', 0)) or 0):
+        l1d_kb = int(meta['l1d_kb'])
+        l2_kb = int(meta['l2_kb'])
+        l3_kb = int(meta['l3_kb'])
+        fsrm = int(meta['fsrm'])
+        fsrs = int(meta['fsrs'])
+        if l1d_kb <= 0 or l2_kb <= 0 or l3_kb <= 0 or fsrm not in (0, 1) or fsrs not in (0, 1):
+            raise ValueError('%s: invalid metadata l1d_kb=%d l2_kb=%d l3_kb=%d fsrm=%d fsrs=%d' % (
+                m, l1d_kb, l2_kb, l3_kb, fsrm, fsrs,
+            ))
+        if fsrm:
             bits.add('FSRM')
-        if int(meta.get('fsrs', fb.get('fsrs', 0)) or 0):
+        if fsrs:
             bits.add('FSRS')
         hosts[m] = {
             'bits': frozenset(bits),

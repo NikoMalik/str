@@ -19,6 +19,7 @@ scalar entry bundles (str_bundles[]).
 Usage:
     python3 dev/rules.py                     # print configs.sk to stdout
     python3 dev/rules.py .build/configs.sk   # write configs.sk
+    python3 dev/rules.py --bootstrap OUT     # emit capability-prior configs.sk without fleet
     python3 dev/rules.py --why               # print induced trees, in-sample & LOMO-CV regret
     python3 dev/rules.py --fleet DIR ...     # use an alternate fleet directory
 """
@@ -161,6 +162,48 @@ class Sources:
         for slot, fns in self.candidates.items():
             assert fns, 'no candidate for slot %s' % slot
             fns.sort(key=lambda fn: (fn.endswith('_jcc'), -rank_u.index(self.unit[fn]), len(fn), fn))
+
+        assert set(self.params) == set(SETTINGS), 'str_table params %s != SETTINGS %s' % (sorted(self.params), sorted(SETTINGS))
+
+        self.grid_from = 9
+        self.grid_to = 23
+        self.param_kernels = {'fill_probe': 'fill_probe_avx2', 'copy_probe': 'copy_no_probe_avx2'}
+        bench_c = self.root / 'dev/lab/bench.c'
+        if bench_c.exists():
+            btext = bench_c.read_text()
+            m = re.search(r'GRID_FROM\s*=\s*(\d+)\s*,\s*GRID_TO\s*=\s*(\d+)', btext)
+            assert m, 'could not parse GRID_FROM / GRID_TO from %s' % bench_c
+            self.grid_from, self.grid_to = int(m.group(1)), int(m.group(2))
+            vm = re.search(r'value_kernels\[\d+\]\s*=\s*\{([^}]+)\}', btext)
+            if vm:
+                kvals = [x.strip() for x in vm.group(1).split(',')]
+                assert len(kvals) == len(self.params), 'value_kernels length mismatch in %s' % bench_c
+                self.param_kernels = {
+                    p: k.strip('"')
+                    for p, k in zip(self.params, kvals)
+                    if k not in ('0', 'NULL')
+                }
+
+    def expected_slots(self, host_bits):
+        """Exact mapping slot -> set of expected base candidate names for a host CPUID bitset."""
+        bits = frozenset(host_bits)
+        exp = {}
+        for s in self.slots:
+            cs = {objective.strip_jcc(c) for c in self.candidates[s] if set(UNITS[self.unit[c]]) <= bits}
+            if cs:
+                exp[s] = cs
+        for p in self.params:
+            exp[p] = set(SETTINGS[p])
+        for fam in FAMILIES:
+            for k in range(0, self.grid_to + 1):
+                cs = {
+                    objective.strip_jcc(name)
+                    for name, lo, hi in self.kernels[fam]
+                    if lo <= k <= hi and set(UNITS[self.unit[name]]) <= bits
+                }
+                if cs:
+                    exp['%s.%d' % (fam, k)] = cs
+        return exp
 
     def family_structure(self, fam):
         """Split a kernel family into fixed single-bucket unrolls (lo==hi) and general range."""
@@ -827,12 +870,183 @@ def predict_host(src, model, host):
     return out
 
 
-def decide(root=ROOT, fleet_dir=None, exclude=()):
+def expected_fleet_slugs(root):
+    """Canonical host slugs registered in dev/lab/run.py HOSTS (for strict canonical fleet checks)."""
+    run_py = Path(root) / 'dev/lab/run.py'
+    if not run_py.exists():
+        return None
+    slugs = re.findall(r"slug='([^']+)'", run_py.read_text())
+    return set(slugs) if slugs else None
+
+
+def validate_run(src, run, host_wls=None):
+    """Return list of schema/completeness/correctness violations for a single fleet Run."""
+    errors = []
+    tag = run.path.name
+    missing_meta = [k for k in objective.REQUIRED_META if k not in run.meta or run.meta[k] == '']
+    if not run.facts:
+        errors.append('%s: missing H header / non-zero facts' % tag)
+    if missing_meta:
+        errors.append('%s: missing required metadata: %s' % (tag, ', '.join(missing_meta)))
+    else:
+        try:
+            l1d, l2, l3 = int(run.meta['l1d_kb']), int(run.meta['l2_kb']), int(run.meta['l3_kb'])
+            fsrm, fsrs = int(run.meta['fsrm']), int(run.meta['fsrs'])
+            if l1d <= 0 or l2 <= 0 or l3 <= 0 or fsrm not in (0, 1) or fsrs not in (0, 1):
+                errors.append('%s: invalid metadata values l1d=%d l2=%d l3=%d fsrm=%d fsrs=%d' % (tag, l1d, l2, l3, fsrm, fsrs))
+        except ValueError as exc:
+            errors.append('%s: non-integer metadata: %s' % (tag, exc))
+
+    if run.validate_errors:
+        errors.append('%s: failed validation line(s): %s' % (tag, '; '.join(run.validate_errors[:3])))
+    elif run.validate_done is None:
+        errors.append('%s: missing validation summary ("V done bad=0"); run bench with --validate' % tag)
+
+    if not run.facts:
+        return errors
+
+    bits = {name for name, val in src.bits.items() if run.facts & val}
+    is_jcc = 'JCC' in bits
+    exp_map = src.expected_slots(bits)
+
+    if host_wls is None:
+        try:
+            _, wls_all = objective.machine_wls([run], src.bits)
+            host_wls = wls_all.get(run.machine, {})
+        except ValueError as exc:
+            errors.append('%s: %s' % (tag, exc))
+            host_wls = {}
+
+    seen_slots = set(run.cands) | set(run.pairs) | set(run.winners) | set(run.skipped)
+    extra_slots = sorted(seen_slots - set(exp_map))
+    missing_slots = sorted(set(exp_map) - set(run.cands))
+    if extra_slots:
+        errors.append('%s: extra/obsolete slot(s) not in current sources (%d): %s' % (
+            tag, len(extra_slots), ', '.join(extra_slots[:8]),
+        ))
+    if missing_slots:
+        errors.append('%s: missing new slot(s) from C plan (%d): %s' % (
+            tag, len(missing_slots), ', '.join(missing_slots[:8]),
+        ))
+
+    extra_cands = []
+    missing_cands = []
+    bad_jcc = []
+    bad_skip = []
+    missing_meas = []
+    incomplete_wls = []
+
+    for slot, exp in sorted(exp_map.items()):
+        is_param = slot in src.params
+        if slot in run.cands:
+            raw_c = run.cands[slot]
+            if not is_param:
+                wrong_j = [c for c in raw_c if c.endswith('_jcc') != is_jcc]
+                if wrong_j:
+                    bad_jcc.append('%s(%s)' % (slot, ','.join(wrong_j[:3])))
+            got_c = {objective.strip_jcc(c) for c in raw_c}
+            ex = sorted(got_c - exp)
+            mi = sorted(exp - got_c)
+            if ex:
+                extra_cands.append('%s:+[%s]' % (slot, ','.join(ex)))
+            if mi:
+                missing_cands.append('%s:-[%s]' % (slot, ','.join(mi)))
+
+        if slot in run.winners:
+            w = objective.strip_jcc(run.winners[slot])
+            if w not in exp:
+                extra_cands.append('%s:W=%s' % (slot, w))
+        if slot in run.pairs:
+            p_extra = sorted({objective.strip_jcc(x) for row in run.pairs[slot] for x in row[:2]} - exp)
+            if p_extra:
+                extra_cands.append('%s:T+[%s]' % (slot, ','.join(p_extra)))
+
+        if len(exp) < 2:
+            continue
+
+        # Determine whether explicit S (skip) is allowed for this slot.
+        can_skip = False
+        if '.' in slot:
+            _, ks = slot.split('.', 1)
+            can_skip = ks.isdigit() and int(ks) < src.grid_from
+        elif slot in src.param_kernels:
+            kname = src.param_kernels[slot]
+            can_skip = not (set(UNITS[src.unit[kname]]) <= bits)
+
+        if slot in run.skipped:
+            if not can_skip:
+                bad_skip.append(slot)
+            if slot in run.winners or slot in run.pairs:
+                bad_skip.append('%s(both S and measured)' % slot)
+            continue
+
+        if slot not in run.winners or slot not in run.pairs:
+            missing_meas.append(slot)
+            continue
+
+        swls = host_wls.get(slot, {})
+        got_wls = set(swls)
+        mi_wls = sorted(exp - got_wls)
+        ex_wls = sorted(got_wls - exp)
+        if mi_wls or ex_wls:
+            parts = []
+            if mi_wls:
+                parts.append('-[%s]' % ','.join(mi_wls))
+            if ex_wls:
+                parts.append('+[%s]' % ','.join(ex_wls))
+            incomplete_wls.append('%s:%s' % (slot, ''.join(parts)))
+
+    if bad_jcc:
+        errors.append('%s: JCC suffix mismatch (%d): %s' % (tag, len(bad_jcc), ', '.join(bad_jcc[:6])))
+    if extra_cands:
+        errors.append('%s: extra/obsolete candidate(s) (%d): %s' % (tag, len(extra_cands), ', '.join(extra_cands[:6])))
+    if missing_cands:
+        errors.append('%s: missing new candidate(s) (%d): %s' % (tag, len(missing_cands), ', '.join(missing_cands[:6])))
+    if bad_skip:
+        errors.append('%s: required slot(s) skipped (%d): %s' % (tag, len(bad_skip), ', '.join(bad_skip[:8])))
+    if missing_meas:
+        errors.append('%s: unmeasured slot(s) missing W/T (%d): %s' % (tag, len(missing_meas), ', '.join(missing_meas[:8])))
+    if incomplete_wls:
+        errors.append('%s: disconnected/incomplete T pairs (%d): %s' % (tag, len(incomplete_wls), ', '.join(incomplete_wls[:6])))
+    return errors
+
+
+def validate_fleet(src, runs, hosts, wls, expected_slugs=None):
+    """Fail hard if fleet data contains anything extra/stale or misses any new host/slot/candidate."""
+    errors = []
+    if not runs:
+        errors.append('fleet has no runs')
+    if expected_slugs is not None:
+        exp = set(expected_slugs)
+        got = set(hosts)
+        extra_h = sorted(got - exp)
+        missing_h = sorted(exp - got)
+        if extra_h:
+            errors.append('extra host file(s) not in dev/lab/run.py HOSTS: %s' % ', '.join(extra_h))
+        if missing_h:
+            errors.append('missing fleet file(s) for host(s): %s' % ', '.join(missing_h))
+    for r in runs:
+        errors.extend(validate_run(src, r, wls.get(r.machine)))
+    if errors:
+        raise ValueError('fleet validation failed:\n  ' + '\n  '.join(errors))
+
+
+def decide(root=ROOT, fleet_dir=None, exclude=(), bootstrap=False, expected_slugs='auto'):
     root = Path(root).resolve()
     src = Sources(root)
-    fdir = Path(fleet_dir) if fleet_dir else (root / 'dev/lab/fleet')
+    if bootstrap:
+        model = fit_model(src, {}, {}, [])
+        bundles, picker = extract_bundles(src, model)
+        return src, {}, {}, model, bundles, picker
+    canon = (root / 'dev/lab/fleet').resolve()
+    fdir = Path(fleet_dir).resolve() if fleet_dir else canon
     runs = objective.load_fleet(fdir)
     hosts, wls = objective.machine_wls(runs, src.bits)
+    if expected_slugs == 'auto':
+        exp_slugs = expected_fleet_slugs(root) if fdir == canon else None
+    else:
+        exp_slugs = expected_slugs
+    validate_fleet(src, runs, hosts, wls, expected_slugs=exp_slugs)
     excl = set(exclude)
     unknown = excl - set(hosts)
     if unknown:
@@ -878,8 +1092,8 @@ def diff_predictions(pred_a, pred_b):
     return diffs
 
 
-def make(root=ROOT, fleet_dir=None, exclude=()):
-    src, hosts, wls, model, bundles, picker = decide(root, fleet_dir, exclude=exclude)
+def make(root=ROOT, fleet_dir=None, exclude=(), bootstrap=False):
+    src, hosts, wls, model, bundles, picker = decide(root, fleet_dir, exclude=exclude, bootstrap=bootstrap)
     mask = lambda needs: ' | '.join('STR_' + f for f in needs) if needs else '0'
 
     def fmt_param(v):
@@ -1090,6 +1304,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('out', nargs='?', help='output path (default stdout)')
     ap.add_argument('--why', action='store_true')
+    ap.add_argument('--bootstrap', action='store_true', help='emit capability-prior configs.sk without reading fleet')
     ap.add_argument('--fleet', default='', help='fleet directory (default dev/lab/fleet)')
     ap.add_argument('--exclude', default='', help='comma-separated machine slugs to hold out from training')
     args = ap.parse_args()
@@ -1098,7 +1313,7 @@ def main():
     if args.why:
         sys.stdout.write(why(ROOT, fdir))
         return
-    text = make(ROOT, fdir, exclude=excl)
+    text = make(ROOT, fdir, exclude=excl, bootstrap=args.bootstrap)
     if args.out:
         Path(args.out).write_text(text)
     else:

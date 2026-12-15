@@ -6,17 +6,17 @@
     dev/lab/lab.py run --tag t1 --only validate,trace --slots memcpy,strlen
     dev/lab/lab.py run --tag s1 --only trace --selftest --slots memcpy,chr.5
     dev/lab/lab.py report .lab/t1/out.txt     # the host, the validation, the acceptance
-    dev/lab/lab.py solve .lab/t1/out.txt      # the slots the run decided, against configs.inc
-
-It is the workstation's bench ("local") and nothing else yet: one host, no ssh,
-no fleet, and the clock left as it is. dev/lab/README.md states the method.
+    dev/lab/lab.py solve .lab/t1/out.txt      # compare the decisions with the generated dispatch
+    dev/lab/lab.py compare t1 t2              # local tags or multi-host results from run.py
 """
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tarfile
@@ -115,12 +115,25 @@ def write_names(path, obj):
     return len(symbols)
 
 
+def link_static(sysroot, binary, source, archive, flags=()):
+    """Link a native bench or dispatch probe with the lab's static libc."""
+    inc_flags = ['-isystem', clang_includes(), '-isystem', sysroot / 'usr/include']
+    extra_hdr = extra_linux_headers(sysroot)
+    if extra_hdr is not None:
+        inc_flags += ['-isystem', extra_hdr]
+    lib = sysroot / 'usr/lib'
+    shell([clang(), '-O2', '-std=gnu11', '-march=x86-64', '-fno-builtin', '-fno-stack-protector', '-fno-strict-aliasing', '-Wall', '-Wextra',
+           '-Wno-unused-parameter', '-Wno-cast-function-type', '-nostdinc', *inc_flags,
+           '-I', HERE, *flags, '-static', '-nostdlib', '-fuse-ld=lld',
+           lib / 'crt1.o', lib / 'crti.o', source, HERE / 'stubs.c', archive,
+           lib / 'libc.a', lib / 'libm-2.43.a', lib / 'crtn.o', '-o', binary])
+
+
 def build(args):
     global BUILD
     BUILD = Path(args.out).resolve() if args.out else BUILD
     BUILD.mkdir(parents=True, exist_ok=True)
     sysroot = resolve_sysroot(getattr(args, 'sysroot', ''))
-    extra_hdr = extra_linux_headers(sysroot)
     archive = BUILD / 'libstr.a'
     print('library: %s' % archive)
     cmd_cc = [sys.executable, ROOT / 'dev/strcc.py', ROOT, '-D', 'STR_TEST', '-o', archive, '--out', BUILD / 'post']
@@ -130,7 +143,9 @@ def build(args):
         shell([sys.executable, ROOT / 'dev/rules.py', cfg_sk])
         includes.append(str(cfg_sk))
     for inc in includes:
-        cmd_cc += ['-I', str(Path(inc).resolve())]
+        cmd_cc += ['-I', str(Path(inc).absolute())]
+    if args.profiles:
+        cmd_cc += ['--profiles', args.profiles]
     if getattr(args, 'variants', ''):
         cmd_cc += ['--variants', str(Path(args.variants).resolve())]
     shell(cmd_cc, stdout=subprocess.DEVNULL)
@@ -141,15 +156,7 @@ def build(args):
     if args.workload or not workload.exists():
         shell([sys.executable, HERE / 'workload.py', workload])
     binary = BUILD / 'bench'
-    inc_flags = ['-isystem', clang_includes(), '-isystem', sysroot / 'usr/include']
-    if extra_hdr is not None:
-        inc_flags += ['-isystem', extra_hdr]
-    cmd = [clang(), '-O2', '-std=gnu11', '-march=x86-64', '-fno-builtin', '-fno-stack-protector', '-fno-strict-aliasing', '-Wall', '-Wextra',
-           '-Wno-unused-parameter', '-Wno-cast-function-type', '-nostdinc', *inc_flags,
-           '-I', ROOT, '-I', BUILD, '-D', 'STR_TEST', '-static', '-nostdlib', '-fuse-ld=lld',
-           sysroot / 'usr/lib/crt1.o', sysroot / 'usr/lib/crti.o', HERE / 'bench.c', HERE / 'stubs.c', archive,
-           sysroot / 'usr/lib/libc.a', sysroot / 'usr/lib/libm-2.43.a', sysroot / 'usr/lib/crtn.o', '-o', binary]
-    shell(cmd)
+    link_static(sysroot, binary, HERE / 'bench.c', archive, ['-I', ROOT, '-I', BUILD, '-D', 'STR_TEST'])
     print('bench: %s' % binary)
     return 0
 
@@ -244,7 +251,7 @@ def report(args):
             last = rows[-1]
             se_str = ' SE=%.3f%%' % pct(last, 'se_ppm') if 'se_ppm' in last else ''
             print('  %-14s %+7.2f%% net (%+7.2f%% raw%s), %-12s after %3s runs (ours %s, glibc %s, stand %s ns)'
-                  % (what, pct(last, 'net_ppm'), pct(last, 'ratio_ppm'), se_str, last['verdict'], last['runs'],
+                  % (what, pct(last, 'net_ppm'), 100 * math.expm1(pct(last, 'ratio_ppm') / 100), se_str, last['verdict'], last['runs'],
                      last['ours_ns'], last['glibc_ns'], last['stand_ns']))
     return 0
 
@@ -317,16 +324,109 @@ def solve(args):
     print('%s, %s: %d slots measured of %d the plan has' % (args.out, host['config'], tested, len(plan)))
     print('  on the mixed trace %d, boosted %d, focus %d, grid %d'
           % (where_count.get('trace', 0), where_count.get('boost', 0), where_count.get('focus', 0), where_count.get('grid', 0)))
-    print('  %d the test settled against every challenger, %d of those as configs.inc has them'
+    print('  %d the test settled against every challenger, %d of those as the dispatch model predicts'
           % (len(groups['agree']) + len(groups['differ']), len(groups['agree'])))
-    print('  %d where some candidates were within what the bench resolves, %d of those left elsewhere than configs.inc has them'
+    print('  %d where some candidates were within what the bench resolves, %d of those differ from the dispatch model'
           % (len(groups['undecided']) + len(groups['undecided-differ']), len(groups['undecided-differ'])))
     print('  %d no call of this configuration enters, so whatever stands there is never called; %d with one candidate, %d the plan has and this run did not reach'
           % (len(groups['dead']), len(groups['forced']), len(groups['left'])))
 
     for name in ('differ', 'undecided-differ', 'dead') + (('agree', 'undecided') if args.verbose else ()):
         for slot, was, winner, where in groups[name]:
-            print('  %-11s %-14s %-26s configs.inc has %s (%s)' % (name, slot, winner, was, where))
+            print('  %-11s %-14s %-26s model predicts %s (%s)' % (name, slot, winner, was, where))
+    return 0
+
+
+def _tag_hosts(tag):
+    path = Path(tag)
+    if not path.is_dir():
+        path = RUNS / tag
+    if not path.is_dir():
+        raise SystemExit('cannot find tag/dir %s' % tag)
+    if (path / 'out.txt').is_file():
+        return {'local': path}
+    return {p.name: p for p in path.iterdir() if p.is_dir()}
+
+
+def _load_tag_host(hdir):
+    files = sorted(hdir.glob('r*/out.txt'))
+    if not files and (hdir / 'out.txt').exists():
+        files = [hdir / 'out.txt']
+    metrics = {}
+    govs, khzs, workloads = set(), [], set()
+    for f in files:
+        meta = f.with_name('run.json')
+        if meta.is_file():
+            saved = json.loads(meta.read_text())
+            digest = saved.get('workload_sha256') or saved.get('workload')
+            if digest:
+                workloads.add(digest)
+        lines = parse(f)
+        last = {}
+        for x in lines:
+            if x['kind'] == 'V' and ('WRONG' in x['rest'] or int(x.get('bad', '0'))):
+                raise SystemExit(f'validation failed in {f}')
+            if x['kind'] == 'F' and x.get('key') == 'governor':
+                govs.add(x.get('value', '?'))
+            elif x['kind'] == 'F' and x.get('key') == 'cur_khz':
+                try:
+                    khzs.append(int(x.get('value', '0')))
+                except ValueError:
+                    pass
+            elif x['kind'] == 'A':
+                last[x.get('what', 'cut')] = x
+        for what, kv in last.items():
+            metrics.setdefault(what, []).append((
+                int(kv['net_ppm']) / 1e4,
+                int(kv['ratio_ppm']) / 1e4,
+                int(kv.get('se_ppm', '0')) / 1e4,
+            ))
+    return {'runs': len(files), 'govs': sorted(govs), 'khz': int(sum(khzs) / len(khzs)) if khzs else 0,
+            'workloads': workloads, 'metrics': metrics}
+
+
+def _summary(samples):
+    net, log_ratio, errors = zip(*samples)
+    n = len(samples)
+    within = math.sqrt(sum(x * x for x in errors)) / n
+    between = statistics.stdev(log_ratio) / math.sqrt(n) if n > 1 else 0
+    return statistics.mean(net), statistics.mean(log_ratio), max(within, between)
+
+
+def compare(args):
+    ha, hb = _tag_hosts(args.a), _tag_hosts(args.b)
+    hosts = [h.strip() for h in args.hosts.split(',') if h.strip()] if args.hosts else sorted(ha.keys() & hb.keys())
+    if not hosts:
+        raise SystemExit('no common hosts between %s and %s' % (args.a, args.b))
+    for host in hosts:
+        if host not in ha or host not in hb:
+            raise SystemExit('missing results for host %s' % host)
+        a = _load_tag_host(ha[host])
+        b = _load_tag_host(hb[host])
+        common = [k for k in a['metrics'] if k in b['metrics']]
+        if not common:
+            raise SystemExit('no common acceptance measurements for %s' % host)
+        print('=== %s (%s: %d runs, %s %d MHz  vs  %s: %d runs, %s %d MHz) ===' % (
+            host, args.a, a['runs'], '/'.join(a['govs']) or '?', a['khz'] // 1000,
+            args.b, b['runs'], '/'.join(b['govs']) or '?', b['khz'] // 1000,
+        ))
+        if a['govs'] != b['govs'] or (a['khz'] and b['khz'] and abs(a['khz'] - b['khz']) / max(a['khz'], b['khz']) > 0.10):
+            print('  WARNING: governor or clock frequency differs between runs!')
+        if len(a['workloads'] | b['workloads']) > 1:
+            print('  WARNING: workload hashes differ between runs!')
+        print('  %-15s | %9s | %9s | %8s | %9s | %9s | %7s | %s' % (
+            'what', 'A net', 'B net', 'delta pp', 'A raw', 'B raw', 'SE log', 'note',
+        ))
+        print('  ' + '-' * 90)
+        for what in common:
+            an, ar, se_a = _summary(a['metrics'][what])
+            bn, br, se_b = _summary(b['metrics'][what])
+            se = math.hypot(se_a, se_b)
+            dr = br - ar
+            flag = 'FASTER' if dr < -max(0.3, 2.5 * se) else ('SLOWER!' if dr > max(0.3, 2.5 * se) else '')
+            print('  %-15s | %+8.2f%% | %+8.2f%% | %+8.2f | %+8.2f%% | %+8.2f%% | %6.2f%% | %s' % (
+                what, an, bn, bn - an, 100 * math.expm1(ar / 100), 100 * math.expm1(br / 100), se, flag,
+            ))
     return 0
 
 
@@ -339,6 +439,7 @@ def main():
     b.add_argument('-I', dest='includes', action='append', default=[], help='extra module search directory or .sk file for strcc.py')
     b.add_argument('--workload', action='store_true', help='generate the workload again')
     b.add_argument('--variants', default='', help='JSON file with extra compiler-profile variants for --tune')
+    b.add_argument('--profiles', help='use a separate profiles.json for this build')
     r = sub.add_parser('run')
     r.add_argument('--tag', required=True)
     r.add_argument('--cpu', type=int, default=LOCAL_CPU)
@@ -354,8 +455,12 @@ def main():
     s = sub.add_parser('solve')
     s.add_argument('out')
     s.add_argument('--verbose', action='store_true')
+    c = sub.add_parser('compare')
+    c.add_argument('a', help='baseline tag or directory')
+    c.add_argument('b', help='candidate tag or directory')
+    c.add_argument('--hosts', default='', help='comma-separated host filter')
     args = ap.parse_args()
-    return {'build': build, 'run': run, 'report': report, 'solve': solve}[args.cmd](args)
+    return {'build': build, 'run': run, 'report': report, 'solve': solve, 'compare': compare}[args.cmd](args)
 
 
 if __name__ == '__main__':

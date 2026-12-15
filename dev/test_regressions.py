@@ -1,0 +1,186 @@
+"""Small regression tests for the compiler, the generated bundles and the lab."""
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+DEV = Path(__file__).resolve().parent
+sys.path.insert(0, str(DEV / 'lab'))
+import lab
+import tune
+import rules
+from opt.lang import SKParser
+from opt.library import Config, resolve_phase, verify_codegen
+from opt.profile import Profiles, load_profiles, normalize
+
+
+class CodegenTest(unittest.TestCase):
+    def lint(self, code, isa='avx2', start=0, padded=True):
+        return verify_codegen([('test', isa, SimpleNamespace(name='test'), padded, start, bytes.fromhex(code))])
+
+    def test_jcc_crossing_and_exact_boundary(self):
+        for code in ('7500', 'eb00', 'ffd0', 'ffe0', 'e800000000', 'c3'):
+            length = len(bytes.fromhex(code))
+            with self.subTest(code=code):
+                self.lint(code, start=31 - length)
+                self.lint(code, start=31, padded=False)
+                with self.assertRaisesRegex(ValueError, 'JCC'):
+                    self.lint(code, start=32 - length)
+                with self.assertRaisesRegex(ValueError, 'JCC'):
+                    self.lint(code, start=31)
+
+    def test_fused_test_and_branch(self):
+        self.lint('85c0 7500', start=32)
+        with self.assertRaisesRegex(ValueError, 'JCC'):
+            self.lint('85c0 7500', start=30)
+
+    def test_vector_tiers(self):
+        self.lint('c5f877')
+        for isa, code in [('sse2', 'c5f9efc0'), ('sse42', 'c5f9efc0'), ('avx2', '62f17d08efc0'),
+                          ('evex', '62f17d48efc0'), ('evex512', 'c5f877')]:
+            with self.subTest(isa=isa), self.assertRaisesRegex(ValueError, 'codegen lint'):
+                self.lint(code, isa)
+        self.lint('62f17d48efc0', 'evex512')
+
+    def test_auto_phase(self):
+        for bundle in ('avx2', 'evex512'):
+            self.assertEqual(resolve_phase(normalize(None), bundle)['phase'], 'auto64')
+            self.assertEqual(resolve_phase(normalize(16), bundle)['phase'], 16)
+        for bundle in ('base', 'avx2_jcc', 'evex', 'evex_jcc'):
+            self.assertEqual(resolve_phase(normalize(None), bundle)['phase'], 'auto32')
+
+
+class BuildTest(unittest.TestCase):
+    def test_share_only_equal_tables(self):
+        src = SimpleNamespace(slots=['fn'], params=['threshold'], unit={'f': 'sse2', 'f_jcc': 'sse2'}, bits={})
+        model = {'scalar': {'fn': rules.Node(choice='f')}, 'param': {'threshold': rules.Node(choice='32')}}
+        bundles, picker = rules.extract_bundles(src, model)
+        self.assertEqual(len(bundles), 2)
+        for bits in rules.valid_cpu_bitsets():
+            idx = int(picker.predict({'bits': bits}))
+            self.assertEqual(bundles[idx]['jcc'], 'JCC' in bits)
+        model['param']['threshold'] = rules.Node(('bit', 'AMD'), rules.Node(choice='64'), rules.Node(choice='32'))
+        bundles, picker = rules.extract_bundles(src, model)
+        self.assertEqual(len(bundles), 3)
+        for bits in rules.valid_cpu_bitsets():
+            idx = int(picker.predict({'bits': bits}))
+            self.assertEqual(bundles[idx]['params']['threshold'], '64' if 'AMD' in bits else '32')
+
+    def test_symlinked_configs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'common.sk').touch()
+            (root / 'dispatch.sk').touch()
+            (root / 'hash').touch()
+            cfg = root / 'out/configs.sk'
+            cfg.parent.mkdir()
+            cfg.symlink_to(root / 'hash')
+            with patch.object(rules, 'make', side_effect=AssertionError('unexpected regeneration')):
+                parser = SKParser(root / 'dispatch.sk', includes=[cfg, cfg.parent])
+                sources, owned, has_configs = parser._collect_package()
+            self.assertTrue(has_configs)
+            self.assertIn(cfg, owned)
+            self.assertEqual([p for p, _ in sources].count(cfg), 1)
+
+    def test_profile_override_keeps_source_intact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'dev').mkdir()
+            (root / 'dev/phases.json').write_text('{"fn": 16}')
+            (root / 'dev/profiles.json').write_text('{"fn": {"phase": 32}}')
+            override = root / 'override.json'
+            override.write_text('{"fn": {"inc_dec": false}}')
+            self.assertEqual(load_profiles(root, override).get('fn'), normalize({'inc_dec': False, 'phase': 16}))
+            self.assertEqual(load_profiles(root).get('fn'), normalize(32))
+
+
+class LabTest(unittest.TestCase):
+    def test_tuner_preserves_inherited_profiles(self):
+        configs = {name: Config(name, (), {'strlen': 'strlen_avx2' + suffix})
+                   for name, suffix in [('avx2', ''), ('avx2_jcc', '_jcc')]}
+        plain, padded = 'avx2.strlen_avx2', 'avx2_jcc.strlen_avx2'
+        fast, old = normalize(48), normalize(16)
+        for decisions, expected in [
+                ({plain: [fast]}, old),
+                ({plain: [fast], padded: [old, fast]}, old),
+                ({plain: [fast], padded: [fast]}, fast),
+                ({padded: [fast], plain: [fast]}, fast)]:
+            with self.subTest(decisions=decisions), contextlib.redirect_stdout(io.StringIO()):
+                proposed = {plain: {'phase': 16}}
+                profiles = Profiles(proposed)
+                tune.update_profiles(configs, profiles, proposed, decisions)
+                for result in (profiles, Profiles(proposed)):
+                    self.assertEqual(result.get(plain), fast)
+                    self.assertEqual(result.get(padded), expected)
+
+        proposed = {}
+        tune.update_profiles(configs, Profiles(), proposed, {plain: [fast]})
+        self.assertEqual(Profiles(proposed).get(padded), normalize(None))
+
+    def test_failed_phase_sweep_cannot_apply_knobs(self):
+        cfg = Config('base', (), {'memcpy': 'memcpy_sse2'})
+        inputs = ({'base': cfg}, {'local': 'base'}, ['memcpy'])
+        base = 'base.memcpy_sse2'
+        run = {'memcpy': {'base': base, 'stage1': {base + '__v__inc': -10000}}}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(tune, 'ROOT', Path(tmp)):
+            path = Path(tmp) / 'dev/profiles.json'
+            path.parent.mkdir()
+            path.write_text('{}')
+            (Path(tmp) / '.lab/tune1_s1').mkdir(parents=True)
+            with patch.object(tune, 'prepare_hosts', return_value=inputs), patch.object(sys, 'argv', ['tune', '--apply']), \
+                    patch.object(tune, 'run_variants', side_effect=[{'local': [run, run]}, RuntimeError('stage 2')]), \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, 'stage 2'):
+                tune.main()
+            proposal = Path(tmp) / '.lab/tune1_s1/winners.json'
+            self.assertEqual(json.loads(proposal.read_text()), {base: {'inc_dec': False}})
+            self.assertEqual(path.read_text(), '{}')
+
+    def test_compare_local_and_multi_host(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(lab, 'RUNS', Path(tmp)):
+            for name in ('before', 'after/local/r0', 'after/local/r1'):
+                path = Path(tmp) / name
+                path.mkdir(parents=True)
+                ratio = 0 if name == 'before' else -100000
+                (path / 'out.txt').write_text('A what=full net_ppm=10000 ratio_ppm=10000 se_ppm=0\n'
+                                               f'A what=full net_ppm={ratio} ratio_ppm={ratio} se_ppm=100\n')
+            args = SimpleNamespace(a='before', b='after', hosts='')
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lab.compare(args), 0)
+            self.assertIn('2 runs', out.getvalue())
+            self.assertIn('-9.52%', out.getvalue())
+            self.assertIn('FASTER', out.getvalue())
+            args.hosts = 'missing'
+            with self.assertRaises(SystemExit):
+                lab.compare(args)
+            args.hosts = 'local'
+            (Path(tmp) / 'after/local/r1/out.txt').write_text('V done bad=1\n')
+            with self.assertRaisesRegex(SystemExit, 'validation failed'):
+                lab.compare(args)
+
+    def test_tuner_skips_an_inconsistent_leader(self):
+        runs = [{'strlen': {'base': 'a', 'stage1': {'b': delta, 'c': -7000}}}
+                for delta in (-11000, 300, -10000)]
+        result = tune.choose_winners(runs, {'strlen': {'b': {}, 'c': {}}})
+        self.assertEqual(result['strlen']['chosen'][0], 'c')
+
+    def test_tuner_needs_repeated_gains_and_the_right_bundle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'out.txt'
+            path.write_text('H config=avx2\nT slot=memcpy leader=a cand=b ratio_ppm=-7000 se_ppm=50\n')
+            run = tune.parse_tune_run(path, 'avx2')
+            with self.assertRaisesRegex(ValueError, 'expected config'):
+                tune.parse_tune_run(path, 'evex')
+            variants = {'memcpy': {'b': {'phase': 16}}}
+            self.assertEqual(tune.choose_winners([run, run], variants)['memcpy']['chosen'][0], 'b')
+            self.assertIsNone(tune.choose_winners([run, {}], variants)['memcpy']['chosen'])
+            slower = {'memcpy': {'base': 'a', 'stage1': {'b': 100}}}
+            self.assertIsNone(tune.choose_winners([run, run, slower], variants)['memcpy']['chosen'])
+
+
+if __name__ == '__main__':
+    unittest.main()

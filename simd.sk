@@ -137,6 +137,55 @@ pub fn store_cstr_head(d: *u8, s: *const u8, v: vec, m: mask) {
 }
 
 @inline
+pub fn simd_copy_128(d: *u8, s: *const u8, n: usize) {
+    if vec.BYTES == 64 {
+        let x = vec.load(s)
+        let y = vec.load(s + n - 64)
+        store(d, x)
+        store(d + n - 64, y)
+    } else {
+        let head = pack2.load(s)
+        let tail = pack2.load(s + n - 64)
+        store(d, head)
+        store(d + n - 64, tail)
+    }
+}
+
+@inline
+pub fn simd_copy_256(d: *u8, s: *const u8, n: usize) {
+    if vec.BYTES == 64 {
+        let head = pack2.load(s)
+        let tail = pack2.load(s + n - 128)
+        store(d, head)
+        store(d + n - 128, tail)
+    } else {
+        let head = pack4.load(s)
+        let tail = pack4.load(s + n - 128)
+        store(d, head)
+        store(d + n - 128, tail)
+    }
+}
+
+@inline
+pub fn simd_copy_512(d: *u8, s: *const u8, n: usize) {
+    if vec.BYTES == 64 {
+        let head = pack4.load(s)
+        let tail = pack4.load(s + n - 256)
+        store(d, head)
+        store(d + n - 256, tail)
+    } else {
+        let h0 = pack4.load(s)
+        let h1 = pack4.load(s + 128)
+        let t0 = pack4.load(s + n - 256)
+        let t1 = pack4.load(s + n - 128)
+        store(d, h0)
+        store(d + 128, h1)
+        store(d + n - 256, t0)
+        store(d + n - 128, t1)
+    }
+}
+
+@inline
 pub fn simd_copy_forward(d: *u8, s: *const u8, n: usize) -> *void {
     let head = vec.load(s)
     let tail = pack4.load(s + n - pack4.BYTES)
@@ -680,6 +729,173 @@ pub fn strcmp(left: *const u8, right: *const u8) -> i32 {
     }
 }
 
+@inline
+fn simd_stop_mask(x: vec, y: vec) -> mask {
+    return ~x.eq_mask(y, x.nonzero_mask())
+}
+
+@isa(evex, evex512)
+pub fn strcmp_tail(a_in: *const u8, b_in: *const u8) -> i32 {
+    var a = a_in
+    var b = b_in
+
+    if vec.BYTES == 64 && page_left(a) >= 128 && page_left(b) >= 128 {
+        var x0 = vec.load(a)
+        var m = simd_stop_mask(x0, vec.load(b))
+
+        if m {
+            return byte_diff(a, b, usize(ctz(m)))
+        }
+
+        x0 = vec.load(a + 64)
+        m = simd_stop_mask(x0, vec.load(b + 64))
+
+        if m {
+            return byte_diff(a, b, 64 + usize(ctz(m)))
+        }
+
+        let step = usize(align_down(a, 64) + 128 - a)
+        a += step
+        b += step
+    }
+
+    loop {
+        if !(usize(a) & (vec.BYTES - 1)) {
+            let la = page_left(a)
+            let lb = page_left(b)
+            let left = select(la < lb, la, lb)
+
+            if left >= pack4.BYTES {
+                var groups = left / pack4.BYTES
+
+                @iv(separate)
+                do {
+                    let x = pack4.loada(a)
+                    let y = pack4.load(b)
+                    let d0 = x[0] ^ y[0]
+                    let d1 = x[1] ^ y[1]
+                    let d2 = x[2] ^ y[2]
+                    let d3 = x[3] ^ y[3]
+                    let lo = x[0].min_u8(x[1]).min_u8(x[2].min_u8(x[3]))
+                    let d = (d0 | d1) | (d2 | d3)
+                    let k = d.zero_mask(lo.nonzero_mask()) + 1
+
+                    if k {
+                        var m = d0.zero_mask(x[0].nonzero_mask()) + 1
+
+                        if m {
+                            return byte_diff(a, b, usize(ctz(m)))
+                        }
+
+                        m = d1.zero_mask(x[1].nonzero_mask()) + 1
+
+                        if m {
+                            return byte_diff(a, b, vec.BYTES + usize(ctz(m)))
+                        }
+
+                        m = d2.zero_mask(x[2].nonzero_mask()) + 1
+
+                        if m {
+                            return byte_diff(a, b, 2 * vec.BYTES + usize(ctz(m)))
+                        }
+
+                        return byte_diff(a, b, 3 * vec.BYTES + usize(ctz(d3.zero_mask(x[3].nonzero_mask()) + 1)))
+                    }
+
+                    a += pack4.BYTES
+                    b += pack4.BYTES
+                    groups -= 1
+                } while groups
+
+                continue
+            }
+        }
+
+        var n = vec.BYTES - (usize(a) & (vec.BYTES - 1))
+        let lb = page_left(b)
+
+        if lb < n {
+            n = lb
+        }
+
+        let km = simd_low_mask(n)
+        let xv = vec.mload(a, km)
+        let m = simd_stop_mask(xv, vec.mload(b, km))
+
+        if m {
+            let i = usize(ctz(m))
+
+            if i < n {
+                return byte_diff(a, b, i)
+            }
+        }
+
+        a += n
+        b += n
+    }
+}
+
+@noinline
+@returns(d)
+fn simd_strcpy_long_tail(d: *u8, s: *const u8) -> *void {
+    let a = align_down(s, 16)
+    let m = zero_mask16(v16.loada(a)) >> (usize(s) & 15)
+
+    if m {
+        copy_small(d, s, usize(ctz(m)) + 1)
+        return d
+    }
+
+    return str_table.strcpy_long(d, s, a + 16)
+}
+
+@isa(evex, evex512)
+@returns(dst)
+pub fn strcpy(dst: *u8, src: *const u8) -> *u8 {
+    let s = src
+    let d = dst
+    let left = page_left(s)
+
+    likely if left >= vec.BYTES {
+        let v = vec.load(s)
+        var m = v == 0
+
+        likely if m.any() {
+            store_cstr_head(d, s, v, m)
+            return dst
+        }
+
+        store(d, v)
+        var a = align_down(s, vec.BYTES) + vec.BYTES
+
+        for j in 0..3 {
+            let y = vec.loada(a)
+            let my = y.testn_mask(y)
+
+            if my {
+                let n = usize(a - s) + usize(ctz(my)) + 1
+                store(d + n - vec.BYTES, vec.load(s + n - vec.BYTES))
+                return dst
+            }
+
+            store(d + (a - s), y)
+            a += vec.BYTES
+        }
+
+        return str_table.strcpy_long(d, s, a)
+    } else if vec.BYTES == 32 && left >= 16 {
+        let v = v16.load(s)
+        let m = u32(v.zero_mask())
+
+        if m {
+            store_prefix(d, s, v, usize(ctz(m)) + 1)
+            return dst
+        }
+    }
+
+    return simd_strcpy_long_tail(d, s)
+}
+
 @noinline
 fn simd_strcat_long(dst: *u8, src: *const u8) -> dst {
     str_strcpy(dst + str_strlen(dst), src)
@@ -709,7 +925,96 @@ pub fn strcat(dst: *u8, src: *const u8) -> *u8 {
     return simd_strcat_long(dst, src)
 }
 
-// Unified copy and fill size-class loop & streaming kernels.
+// Unified fixed-size and loop/streaming copy & fill size-class kernels.
+
+@isa(avx2, evex512)
+@kernel(copy_no, 6..6)
+@returns(d)
+pub fn copy_no_128(d: *u8, s: *const u8, n: usize) -> *void {
+    simd_copy_128(d, s, n)
+    return d
+}
+
+@isa(avx2, evex512)
+@kernel(copy_of, 6..6)
+@returns(d)
+pub fn copy_of_128(d: *u8, s: *const u8, n: usize) -> *void {
+    simd_copy_128(d, s, n)
+    return d
+}
+
+@isa(avx2, evex512)
+@kernel(copy_ob, 6..6)
+@returns(d)
+pub fn copy_ob_128(d: *u8, s: *const u8, n: usize) -> *void {
+    simd_copy_128(d, s, n)
+    return d
+}
+
+@isa(avx2, evex512)
+@kernel(copy_no, 7..7)
+@returns(d)
+pub fn copy_no_256(d: *u8, s: *const u8, n: usize) -> *void {
+    simd_copy_256(d, s, n)
+    return d
+}
+
+@isa(avx2, evex512)
+@kernel(copy_of, 7..7)
+@returns(d)
+pub fn copy_of_256(d: *u8, s: *const u8, n: usize) -> *void {
+    simd_copy_256(d, s, n)
+    return d
+}
+
+@isa(avx2, evex512)
+@kernel(copy_ob, 7..7)
+@returns(d)
+pub fn copy_ob_256(d: *u8, s: *const u8, n: usize) -> *void {
+    simd_copy_256(d, s, n)
+    return d
+}
+
+@isa(avx2, evex512)
+@kernel(copy_no, 8..8)
+@returns(d)
+pub fn copy_no_512(d: *u8, s: *const u8, n: usize) -> *void {
+    simd_copy_512(d, s, n)
+    return d
+}
+
+@isa(avx2, evex512)
+@kernel(copy_of, 8..8)
+@returns(d)
+pub fn copy_of_512(d: *u8, s: *const u8, n: usize) -> *void {
+    simd_copy_512(d, s, n)
+    return d
+}
+
+@isa(avx2, evex512)
+@kernel(copy_ob, 8..8)
+@returns(d)
+pub fn copy_ob_512(d: *u8, s: *const u8, n: usize) -> *void {
+    simd_copy_512(d, s, n)
+    return d
+}
+
+@isa(avx2, evex512)
+@kernel(fill, 7..7)
+@returns(d)
+pub fn fill_256(d: *u8, c: i32, n: usize) -> *void {
+    if vec.BYTES == 64 {
+        let p2 = pack2.splat(i8(c))
+        store(d, p2)
+        store(d + n - 128, p2)
+    } else {
+        let p4 = pack4.splat(i8(c))
+        store(d, p4)
+        store(d + n - 128, p4)
+    }
+
+    return d
+}
 
 @isa(avx2, evex)
 @kernel(copy_no, 8..63)
@@ -732,12 +1037,17 @@ pub fn copy_ob_loop(d: *u8, s: *const u8, n: usize) -> *void {
     return simd_copy_backward(d, s, n)
 }
 
-@isa(avx2, evex)
+@isa(avx2, evex, evex512)
 @kernel(copy_no, 8..63)
 @returns(d)
 pub fn copy_no_nt(d: *u8, s: *const u8, n: usize) -> *void {
     let h0 = vec.load(s)
-    let h1 = vec.load(s + 32)
+    var h1 = h0
+
+    if vec.BYTES == 32 {
+        h1 = vec.load(s + 32)
+    }
+
     let tail = pack4.load(s + n - pack4.BYTES)
     let skew = 64 - (usize(d) & 63)
     var dp = d + skew
@@ -754,7 +1064,11 @@ pub fn copy_no_nt(d: *u8, s: *const u8, n: usize) -> *void {
     sfence()
     store(end, tail)
     store(d, h0)
-    store(d + 32, h1)
+
+    if vec.BYTES == 32 {
+        store(d + 32, h1)
+    }
+
     return d
 }
 

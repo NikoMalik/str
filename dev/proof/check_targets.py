@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Check proof symbols and contract dependencies against the linked library."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import machine
+import node
+import prove
+import targets
+
+
+def check(img):
+    for _, func, spec, _ in targets.SMOKE:
+        if func not in img.sizes or spec not in prove.SPECS:
+            raise ValueError(f'unknown smoke target {spec}:{func}')
+    # Size-class arrays are filled at runtime and have no corresponding scalar in str_bundle.
+    fields = {name for name, _, _ in node.records()['str_bundle'].fields}
+    for slot in sorted(targets.FUNCS.keys() & fields):
+        actual = list(node.slot_implementations(img, slot))
+        expected = [targets.FUNCS[slot][c] for c in targets.CONFIGS]
+        if actual != expected:
+            raise ValueError(f'{slot}: expected {expected}, found {actual}')
+
+    count = 0
+    for spec in targets.order():
+        for config, func in targets.FUNCS[spec].items():
+            if func not in img.sizes:
+                raise ValueError(f'{spec}/{config}: missing symbol {func}')
+            called = prove.contract_callees(spec, img, img.symbols[func])
+            supplied = {targets.FUNCS[d][config] for d in targets.deps(spec, config)}
+            missing = {img.names[addr] for addr in called} - supplied
+            if missing:
+                raise ValueError(f'{spec}/{config}: missing dependencies {sorted(missing)}')
+            count += 1
+    for spec, func in targets.DERIVED.items():
+        supplied = {(f, d) for d in targets.DERIVED_DEPS[spec] for f in targets.FUNCS[d].values()}
+        missing = set(node.derived_requirements(img, spec, func)) - supplied
+        if missing:
+            raise ValueError(f'{spec}: missing dependencies {sorted(missing)}')
+    return f'checked {count} targets, {len(targets.DERIVED)} derived wrappers and {len(targets.SMOKE)} smoke cases'
+
+
+if __name__ == '__main__':
+    print(check(machine.Image(sys.argv[1])))

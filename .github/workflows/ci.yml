@@ -22,8 +22,30 @@ jobs:
       - name: Style
         run: python3 dev/style.py --check
 
+      - name: Compiler and lab regressions
+        run: python3 -m unittest discover -s dev -v
+
       - name: Build the library and the wasm2o object
         run: ./build -j"$(nproc)" libstr libstr_wasm2o
+
+      - name: Check generated dispatch tables
+        run: python3 dev/lab/check_dispatch.py
+
+      - name: Verify the IR and check proof targets against the linked ELF
+        run: |
+          if ! command -v ld.lld; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends lld
+          fi
+          curl --fail --location --retry 3 --silent --show-error \
+            https://github.com/bitwuzla/bitwuzla/releases/download/0.9.1/Bitwuzla-Linux-x86_64-static.zip \
+            -o "$RUNNER_TEMP/bitwuzla.zip"
+          echo "057f1546ae2068df57beb178f3eeab1678f0e5f0c378787a05b7bb294617c9c6  $RUNNER_TEMP/bitwuzla.zip" | sha256sum --check
+          unzip -p "$RUNNER_TEMP/bitwuzla.zip" '*/bin/bitwuzla' > "$RUNNER_TEMP/bitwuzla"
+          chmod +x "$RUNNER_TEMP/bitwuzla"
+          "$RUNNER_TEMP/bitwuzla" --version
+          PATH="$RUNNER_TEMP:$PATH" ./build -j2 prove_ir proof_check_targets
+          cat .build/proof/targets.txt
 
       - name: Reports
         if: always()

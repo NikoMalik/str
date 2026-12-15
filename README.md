@@ -21,28 +21,43 @@ routines.
 ```sh
 ./build -j8 libstr             # .build/libstr.a; Python only, no cc in the path
 ./build -j8 libstr_wasm2o      # .build/wasm2o/libstr.o: the same code in pizdos's wasm2o convention
-python3 dev/style.py --check   # the formatting gate CI runs
+python3 dev/style.py --check
+python3 -m unittest discover -s dev
 ```
 
-The library (a single `.sk` package, no `import`s): `common.sk`, `dispatch.sk`,
-`derived.sk`, `simd.sk`, `sse2.sk`, `sse42.sk`, `avx2.sk`, `evex.sk`,
-`evex512.sk`, `pcmpistri.sk`.
-The compiler: `dev/strcc.py`, `dev/opt/*`, `dev/x86.py`, `dev/encode.py`.
-Entry alignment is chosen statically by the compiler's hardware model
-(`auto_phase` in `dev/opt/asm.py`, with optional overrides in
-`dev/phases.json` and `dev/profiles.json`).
+The compiler in `dev/strcc.py` and `dev/opt/` builds the `.sk` files as one
+package. The ISA-specific files instantiate the shared templates in
+`simd.sk`. The compiler decodes emitted functions to check ISA restrictions
+and the 32-byte branch boundaries in JCC-padded copies. It chooses the entry
+phase using `auto_phase` in `dev/opt/asm.py`. Optional settings in
+`dev/profiles.json` take precedence over `dev/phases.json`.
 
-`configs.sk`, the dispatch table part of the package, is generated at build time
-into `.build/configs.sk` by `dev/rules.py` from fleet measurements
-(`dev/lab/fleet/`). The bench that takes them is `dev/lab`, which needs a C
-compiler and a glibc to be taken against, so CI does not build it; see
-[dev/lab/README.md](dev/lab/README.md).
+`dev/rules.py` fits decision trees to the saved measurements in
+`dev/lab/fleet/` and writes `.build/configs.sk`. At startup, `dispatch.sk`
+uses CPU features to choose one of seven bundles. CPUs that need the same
+functions, parameters and branch padding share a bundle. Cache sizes also
+guide the per-size kernel decisions. See [the lab](dev/lab/README.md) for
+benchmarking and comparing builds.
 
 ```sh
 ./build -j8 lab                # .build/lab/bench and its workload
 dev/lab/lab.py run --tag t1    # validation, trace, grid, acceptance
 dev/lab/lab.py solve .lab/t1/out.txt
 ```
+
+## Verification
+
+```sh
+python3 dev/lab/check_dispatch.py   # compare compiled decisions with the Python model
+./build proof_check_targets         # check proof symbols and dependencies against the ELF
+./build -j8 prove                   # IR proofs, machine-code smoke suite and hardware replay
+```
+
+The dispatch check uses the host C compiler and falls back to the lab
+toolchain and sysroot when system headers are missing. The ELF check
+uses `ld.lld`. CI runs both checks and the IR proofs. See the
+[proof guide](dev/proof/README.md) for solver requirements, CPU requirements
+and the optional extended proof graph.
 
 ## License
 

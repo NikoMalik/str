@@ -49,10 +49,13 @@ class Profiles(dict):
         return normalize(default) if default is not None else dict(DEFAULT)
 
 
-def load_profiles(source):
-    profiles_path = source / 'dev/profiles.json'
+def load_profiles(source, profiles_path=None):
+    phases_path = source / 'dev/phases.json'
+    profiles_path = profiles_path or source / 'dev/profiles.json'
     data = {}
+    if phases_path.exists():
+        data = {k: {'phase': v} for k, v in json.loads(phases_path.read_text()).items()}
     if profiles_path.exists():
         for k, v in json.loads(profiles_path.read_text()).items():
-            data[k] = {'phase': v} if isinstance(v, (int, str)) else dict(v)
+            data.setdefault(k, {}).update({'phase': v} if isinstance(v, (int, str)) else v)
     return Profiles(data)

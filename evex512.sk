@@ -87,90 +87,6 @@ pub fn strnlen_large_evex512(s: *const u8, from: *const u8, n_in: usize) -> usiz
     return n
 }
 
-@inline
-@returns(d)
-fn copy_128(d: *u8, s: *const u8, n: usize) -> *void {
-    let x = v64.load(s)
-    let y = v64.load(s + n - 64)
-    store(d, x)
-    store(d + n - 64, y)
-    return d
-}
-
-@inline
-@returns(d)
-fn copy_256(d: *u8, s: *const u8, n: usize) -> *void {
-    let head = pack2.load(s)
-    let tail = pack2.load(s + n - 128)
-    store(d, head)
-    store(d + n - 128, tail)
-    return d
-}
-
-@inline
-@returns(d)
-fn copy_512(d: *u8, s: *const u8, n: usize) -> *void {
-    let head = pack4.load(s)
-    let tail = pack4.load(s + n - 256)
-    store(d, head)
-    store(d + n - 256, tail)
-    return d
-}
-
-@kernel(copy_no, 6..6)
-@returns(d)
-pub fn copy_no_128_evex512(d: *u8, s: *const u8, n: usize) -> *void {
-    return copy_128(d, s, n)
-}
-
-@kernel(copy_of, 6..6)
-@returns(d)
-pub fn copy_of_128_evex512(d: *u8, s: *const u8, n: usize) -> *void {
-    return copy_128(d, s, n)
-}
-
-@kernel(copy_ob, 6..6)
-@returns(d)
-pub fn copy_ob_128_evex512(d: *u8, s: *const u8, n: usize) -> *void {
-    return copy_128(d, s, n)
-}
-
-@kernel(copy_no, 7..7)
-@returns(d)
-pub fn copy_no_256_evex512(d: *u8, s: *const u8, n: usize) -> *void {
-    return copy_256(d, s, n)
-}
-
-@kernel(copy_of, 7..7)
-@returns(d)
-pub fn copy_of_256_evex512(d: *u8, s: *const u8, n: usize) -> *void {
-    return copy_256(d, s, n)
-}
-
-@kernel(copy_ob, 7..7)
-@returns(d)
-pub fn copy_ob_256_evex512(d: *u8, s: *const u8, n: usize) -> *void {
-    return copy_256(d, s, n)
-}
-
-@kernel(copy_no, 8..8)
-@returns(d)
-pub fn copy_no_512_evex512(d: *u8, s: *const u8, n: usize) -> *void {
-    return copy_512(d, s, n)
-}
-
-@kernel(copy_of, 8..8)
-@returns(d)
-pub fn copy_of_512_evex512(d: *u8, s: *const u8, n: usize) -> *void {
-    return copy_512(d, s, n)
-}
-
-@kernel(copy_ob, 8..8)
-@returns(d)
-pub fn copy_ob_512_evex512(d: *u8, s: *const u8, n: usize) -> *void {
-    return copy_512(d, s, n)
-}
-
 @returns(dst)
 pub fn memcpy_evex512(dst: *void, src: *const void, n: usize) -> *void {
     let d: *u8 = dst
@@ -178,30 +94,22 @@ pub fn memcpy_evex512(dst: *void, src: *const void, n: usize) -> *void {
 
     if n <= 32 {
         copy_small(d, s, n)
-        return dst
-    }
-
-    if n <= 64 {
+    } else if n <= 64 {
         let x = v32.load(s)
         let y = v32.load(s + n - 32)
         store(d, x)
         store(d + n - 32, y)
-        return dst
+    } else if n <= 128 {
+        simd_copy_128(d, s, n)
+    } else if n <= 256 {
+        simd_copy_256(d, s, n)
+    } else if n <= 512 {
+        simd_copy_512(d, s, n)
+    } else {
+        return str_table.copy_no[size_class(n)](d, s, n)
     }
 
-    if n <= 128 {
-        return copy_128(d, s, n)
-    }
-
-    if n <= 256 {
-        return copy_256(d, s, n)
-    }
-
-    if n <= 512 {
-        return copy_512(d, s, n)
-    }
-
-    return str_table.copy_no[size_class(n)](d, s, n)
+    return dst
 }
 
 @returns(dst)
@@ -211,38 +119,26 @@ pub fn memmove_evex512(dst: *void, src: *const void, n: usize) -> *void {
 
     if n <= 32 {
         copy_small(d, s, n)
-        return dst
-    }
-
-    if n <= 64 {
+    } else if n <= 64 {
         let x = v32.load(s)
         let y = v32.load(s + n - 32)
         store(d, x)
         store(d + n - 32, y)
-        return dst
-    }
-
-    if n <= 128 {
-        return copy_128(d, s, n)
-    }
-
-    if n <= 256 {
-        return copy_256(d, s, n)
-    }
-
-    if n <= 512 {
-        return copy_512(d, s, n)
-    }
-
-    if overlap_back(d, s, n) {
+    } else if n <= 128 {
+        simd_copy_128(d, s, n)
+    } else if n <= 256 {
+        simd_copy_256(d, s, n)
+    } else if n <= 512 {
+        simd_copy_512(d, s, n)
+    } else if overlap_back(d, s, n) {
         return str_table.copy_ob[size_class(n)](d, s, n)
-    }
-
-    if overlap_forth(d, s, n) {
+    } else if overlap_forth(d, s, n) {
         return str_table.copy_of[size_class(n)](d, s, n)
+    } else {
+        return str_table.copy_no[size_class(n)](d, s, n)
     }
 
-    return str_table.copy_no[size_class(n)](d, s, n)
+    return dst
 }
 
 @kernel(copy_no, 9..63)
@@ -263,42 +159,10 @@ pub fn copy_ob_loop_evex512(d: *u8, s: *const u8, n: usize) -> *void {
     return simd_copy_backward(d, s, n)
 }
 
-@kernel(fill, 7..7)
-@returns(d)
-pub fn fill_256_evex512(d: *u8, c: i32, n: usize) -> *void {
-    let p2 = pack2.splat(i8(c))
-    store(d, p2)
-    store(d + n - 128, p2)
-    return d
-}
-
 @kernel(fill, 8..63)
 @returns(d)
 pub fn fill_loop_evex512(d: *u8, c: i32, n: usize) -> *void {
     return simd_fill_loop(d, v64.splat(i8(c)), n)
-}
-
-@kernel(copy_no, 8..63)
-@returns(d)
-pub fn copy_no_nt_evex512(d: *u8, s: *const u8, n: usize) -> *void {
-    let head = v64.load(s)
-    let tail = pack4.load(s + n - 256)
-    let skew = 64 - (usize(d) & 63)
-    var dp = d + skew
-    let end = d + n - 256
-    var sp = s + skew
-
-    @unroll(1)
-    while dp < end {
-        stream(dp, pack4.load(sp))
-        dp += 256
-        sp += 256
-    }
-
-    sfence()
-    store(end, tail)
-    store(d, head)
-    return d
 }
 
 @returns(dst)
@@ -430,107 +294,6 @@ pub fn memcmp_evex512(pa: *const void, pb: *const void, n: usize) -> i32 {
 }
 
 @inline
-fn stop_mask64(x: v64, y: v64) -> m64 {
-    return ~x.eq_mask(y, x.nonzero_mask())
-}
-
-pub fn strcmp_tail_evex512(pa: *const u8, pb: *const u8) -> i32 {
-    var a = pa
-    var b = pb
-
-    if page_left(a) >= 128 && page_left(b) >= 128 {
-        var m = stop_mask64(v64.load(a), v64.load(b))
-
-        if m {
-            return byte_diff(a, b, usize(ctz(m)))
-        }
-
-        m = stop_mask64(v64.load(a + 64), v64.load(b + 64))
-
-        if m {
-            return byte_diff(a, b, 64 + usize(ctz(m)))
-        }
-
-        let step = usize(align_down(a, 64) + 128 - a)
-        a += step
-        b += step
-    }
-
-    loop {
-        if !(usize(a) & 63) {
-            let la = page_left(a)
-            let lb = page_left(b)
-            let left = select(la < lb, la, lb)
-
-            if left >= 256 {
-                var groups = left / 256
-
-                @iv(separate)
-                do {
-                    let x = pack4.loada(a)
-                    let y = pack4.load(b)
-                    let d0 = x[0] ^ y[0]
-                    let d1 = x[1] ^ y[1]
-                    let d2 = x[2] ^ y[2]
-                    let d3 = x[3] ^ y[3]
-                    let lo = x[0].min_u8(x[1]).min_u8(x[2].min_u8(x[3]))
-                    let d = (d0 | d1) | (d2 | d3)
-                    let k = d.zero_mask(lo.nonzero_mask()) + 1
-
-                    if k {
-                        var m = d0.zero_mask(x[0].nonzero_mask()) + 1
-
-                        if m {
-                            return byte_diff(a, b, usize(ctz(m)))
-                        }
-
-                        m = d1.zero_mask(x[1].nonzero_mask()) + 1
-
-                        if m {
-                            return byte_diff(a, b, 64 + usize(ctz(m)))
-                        }
-
-                        m = d2.zero_mask(x[2].nonzero_mask()) + 1
-
-                        if m {
-                            return byte_diff(a, b, 128 + usize(ctz(m)))
-                        }
-
-                        return byte_diff(a, b, 192 + usize(ctz(d3.zero_mask(x[3].nonzero_mask()) + 1)))
-                    }
-
-                    a += 256
-                    b += 256
-                    groups -= 1
-                } while groups
-
-                continue
-            }
-        }
-
-        var n = 64 - (usize(a) & 63)
-
-        if page_left(b) < n {
-            n = page_left(b)
-        }
-
-        let km = low_mask64(n)
-        let m = stop_mask64(v64.mload(a, km), v64.mload(b, km))
-
-        if m {
-            let i = usize(ctz(m))
-
-            if i < n {
-                return byte_diff(a, b, i)
-            }
-        }
-
-        a += n
-        b += n
-    }
-}
-
-@inline
 fn copy_le128(d: *u8, s: *const u8, n: usize) {
     if n <= 64 {
         copy_le64(d, s, n)
@@ -635,56 +398,4 @@ last:
     let nul = a + ctz(m)
     store(d + (nul - s) - 63, v64.load(nul - 63))
     return d
-}
-
-@noinline
-@returns(d)
-fn strcpy_long_tail512(d: *u8, s: *const u8) -> *void {
-    let a = align_down(s, 16)
-    let m = zero_mask16(v16.loada(a)) >> (usize(s) & 15)
-
-    if m {
-        copy_small(d, s, usize(ctz(m)) + 1)
-        return d
-    }
-
-    return str_table.strcpy_long(d, s, a + 16)
-}
-
-@returns(dst)
-pub fn strcpy_evex512(dst: *u8, src: *const u8) -> *u8 {
-    let s = src
-    let d = dst
-    let left = page_left(s)
-
-    likely if left >= 64 {
-        let v = v64.load(s)
-        var m = v == 0
-
-        likely if m.any() {
-            store_cstr_head(d, s, v, m)
-            return dst
-        }
-
-        store(d, v)
-        var a = align_down(s, 64) + 64
-
-        for j in 0..3 {
-            let y = v64.loada(a)
-            let my = y.testn_mask(y)
-
-            if my {
-                let n = usize(a - s) + usize(ctz(my)) + 1
-                store(d + n - 64, v64.load(s + n - 64))
-                return dst
-            }
-
-            store(d + (a - s), y)
-            a += 64
-        }
-
-        return str_table.strcpy_long(d, s, a)
-    }
-
-    return strcpy_long_tail512(d, s)
 }

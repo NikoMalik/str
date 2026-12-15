@@ -32,6 +32,12 @@ HOSTS = {
 }
 
 
+def tag_name(tag):
+    if not tag or tag in ('.', '..') or Path(tag).name != tag:
+        raise argparse.ArgumentTypeError('expected a single directory name under .lab')
+    return tag
+
+
 def ssh_cmd(host):
     return ['ssh', '-o', 'BatchMode=yes', '-o', 'LogLevel=ERROR', '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=6', host]
 
@@ -111,7 +117,7 @@ def run_one_host(name, args, binary, workload, info, failed):
                     with open(out_path, 'w') as o, open(err_path, 'w') as e:
                         rc = subprocess.run(cmd, stdout=o, stderr=e).returncode
                 finally:
-                    if fixed_local or LOCAL_STATE.exists():
+                    if hold and (fixed_local or LOCAL_STATE.exists()):
                         rcmd = ['sudo', sys.executable, str(HERE / 'freq.py'), 'restore', '--state', str(LOCAL_STATE)]
                         with open(freq_log, 'a') as fl:
                             subprocess.run(rcmd, stdout=fl, stderr=subprocess.STDOUT)
@@ -123,10 +129,13 @@ def run_one_host(name, args, binary, workload, info, failed):
                 run_out = '%s/out.%s.%d.txt' % (remote_dir, args.tag, run_idx)
                 run_err = '%s/err.%s.%d.txt' % (remote_dir, args.tag, run_idx)
                 arg_str = ' '.join(shlex.quote(a) for a in bargs)
-                inner = (
+                setup = (
                     'trap "%s; exit 129" HUP INT TERM; ' % back +
-                    'python3 %s/freq.py %s --state %s > %s/freq.log 2>&1; ' % (remote_dir, 'fix' if hold else 'restore', STATE, remote_dir) +
-                    'nice -n -5 %s/bench --workload %s/workload.bin %s > %s 2> %s; rc=$?; ' % (remote_dir, remote_dir, arg_str, run_out, run_err) +
+                    'python3 %s/freq.py fix --state %s > %s/freq.log 2>&1; ' % (remote_dir, STATE, remote_dir)
+                ) if hold else ''
+                inner = (
+                    setup +
+                    'nice -n -5 %s/bench --workload %s/workload.bin %s > %s 2> %s; rc=$?; ' % (remote_dir, remote_dir, arg_str, shlex.quote(run_out), shlex.quote(run_err)) +
                     '%s; exit $rc' % (back if hold else 'true')
                 )
                 try:
@@ -134,7 +143,10 @@ def run_one_host(name, args, binary, workload, info, failed):
                 finally:
                     if hold:
                         subprocess.run(ssh_cmd(h['ssh']) + ['python3 %s/freq.py restore --state %s >> %s/freq.log 2>&1' % (remote_dir, STATE, remote_dir)])
-                for rfile, lfile in ((run_out, out_path), (run_err, err_path), ('%s/freq.log' % remote_dir, rdir / 'freq.log')):
+                files = [(run_out, out_path), (run_err, err_path)]
+                if hold:
+                    files.append(('%s/freq.log' % remote_dir, rdir / 'freq.log'))
+                for rfile, lfile in files:
                     with open(lfile, 'wb') as f:
                         subprocess.run(ssh_cmd(h['ssh']) + ['cat %s 2>/dev/null || true' % shlex.quote(rfile)], stdout=f, check=True)
                 subprocess.run(ssh_cmd(h['ssh']) + ['rm -f %s %s' % (shlex.quote(run_out), shlex.quote(run_err))])
@@ -164,7 +176,7 @@ def run_one_host(name, args, binary, workload, info, failed):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--tag', required=True)
+    ap.add_argument('--tag', required=True, type=tag_name)
     ap.add_argument('--hosts', default='local,lab1,lab2,lab3')
     ap.add_argument('--runs', type=int, default=1)
     ap.add_argument('--only', default='', help='comma-separated phases (default: full validate,trace,grid,accept)')
@@ -193,15 +205,17 @@ def main():
         'workload_sha256': hashlib.sha256(workload.read_bytes()).hexdigest(),
     }
     failed = {}
-    threads = [threading.Thread(target=run_one_host, args=(h.strip(), args, binary, workload, info, failed))
-               for h in args.hosts.split(',') if h.strip()]
+    hosts = [h.strip() for h in args.hosts.split(',') if h.strip()]
+    if args.runs < 1 or not hosts or len(hosts) != len(set(hosts)):
+        ap.error('expected at least one run and distinct hosts')
+    threads = [threading.Thread(target=run_one_host, args=(h, args, binary, workload, info, failed)) for h in hosts]
     try:
         for t in threads:
             t.start()
         for t in threads:
             t.join()
     finally:
-        if LOCAL_STATE.exists():
+        if args.clock == 'hold' and 'local' in hosts and LOCAL_STATE.exists():
             subprocess.run(['sudo', sys.executable, str(HERE / 'freq.py'), 'restore', '--state', str(LOCAL_STATE)])
     print('failed: %s' % (failed or 'none'))
     return 1 if failed else 0

@@ -1,11 +1,12 @@
 # The bench
 
-`configs.inc`, which `dispatch.c` includes, is not written by hand: it is the
-measurements' answer, one table per kind of machine, every slot and every size
-class of it decided on its own. The bench that decided it was removed at
-`f692c5c`; this is a new one, written to decide the same table again. It runs
-on one machine, the workstation, and nothing else yet: no ssh, no fleet, no
-other libraries beside glibc.
+`dev/rules.py` learns the dispatch decisions from saved measurements in
+`dev/lab/fleet/`. It generates `.build/configs.sk` for `dispatch.sk`. The
+bench measures individual functions and size classes and compares the
+resulting table with glibc. A local run writes `.lab/TAG/out.txt`.
+`run.py` can also send the same binary and workload to the configured SSH
+hosts. It records each host's results and hashes under `.lab/TAG/HOST/`,
+adding `r0/`, `r1/` and so on for repeated runs.
 
 ```sh
 ./build lab                                 # .build/lab/bench, workload.bin, and Arch glibc sysroot
@@ -14,18 +15,40 @@ other libraries beside glibc.
 ./build lab_all                             # every lab and Arch chroot target
 
 dev/lab/lab.py run --tag t1                 # validation, trace, grid, acceptance on local
-dev/lab/run.py --tag r1 --hosts local,lab1,lab2 --runs 3 --only accept,accept-prims
+dev/lab/run.py --tag r1 --hosts local,lab1,lab2 --runs 3 --only validate,accept,accept-prims --clock free
+dev/lab/lab.py compare r1 r2                # after measuring a second build with --tag r2
 dev/lab/real_bench.py --pairs 15            # paired A/B LD_PRELOAD benchmark inside .build/lab/arch chroot
-dev/lab/tune.py --hosts local,lab1,lab2     # multi-variant compiler-profile tournament -> dev/profiles.json
+dev/lab/tune.py --tag run1 --hosts local,lab1,lab2 --runs 3 --clock free
 dev/lab/invariance.py --hosts local,lab1,lab2 --mode cold
 dev/lab/lab.py report .lab/t1/out.txt       # the host, the validation, the acceptance
 dev/lab/lab.py solve .lab/t1/out.txt        # the slots it decided, against configs.sk
 ```
 
-What it is made of: `workload.py` draws the calls — the mixed trace and a block
-for each slot the mixed trace is too thin to decide — `bench.c` measures and
-decides, `lab.py` builds both and reads the output, `stubs.c` names what
-glibc's static archive wants of a compiler runtime. The bench is a static
+`run.py` and `tune.py` default to `--clock hold`, which uses `freq.py` and
+requires privileges. Choose `--clock free` to leave frequency settings
+untouched. `lab.py compare` uses each run's final acceptance line per metric,
+reports the change in net time and converts the log ratios to raw relative
+times. Negative values favor the library. It flags changes in log time
+larger than both 0.3% and 2.5 combined standard errors. Check the governor
+and clock warnings before interpreting small differences.
+
+The tuner measures compiler options in stage 1 and entry phases in stage 2.
+Each stage keeps its inputs and proposed `winners.json` in `.lab/TAG_s1/` or
+`.lab/TAG_s2/`. Hosts sharing an entry must agree on a winner. An entry
+that inherits a profile, such as a JCC-padded copy, keeps its old settings
+unless it wins its own change. The benchmark variants live in a temporary directory.
+Only `--apply` writes `dev/profiles.json`. To test a proposal separately,
+pass `--profiles .lab/TAG_s2/winners.json --out .lab/trial` to `lab.py build`.
+
+`real_bench.py --mode direct` links the twelve primitive aliases to the
+bundle selected by the library's own `str_choose()`. An explicit
+`--config NAME` builds a separate shim for that bundle. Use `--no-lock` to
+leave the CPU frequency alone.
+
+`workload.py` draws the mixed trace and a block for each slot the mixed trace
+rarely reaches. `bench.c` measures the candidates. `lab.py` builds the binary
+and reads its output. `stubs.c` supplies the compiler runtime symbols needed
+by glibc's static archive. The bench is a static
 glibc binary: glibc is its C library, so the primitives it is taken against
 are the ones glibc's own startup dispatched on this CPU, and ours are
 `libstr.a` built with `-D STR_TEST`, which keeps every candidate and twin and
@@ -41,8 +64,8 @@ one of the six arrays of size classes (`copy_no[12]`, the copies of 4097 to
 8192 bytes; `chr[9]`, a search's rest of 513 to 1024 bytes), or a threshold
 (`scan_tables`, `fill_probe`, `copy_probe`), whose candidates are its values.
 
-A slot's candidates are the ones `common.h` declares correct there and this
-CPU executes, widest instruction set first, `rep` before SSE2, and a `_jcc`
+A slot's candidates are the implementations declared for that slot in the
+`.sk` package that this CPU can execute, widest instruction set first, `rep` before SSE2, and a `_jcc`
 twin only on a CPU with the erratum. The order is read off the names, because
 the facts a kernel needs do not tell 512-bit EVEX from 256-bit.
 
@@ -147,16 +170,10 @@ the lead passes to a kernel that is not faster stays within 0.05 a slot. A
 challenger decided faster takes the lead; slower, or the same at 120, leaves
 it.
 
-Of the candidates the test cannot tell apart, the first by the CPU's facts
-keeps the slot. That is this bench's rule and not the one `configs.inc` was
-written under: there a slot no measurement settled took the value of the class
-below it, or the value a related kind of machine ran, and only failing both the
-first by facts. So an undecided slot that differs from the table is not a
-disagreement about speed — it is two ways of filling in what the measurements
-did not say, and the bench cannot tell which is right because it could not tell
-the kernels apart. The line a slot ends with says which of the two happened —
-`decided=k challengers=n` — and `lab.py solve` counts the settled apart from
-the rest.
+For tied candidates the bench keeps the first one in the CPU-specific
+order. A decision tree learned from the fleet may pick another candidate.
+`lab.py solve` uses the `decided` counts to report those ties separately
+from slots with measured differences.
 
 A run is a process of its own. The runs of one process share its memory's
 placement, and a destination pool another run has written is not the pool the
@@ -251,7 +268,7 @@ set of one or two bytes and a run of them past the first 16 the entry reads
 itself, and the trace's `strspn` skips one or two spaces; `strnlen_large` 9
 times, `strcmp_tail` 156, `strcpy_long` 403, `strcspn_2` 940. The run before
 this one had no count for a scalar slot and no block for one, and it reported
-`strspn_2` as a settled disagreement with `configs.inc` — the SSE2 kernel
+`strspn_2` as a settled disagreement with the dispatch table — the SSE2 kernel
 3.8% faster than the AVX2 one — from zero calls. Their blocks enter them 6124
 to 6144 times of 6144 calls.
 
@@ -264,8 +281,8 @@ classes of 65 to 256 bytes — are never entered; `memset` does the same, so
 the next 192 bytes, with what is left of the length, which the loop it does
 that in leaves above 32, so `chr[4]` is not either. Whatever stands in those
 eight slots is never called, by any call of any program, on this kind of
-machine. The table needs a value there and `configs.inc` has one; no
-measurement can choose it, and none is needed. The bench prints an `S` line
+machine. The table still needs a value there even though no measurement
+can choose it. The bench prints an `S` line
 with both counts and says so, and `solve` counts them apart from a
 disagreement.
 
@@ -329,7 +346,7 @@ MiB of calls; a tournament is at most 60 blocks. Each measurement seeds its
 inputs and its order from its own name, so it is the same wherever and after
 whatever it runs.
 
-## What it said on the workstation
+## Historical workstation measurement
 
 One run of the whole plan, 1584 lines in 30 minutes, CPU 2 under workers on 0,
 1 and 3, the machine busy with other work the while (the measured core's SMT
@@ -347,7 +364,7 @@ sibling a third of the time):
   on a block drawn for the slot, 92 on the grid — and 8 are the slots no call
   of this configuration enters;
 - 51 the test settled against every challenger, and 41 of those are what
-  `configs.inc` has for this kind of machine: `cmp` 9 to 14, `chr` 6 to 10, 13
+  the dispatch table has for this kind of machine: `cmp` 9 to 14, `chr` 6 to 10, 13
   to 16, 18, 19 and 23, `copy_ob` 9 to 12, 16, 18 and 19, `copy_of` 8, 9, 13,
   17 and 23, `copy_no` 19, `fill` 15 and 16, `memcpy`, `memset`, `fill_probe`,
   and the five kernels a block decided — `strspn_1`, `strspn_2`, `strcspn_2`,
@@ -378,19 +395,13 @@ sibling a third of the time):
 `lab.py solve` prints exactly this, split the same way; `--verbose` adds the
 slots that agree.
 
-## What this one does not do
+## Scope
 
-The bench that was removed is at `848152a` and did much that this one does
-not: the other libraries (FreeBSD, musl, LLVM libc, asmlib) as kernels, a long
-trace drawn for every function beside the mixed one — the blocks here are
-narrower than that, one primitive in one shape, and they are drawn only for the
-slots the mixed trace is too thin for — the hosts that only run a binary and
-send back what it printed, the fleet of their outputs and the rule that solves
-all of them into `configs.inc`, real programs (`pizdos.py`) beside
-the synthetic trace, the entry phases of `dev/phases.json`, and the proofs
-under `dev/proof`. `lab.py solve` prints what a run decided beside what
-`configs.inc` has for this kind of machine; it does not write `configs.inc`,
-which needs the kinds of machines this bench cannot reach.
+The current benchmark compares the library with glibc. The older bench at
+`848152a` also measured FreeBSD, musl, LLVM libc and asmlib. Use
+`lab.py solve` to compare a run with the current model. To contribute new
+training data, run `run.py` with `--save-fleet` and review the resulting
+files before committing them. The next build regenerates the dispatch code.
 
 The trace's records are 32 bytes and there are 259 561 of them, 8.3 MB that
 every replay streams through a 16 MiB L3 beside the calls' own data and beside

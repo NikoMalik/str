@@ -110,7 +110,7 @@ class SKParser:
         self.path = Path(path).resolve()
         self.unit_isa = isa if isa in ISA_CONF else 'sse2'
         self.defines = set(k for k, v in (defines or {}).items() if str(v) not in ('0', ''))
-        self.includes = [Path(p).resolve() for p in (includes or ())]
+        self.includes = [Path(p).absolute() for p in (includes or ())]
         self.dependencies = {self.path}
         self.current_file = self.path
         self.records = {}
@@ -235,9 +235,11 @@ class SKParser:
 
         def add(p):
             rp = p.resolve()
-            if rp not in seen and rp.is_file() and rp.suffix == '.sk':
+            # Build outputs may be symlinks to extensionless content hashes.
+            # Keep the logical package filename but deduplicate by real path.
+            if rp not in seen and p.is_file() and p.suffix == '.sk':
                 seen.add(rp)
-                paths.append(rp)
+                paths.append(p)
 
         for p in sorted(pkg_dir.glob('*.sk')):
             add(p)

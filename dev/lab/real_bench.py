@@ -44,56 +44,53 @@ EXPORT_SYMS = [
 ]
 
 
-def detect_host_config():
-    try:
-        info = Path('/proc/cpuinfo').read_text(errors='replace')
-    except OSError:
-        return 'base'
-    vendor = ''
-    flags = set()
-    for line in info.splitlines():
-        if line.startswith('vendor_id') and ':' in line and not vendor:
-            vendor = line.split(':', 1)[1].strip()
-        elif line.startswith('flags') and ':' in line and not flags:
-            flags = set(line.split(':', 1)[1].split())
-    if {'sse4_2', 'avx2', 'avx512f', 'avx512bw', 'erms'} <= flags:
-        if vendor == 'AuthenticAMD':
-            return 'sse42_avx2_avx512_zmm_erms_amd'
-        return 'sse42_avx2_avx512_erms_jcc'
-    if {'sse4_2', 'avx2', 'erms'} <= flags:
-        return 'sse42_avx2_erms'
-    return 'base'
+def detect_host_config(archive, sysroot):
+    """Use the archive's CPUID, XCR0, cache probes and generated bundle picker."""
+    with tempfile.TemporaryDirectory() as d:
+        probe = Path(d) / 'choose'
+        lab.link_static(sysroot, probe, HERE / 'choose.c', archive)
+        return subprocess.check_output([probe], text=True).strip()
 
 
 def build_so(archive=None, out_so=None, direct_cfg=None, sysroot=None, configs_sk=None):
-    if archive is None:
-        subprocess.run([str(ROOT / 'build'), 'libstr'], cwd=ROOT, check=True)
+    if not archive:
+        targets = ['libstr']
+        if direct_cfg and not configs_sk:
+            targets.append('configs')
+        if not sysroot:
+            targets.append('lab_sysroot')
+        subprocess.run([ROOT / 'build', *targets], cwd=ROOT, check=True)
         archive = ROOT / '.build' / 'libstr.a'
     archive = Path(archive).resolve()
-    if out_so is None:
+    if not out_so:
         out_so = BUILD / ('libstr_direct.so' if direct_cfg else 'libstr.so')
-    out_so = Path(out_so).resolve()
+    out_so = Path(out_so).absolute()
     out_so.parent.mkdir(parents=True, exist_ok=True)
     sysroot_dir = lab.resolve_sysroot(str(sysroot) if sysroot else '')
+    exports = {s: 'str_' + s for s in EXPORT_SYMS}
 
     if direct_cfg:
         if direct_cfg == 'auto':
-            direct_cfg = detect_host_config()
+            direct_cfg = detect_host_config(archive, sysroot_dir)
         dev_dir = str(ROOT / 'dev')
         if dev_dir not in sys.path:
             sys.path.insert(0, dev_dir)
         from opt.library import PUBLIC, read_configs, slot_target
         from opt.module import Module
         if configs_sk:
-            incs = [Path(configs_sk).resolve()]
+            incs = [Path(configs_sk).absolute()]
         elif (ROOT / '.build' / 'configs.sk').exists():
             incs = [ROOT / '.build' / 'configs.sk']
         else:
             incs = ()
         m = Module(ROOT / 'dispatch.sk', 'sse2', None, includes=incs)
         configs, _, _ = read_configs(m)
-        cfg = next((c for c in configs if c.name == direct_cfg), configs[0])
+        cfg = next((c for c in configs if c.name == direct_cfg), None)
+        if cfg is None:
+            raise SystemExit('unknown direct config %r (available: %s)' % (direct_cfg, ', '.join(c.name for c in configs)))
+        print('direct config: %s' % cfg.name)
         dmap = {slot: slot_target(cfg, slot) for slot in PUBLIC}
+        exports.update(dmap, bcmp=dmap['memcmp'])
         work = Path(tempfile.mkdtemp(prefix='.so_work.', dir=str(out_so.parent)))
         try:
             subprocess.run([lab.clang_tool('llvm-ar'), 'x', str(archive)], cwd=work, check=True)
@@ -116,7 +113,6 @@ void *__memmove_chk(void *d, const void *s, size_t n, size_t dl) {{ if (__builti
 void *__memset_chk(void *d, int c, size_t n, size_t dl) {{ if (__builtin_expect(n > dl, 0)) __chk_fail(); return real_memset(d, c, n); }}
 void *__mempcpy_chk(void *d, const void *s, size_t n, size_t dl) {{ if (__builtin_expect(n > dl, 0)) __chk_fail(); return str_mempcpy(d, s, n); }}
 ''')
-            derived = [s for s in EXPORT_SYMS if s not in dmap and s != 'bcmp']
             cmd = [
                 lab.clang(), '-O2', '-std=gnu11', '-fPIC', '-fno-builtin', '-fno-stack-protector',
                 '-Wall', '-Wextra', '-nostdinc',
@@ -125,9 +121,7 @@ void *__mempcpy_chk(void *d, const void *s, size_t n, size_t dl) {{ if (__builti
                 '-I', str(HERE),
                 '-shared', '-nostdlib', '-fuse-ld=lld',
                 '-Wl,-Bsymbolic', '-Wl,-z,relro', '-Wl,-z,now', '-Wl,--allow-shlib-undefined',
-                *[f'-Wl,--defsym={k}={v}' for k, v in dmap.items()],
-                f'-Wl,--defsym=bcmp={dmap["memcmp"]}',
-                *[f'-Wl,--defsym={s}=str_{s}' for s in derived],
+                *[f'-Wl,--defsym={k}={v}' for k, v in exports.items()],
                 str(chk_c), str(gobj), '-o', str(out_so),
             ]
             subprocess.run(cmd, check=True)
@@ -142,16 +136,20 @@ void *__mempcpy_chk(void *d, const void *s, size_t n, size_t dl) {{ if (__builti
             '-I', str(HERE),
             '-shared', '-nostdlib', '-fuse-ld=lld',
             '-Wl,-Bsymbolic', '-Wl,-z,relro', '-Wl,-z,now', '-Wl,--allow-shlib-undefined',
-            *[f'-Wl,--defsym={s}=str_{s}' for s in EXPORT_SYMS],
+            *[f'-Wl,--defsym={k}={v}' for k, v in exports.items()],
             str(HERE / 'preload.c'),
             '-Wl,--whole-archive', str(archive), '-Wl,--no-whole-archive',
             '-o', str(out_so),
         ]
         subprocess.run(cmd, check=True)
 
-    dyn = subprocess.check_output([lab.clang_tool('llvm-readelf'), '-d', str(out_so)], text=True)
+    dyn = subprocess.check_output([lab.clang_tool('llvm-readelf'), '-d', '--dyn-syms', '--wide', str(out_so)], text=True)
     if 'TEXTREL' in dyn:
         raise RuntimeError(f'{out_so} unexpectedly contains TEXTREL!')
+    symbols = {p[7]: p[1] for p in map(str.split, dyn.splitlines()) if len(p) >= 8 and p[3] == 'FUNC' and p[6] != 'UND'}
+    for name, target in exports.items():
+        if name not in symbols or symbols[name] != symbols.get(target):
+            raise RuntimeError(f'{out_so}: expected {name} to point at {target}')
     return out_so
 
 
@@ -443,8 +441,11 @@ def main():
     chroot_dir = Path(args.chroot)
     arch_exec = Path(args.arch_exec)
     data_dir = Path(args.corpora)
-    if args.config != 'auto' and args.mode == 'direct' and not args.no_build:
-        so = build_so(direct_cfg=args.config)
+    if args.config != 'auto' and args.mode == 'direct':
+        if args.no_build:
+            ap.error('an explicit --config requires building a direct shim')
+        # A manual override must never overwrite the cached auto-selected library.
+        so = build_so(direct_cfg=args.config, out_so=BUILD / 'libstr_override.so')
     else:
         so = BUILD / ('libstr_direct.so' if args.mode == 'direct' else 'libstr.so')
 

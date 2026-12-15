@@ -12,7 +12,6 @@ Examples:
 import argparse
 import json
 import statistics
-import subprocess
 import sys
 from pathlib import Path
 
@@ -20,16 +19,17 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.path.insert(0, str(ROOT / 'dev'))
 
-from opt.library import PUBLIC, read_configs, slot_target
-from opt.module import Module
+from opt.library import PUBLIC, slot_target
 from opt.profile import DEFAULT
 sys.path.insert(0, str(HERE))
-from tune import HOST_CONFIG, ensure_configs_include, parse_tune_run
+from run import tag_name
+from tune import prepare_hosts, run_variants
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--tag', default='inv')
+    ap.add_argument('--tag', default='inv', type=tag_name)
+    ap.add_argument('--clock', choices=('hold', 'free'), default='hold')
     ap.add_argument('--hosts', default='local')
     ap.add_argument('--slots', default=','.join(PUBLIC))
     ap.add_argument('--mode', choices=['plain', 'diverse', 'cold'], default='diverse')
@@ -37,45 +37,23 @@ def main():
     ap.add_argument('--jcc64', action='store_true', help='evaluate phases with jcc64=True')
     args = ap.parse_args()
 
-    hosts = [h.strip() for h in args.hosts.split(',') if h.strip()]
-    slots = [s.strip() for s in args.slots.split(',') if s.strip()]
-    m = Module(ROOT / 'dispatch.sk', 'sse2', {'STR_TEST': '1'}, includes=ensure_configs_include())
-    configs, _, _ = read_configs(m)
-    cmap = {c.name: c for c in configs}
-
+    configs, hosts, slots = prepare_hosts(args, ap)
     variants = {}
     for h in hosts:
-        cfg = cmap[HOST_CONFIG[h]]
+        cfg = configs[hosts[h]]
         for slot in slots:
-            if slot not in cfg.slots:
-                continue
             full = slot_target(cfg, slot)
             base_k = dict(DEFAULT)
             if args.jcc64 and not full.endswith('_jcc'):
                 base_k['jcc64'] = True
             variants[full] = [{'name': 'p%d' % ph, **{**base_k, 'phase': ph}} for ph in (0, 16, 32, 48)]
 
-    vpath = ROOT / '.lab' / args.tag / 'variants.json'
-    vpath.parent.mkdir(parents=True, exist_ok=True)
-    vpath.write_text(json.dumps(variants, indent=2) + '\n')
-
-    subprocess.run([sys.executable, str(HERE / 'lab.py'), 'build', '--variants', str(vpath)], check=True)
-    cmd = [sys.executable, str(HERE / 'run.py'), '--tag', args.tag, '--hosts', ','.join(hosts),
-           '--runs', str(args.runs), '--only', 'tune', '--slots', ','.join(slots)]
-    if args.mode == 'diverse':
-        cmd.append('--diverse')
-    elif args.mode == 'cold':
-        cmd.append('--cold')
-    subprocess.run(cmd, check=True)
-
+    profiles = json.loads((ROOT / 'dev/profiles.json').read_text())
+    extra = [] if args.mode == 'plain' else ['--' + args.mode]
+    runs = run_variants(args.tag, hosts, slots, variants, profiles, args, extra)
     for h in hosts:
         print(f'\n=== Phase invariance ({h}, mode={args.mode}, jcc64={args.jcc64}) ===')
-        all_runs = []
-        for r in range(args.runs):
-            p = ROOT / '.lab' / args.tag / h / (f'r{r}' if args.runs > 1 else '') / 'out.txt'
-            if not p.exists():
-                p = ROOT / '.lab' / args.tag / h / 'out.txt'
-            all_runs.append(parse_tune_run(p))
+        all_runs = runs[h]
         spreads = []
         bases = []
         for slot in slots:

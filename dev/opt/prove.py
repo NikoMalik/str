@@ -2237,8 +2237,8 @@ def _prove_translation_validation(solver, unopt_fns, unopt_modules, opt_modules,
 
     # 1. Validate pure vector/algebraic kernels (auto-vpternlogd, EVEX mask flips, truffle, BMI1).
     pure_targets = [
-        ('evex', 'stop_mask32'),
-        ('evex512', 'stop_mask64'),
+        ('evex', 'simd_stop_mask'),
+        ('evex512', 'simd_stop_mask'),
         ('avx2', 'truffle_members'),
     ]
     for unit, fname in pure_targets:

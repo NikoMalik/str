@@ -653,7 +653,7 @@ def valid_cpu_bitsets():
     return out
 
 
-def bundle_name_of(bits, amd_align):
+def bundle_name_of(bits):
     """Canonical architectural bundle name (compact, stable, human-readable)."""
     if 'AVX512' in bits:
         base = 'evex512' if 'ZMM' in bits else 'evex'
@@ -665,8 +665,6 @@ def bundle_name_of(bits, amd_align):
         base = 'base'
     if 'JCC' in bits:
         return base + '_jcc'
-    if amd_align:
-        return base + '_amd'
     return base
 
 
@@ -691,14 +689,13 @@ def extract_bundles(src, model):
             for s in src.slots
         )
         params = tuple(model['param'][p].predict(host) for p in src.params)
-        amd_align = ('AMD' in bits and 'AVX2' in bits)
-        key = (fns, params, amd_align, jcc)
+        key = (fns, params, jcc)
         if key not in by_key:
-            bname = bundle_name_of(bits, amd_align)
-            # Ensure uniqueness if a feature like ERMS/FSRM ever splits a scalar slot
+            # Only distinguish a vendor or REP feature if it changes the table.
+            bname = bundle_name_of(bits)
             if any(b['name'] == bname for b in bundles):
-                suffix = '_'.join(sorted(x.lower() for x in bits - {'SSE42', 'AVX2', 'AVX512', 'ZMM', 'AMD', 'JCC'})) or str(len(bundles))
-                bname = bname + '_' + suffix
+                suffix = [x.lower() for x in ('AMD', 'ERMS', 'FSRM', 'FSRS') if x in bits]
+                bname += '_' + ('_'.join(suffix) or str(len(bundles)))
             needs = set()
             for fn in fns:
                 needs |= set(UNITS[src.unit[fn]])
@@ -710,7 +707,6 @@ def extract_bundles(src, model):
                 'table': dict(zip(src.slots, fns)),
                 'params': dict(zip(src.params, params)),
                 'jcc': jcc,
-                'amd': amd_align,
             })
         bit_to_bundle[bits] = by_key[key]
 

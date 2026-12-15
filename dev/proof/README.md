@@ -1,47 +1,61 @@
-# Dual-layer SMT Proofs (SSA IR + Linked x86-64 Machine Code)
+# SMT verification of the SSA IR and linked x86-64 code
 
-Verification operates at two complementary levels:
-
-1. **Compiler SSA IR (`dev/opt/prove.py`, `./build prove_ir`)**:
-   - Proves symbolic-offset 4096B page-boundary safety (`QF_ABV`), pre-opt vs post-opt SSA translation validation (including `load -> loada` known-bits alignment promotion), and `@spec(...)` equivalence across `sse2`, `avx2`, `evex`, `evex512`.
-2. **Linked x86-64 ELF Machine Code (`dev/proof/`, `./build prove_asm`)**:
-   - Links `libstr.a` into `.build/proof/libstr.elf` and symbolically executes the actual decoded x86-64 machine code (`dev/x86.py`), verifying SysV ABI preservation, hardware alignment & page safety, `str_table` size-class dispatch contracts, and unbounded loop induction (`--induct`), plus native CPU oracle cross-checking (`replay.py`).
-
+```sh
+./build -j8 prove            # both layers and hardware replay
+./build -j8 prove_ir         # compiler proofs
+./build proof_check_targets  # check symbols and contract dependencies
+./build -j8 prove_asm        # machine-code smoke suite and replay
+./build -j8 proof_mempcpy    # a single extended graph with all its dependencies
+./build -j8 proof            # all extended graphs, potentially very slow
+python3 dev/proof/report.py --summary
 ```
-./build -j8 prove                                      # both layers: prove_ir + fast parallel x86-64 machine-code proofs
-./build -j8 prove_ir                                   # Layer 1 only: 142 SSA IR / @spec / page-safety theorems
-./build -j8 prove_asm                                  # Layer 2 only: linked ELF machine-code inductive proofs + replay
-python3 dev/strcc.py . -I .build/configs.sk --prove    # run IR prover directly (--solver auto|bitwuzla|z3|builtin)
+
+`prove_ir` runs the compiler's page-boundary checks, validates transformations
+including the promotion of aligned loads, and checks `@spec` equivalence.
+The current package has 142 checks across SSE2, AVX2, EVEX and EVEX512.
+Install Bitwuzla or Z3 for these checks. To choose the solver explicitly,
+use `python3 dev/strcc.py . -I .build/configs.sk --prove --solver z3`.
+
+`prove_asm` links the release archive with `ld.lld`. It runs the 23 cases in
+`targets.SMOKE`, checks the SMT rewrites against Z3 and compares the emulator
+with the native oracle. Use a host that can execute the selected kernels,
+including AVX-512, with the lab toolchain and sysroot. The machine-code
+prover needs Z3 and can also use Bitwuzla. The smoke cases include bounded
+checks, individual alignments and unbounded proofs by induction. See
+`targets.py` for the precise scope of each case.
+
+`proof_check_targets` verifies the symbols, bundle pointers and contract
+dependencies against `.build/proof/libstr.elf` before the extended proofs
+run. It does not invoke a solver. The extended graph has 164
+function/configuration pairs and 12 derived wrappers. It uses representative
+loops for the size-class arrays. Bundles sharing the exact same ELF symbol,
+specification, bounds and callees reuse one solver result.
+Calls through the runtime-selected arrays
+rely on their contracts. This suite does not prove every possible kernel
+in those arrays. `memmem` and `strstr` also remain outside the proof set.
+
+Choose an individual target with `./build proof_SPEC_CONFIG` or
+`./build proof_WRAPPER`. For example, `proof_mempcpy` depends on the
+`memcpy` proof in every bundle. `node.py` reads each wrapper's jumps through
+`str_table`, decodes the implementations from `str_bundles`, and checks their
+proof results. Split cases must cover every class exactly once.
+`report.py` reads the outputs materialized in `.build/proof/`. An intermediate
+result kept only in the build cache will be absent from that report.
+
+The extended targets accept `STR_PROOF_WORKERS`, `STR_PROOF_TIMEOUT`,
+`STR_PROOF_MEMORY` and `STR_PROOF_NODE_TIMEOUT`. Progress goes to
+`~/proof-status/`. For a standalone proof, replay or distributed run, build
+`proof_elf` and `proof_oracle` first. The distributed runner packages the
+ELF, Python sources and solver binaries for its workers. Use portable static
+solver executables for remote hosts.
+
+```sh
 python3 dev/proof/prove.py --elf .build/proof/libstr.elf \
-    --func sse42_avx2_erms.memchr_avx2 --spec memchr --induct --align 0,19
-python3 dev/proof/run.py --func sse42_avx2_erms.memchr_avx2 --spec memchr --induct
-python3 dev/proof/replay.py --func sse42_avx2_erms.strspn_avx2 --spec strspn --n 500
-python3 dev/proof/check_smt.py --n 300
+    --func avx2.memchr_avx2 --spec memchr --induct --classes 64 --align 0,19
+python3 dev/proof/replay.py --func avx2.strspn_sse42 --spec strspn --n 500
+python3 dev/proof/run.py --hosts local --z3 "$(command -v z3)" \
+    --func evex512.memcpy_evex512 --spec memcpy --induct --one-only
 ```
-
-`./build proof` is the chain (dev/proof/targets.py): a node per configuration's
-copy of each function by its spec, `<spec>_<config>` (strspn_sse2), and per
-class where the function is proved in classes, `<spec>_<config>_<k>`; a copy
-whose code is another's (by run.py's fingerprint, checked when it runs)
-takes that one's proof; strcat's node depends on the proofs of the strlen,
-strcpy and strcpy_long its contracts stand for, every public function's on
-its kernel's (str_table's: strlen_tail, memchr_large, fill_large,
-copy_large, memcmp_large, strcmp_tail, strcpy_long), strspn's and strcspn's in the avx2 family on truffle_scan32's
-(and strlen's), truffle_scan32's on truffle_scan's, and each checks every
-callee is one of them. Each node is
-dev/proof/node.py; its output, under
-`.build/proof/`, the proof's RESULT line. Under `--dist` the proof nodes run
-on the hosts only (the runner's `remote` nodes: with no host connected they
-wait, so a host given as `root@labN.mesh`), z3 and bitwuzla sent there
-as the proof_solvers node's outputs; -Dproof_workers, -Dproof_timeout,
--Dproof_memory are prove.py's --workers, PROVE_TIMEOUT and PROVE_MEMORY,
--Dproof_node_timeout the seconds a node may take before it fails. A host's
-`:N` is how many proofs it runs at once, each of them -Dproof_workers + 1
-solvers busy: lab1's 88 cores with 4 workers, `root@lab1.mesh:17`. The
-longest proofs start first (targets.priority). Each running proof writes a
-line a minute to ~/proof-status/<func>-<spec>-<classes>-<align>.txt on its host
-(PROVE_STATUS); dev/proof/report.py lists what .build/proof/ holds proved
-and what not yet.
 
 ## How
 
@@ -244,7 +258,7 @@ the query's structure (ids aside, the conditions in any order, the
 assumptions among them): a proof cut off by a lost connection, or run again
 after a change to the prover that leaves its queries as they were, asks
 only what was not asked (truffle_scan again: 146 s to 0.3). `./build`'s
-nodes keep them in ~/proof-cache on the host; -Dproof_cache=0 asks every
+nodes keep them in ~/proof-cache on the host; STR_PROOF_CACHE=0 asks every
 query, for the last word on a chain.
 
 PROVE_STATUS=dir has a proof write a line a minute to
@@ -331,12 +345,10 @@ store to the stack and every push below the return address (the caller's
 frame is not the function's to write: a frame that reached it was
 refuted there).
 
-derived.c's functions (targets.DERIVED: one copy for every configuration)
-call the entry points, so the table. A call is taken by its slot's
+The wrappers in `derived.sk` call the entry points through the table. A call is taken by its slot's
 contract, the slot's spec, which every configuration's implementation there
 is proved by: node.py checks that the entry is the jump through its slot and
-that each configuration's table (str_configs, read from the ELF) holds a
-proved one there (before the constructor runs the table is the plain sse2
+that each bundle in `str_bundles` points to a proved implementation (before the constructor runs the table is the plain sse2
 functions, which no proof covers). The answer is a fresh term with what the
 spec says of it instanced at the objects' stops: strlen's a NUL at or
 before any NUL of its string, memchr's at or before the bounded object's

@@ -2384,7 +2384,9 @@ SPECS = {'strlen': Strlen, 'strlen_tail': StrlenTail, 'memchr': Memchr, 'memchr_
 
 def has_bmi(func):
     cfg = func.partition('.')[0] if '.' in func else ''
-    return ('avx2' in cfg or 'avx512' in cfg or func.endswith(('_avx2', '_avx2_jcc', '_evex', '_evex_jcc', '_evex512', '_evex512_jcc')))
+    # EVEX bundles pass the same AVX2 + BMI gate even for entries named *_sse42.
+    return ('avx2' in cfg or 'avx512' in cfg or cfg.startswith('evex')
+            or func.removesuffix('_jcc').endswith(('_avx2', '_evex', '_evex512')))
 
 
 def contract_stops(spec, img, entry):
@@ -2408,6 +2410,7 @@ def moved_by(v, d, step, k):
 
 def result(args, a, what, paths, obligations, queries, seconds, detail):
     print('RESULT ' + json.dumps({'func': args.func, 'spec': args.spec, 'max': 'induct' if args.induct else args.max, 'classes': args.classes,
+                                  'class_lo': args.class_lo, 'class_hi': args.class_hi,
                                   'align': a, 'prefix': getattr(args, 'prefix', '') or '', 'setmax': getattr(args, 'setmax', SETMAX), 'result': what,
                                   'paths': paths, 'obligations': obligations, 'queries': queries, 'seconds': round(seconds, 1),
                                   'detail': detail}), flush=True)
@@ -3444,8 +3447,13 @@ def main():
     mach = X.Machine(img, bmi=has_bmi(args.func))
     mach.targets = X.branch_targets(img) if args.induct else set()
     entry = img.symbols[args.func]
-    align = args.classes or align_of(img, entry)
+    align = align_of(img, entry) if args.classes is None else args.classes
+    if align < 1 or align & (align - 1):
+        ap.error('--classes must be a positive power of two')
+    args.classes = align
     classes = range(align) if args.align == 'all' else [int(x) for x in args.align.split(',')]
+    if any(a < 0 or a >= align for a in classes):
+        ap.error(f'--align must be between 0 and {align - 1} for {align} classes')
     log = open(args.log, 'w') if args.log else None
     t0 = time.time()
     total = [0, 0, 0]

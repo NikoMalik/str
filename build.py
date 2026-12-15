@@ -121,7 +121,8 @@ lab_preload = command(
     deps=[configs, libstr, lab_sysroot],
     inputs=[
         *SOURCES, "$(B)/configs.sk", "$(B)/libstr.a", "$(B)/lab/sysroot",
-        "$(S)/dev/lab/preload.c", "$(S)/dev/lab/str_abi.h", "$(S)/dev/lab/real_bench.py", "$(S)/dev/lab/lab.py",
+        "$(S)/dev/lab/preload.c", "$(S)/dev/lab/choose.c", "$(S)/dev/lab/stubs.c", "$(S)/dev/lab/str_abi.h",
+        "$(S)/dev/lab/real_bench.py", "$(S)/dev/lab/lab.py",
     ],
     outputs=["$(B)/lab/libstr.so", "$(B)/lab/libstr_direct.so"],
     cmd=[
@@ -233,7 +234,18 @@ proof_oracle = command(
 PROOF_INPUTS = [
     "$(S)/dev/proof/prove.py", "$(S)/dev/proof/machine.py", "$(S)/dev/proof/smt.py",
     "$(S)/dev/proof/targets.py", "$(S)/dev/x86.py", "$(S)/dev/elf.py", *SK_SOURCES,
+    *[f"$(S)/dev/opt/{name}.py" for name in ("__init__", "lang", "ctype", "ast", "builtins", "source")],
 ]
+
+proof_check_targets = command(
+    name="proof_check_targets",
+    deps=[proof_elf],
+    inputs=["$(B)/proof/libstr.elf", "$(S)/dev/proof/check_targets.py", "$(S)/dev/proof/node.py", *PROOF_INPUTS],
+    outputs=["$(B)/proof/targets.txt"],
+    cmd=["sh", "-c", 'python3 "$0" "$1" > "$2"', "$(S)/dev/proof/check_targets.py", "$(B)/proof/libstr.elf", "$(B)/proof/targets.txt"],
+    descr="CK",
+    color="light-green",
+)
 
 proof_check_smt = command(
     name="proof_check_smt",
@@ -251,9 +263,9 @@ proof_replay = command(
     outputs=["$(B)/proof/replay.txt"],
     cmd=[
         "sh", "-c",
-        'python3 "$0" --elf "$1" --oracle "$2" --func avx2.strlen_avx2,evex512_amd.strlen_evex512 --spec strlen --n 200 > "$3" && '
-        'python3 "$0" --elf "$1" --oracle "$2" --func evex512_amd.memset_evex512 --spec memset --n 200 >> "$3" && '
-        'python3 "$0" --elf "$1" --oracle "$2" --func base.strspn_sse2,avx2.strspn_sse42,evex512_amd.strspn_sse42 --spec strspn --n 200 >> "$3"',
+        'python3 "$0" --elf "$1" --oracle "$2" --func avx2.strlen_avx2,evex512.strlen_evex512 --spec strlen --n 200 > "$3" && '
+        'python3 "$0" --elf "$1" --oracle "$2" --func evex512.memset_evex512 --spec memset --n 200 >> "$3" && '
+        'python3 "$0" --elf "$1" --oracle "$2" --func base.strspn_sse2,avx2.strspn_sse42,evex512.strspn_sse42 --spec strspn --n 200 >> "$3"',
         "$(S)/dev/proof/replay.py", "$(B)/proof/libstr.elf", "$(B)/proof/oracle", "$(B)/proof/replay.txt",
     ],
     descr="PR",
@@ -277,5 +289,66 @@ prove_asm_nodes = [
     for pname, pfunc, pspec, pextra in proof_targets.SMOKE
 ]
 
-group("prove_asm", proof_elf, proof_oracle, proof_check_smt, proof_replay, *prove_asm_nodes)
-group("prove", prove_ir, proof_elf, proof_oracle, proof_check_smt, proof_replay, *prove_asm_nodes)
+asm_checks = [proof_elf, proof_oracle, proof_check_targets, proof_check_smt, proof_replay, *prove_asm_nodes]
+group("prove_asm", *asm_checks)
+group("prove", prove_ir, *asm_checks)
+
+
+# The extended graph is opt-in. A caller only runs after the named contracts
+# have been proved, including all bundle copies for a derived wrapper.
+def proof_node(name, args, deps):
+    out = f"$(B)/proof/{name}.txt"
+    return command(
+        name="proof_" + name,
+        deps=[proof_elf, proof_check_targets, *deps],
+        inputs=["$(B)/proof/libstr.elf", "$(S)/dev/proof/node.py", "$(S)/dev/proof/run.py",
+                *PROOF_INPUTS, *[d.outputs[0] for d in deps]],
+        outputs=[out],
+        cmd=["python3", "$(S)/dev/proof/node.py", "--elf", "$(B)/proof/libstr.elf", "--out", out, *args],
+        descr="PR",
+        color="light-magenta",
+    )
+
+
+shared_proofs = {}
+
+
+def prove_cases(name, spec, func, callees, split=None, setmax=None):
+    args = ["--spec", spec, "--func", func]
+    if setmax:
+        args += ["--setmax", str(setmax)]
+    contract = ["--callee", *[d.outputs[0] for d in callees]] if callees else []
+    if not split:
+        # Several bundles point at exactly the same kernel in this ELF. Keep
+        # one result per bundle but run each distinct proof command only once.
+        key = (*args, *contract)
+        if key not in shared_proofs:
+            shared_proofs[key] = proof_node(name, key, callees)
+            return shared_proofs[key]
+        original = shared_proofs[key]
+        out = f"$(B)/proof/{name}.txt"
+        return command(
+            name="proof_" + name,
+            deps=[original],
+            inputs=[original.outputs[0]],
+            outputs=[out],
+            cmd=["cp", original.outputs[0], out],
+            descr="CP",
+            color="cyan",
+        )
+    parts = [proof_node(f"{name}_{i}", [*args, "--classes", str(split), "--align", str(i), *contract], callees)
+             for i in range(split)]
+    return proof_node(name, [*args, "--of", *[p.outputs[0] for p in parts]], parts)
+
+
+extended = {}
+for spec in proof_targets.order():
+    for config in proof_targets.configs(spec):
+        key = (spec, config)
+        callees = [extended[d, config] for d in proof_targets.deps(spec, config)]
+        extended[key] = prove_cases(proof_targets.name(*key), spec, proof_targets.FUNCS[spec][config], callees,
+                                    proof_targets.SPLIT.get(key), proof_targets.SETMAX.get(key))
+for spec, func in proof_targets.DERIVED.items():
+    callees = [extended[d, c] for d in proof_targets.DERIVED_DEPS[spec] for c in proof_targets.configs(d)]
+    extended[spec, "all"] = prove_cases(spec, spec, func, callees, proof_targets.DERIVED_CASES.get(spec))
+group("proof", *extended.values())

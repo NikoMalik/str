@@ -1,45 +1,63 @@
 #!/usr/bin/env python3
+"""List the smoke and extended machine-code proofs materialized by ./build."""
 import argparse
 import json
-import sys
 from pathlib import Path
 
+if __package__:
+    from . import targets
+else:
+    import targets
+
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-import targets
 
 
-def result_of(path):
-    if not path.exists():
-        return None
-    for line in path.read_text().splitlines():
-        if line.startswith('RESULT '):
-            return json.loads(line[7:])
-    return None
+def results(path):
+    if not path.is_file():
+        return []
+    return [json.loads(line[7:]) for line in path.read_text().splitlines() if line.startswith('RESULT ')]
+
+
+def extended():
+    for spec, funcs in targets.FUNCS.items():
+        for config, func in funcs.items():
+            yield targets.name(spec, config), func, spec, targets.SPLIT.get((spec, config), 1)
+    for spec, func in targets.DERIVED.items():
+        yield spec, func, spec, targets.DERIVED_CASES.get(spec, 1)
+
+
+def report(title, out, cases, summary):
+    done, missing = [], []
+    for name, func, spec, classes in cases:
+        rows = results(out / (name + '.txt'))
+        ok = rows and all((r['func'], r['spec'], r['result']) == (func, spec, 'proved') for r in rows)
+        if classes is not None:
+            ok = ok and len(rows) == 1 and rows[0].get('classes') == classes and rows[0].get('max') == 'induct'
+        if ok:
+            paths = sum(r['paths'] for r in rows)
+            seconds = sum(r['seconds'] for r in rows)
+            done.append(f'{name:26} {func:35} {paths:6} paths {seconds:9.1f} s')
+        else:
+            missing.append(f'{name:26} {func}')
+    print(f'{title} proved {len(done)} of {len(done) + len(missing)}')
+    if not summary:
+        for line in done:
+            print('  ' + line)
+        if missing:
+            print(f'Missing or out of date ({len(missing)})')
+            for line in missing:
+                print('  ' + line)
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--build', default=str(HERE.parent.parent / '.build'))
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--build', type=Path, default=HERE.parent.parent / '.build')
+    ap.add_argument('--summary', action='store_true')
     args = ap.parse_args()
-    out = Path(args.build) / 'proof'
-    done, missing = [], []
-    for spec in targets.FUNCS:
-        for config in targets.configs(spec):
-            name = targets.name(spec, config)
-            r = result_of(out / (name + '.txt'))
-            if r and r.get('result') == 'proved':
-                how = ('as %s' % r['same_as']) if r.get('same_as') else ('%d classes' % r['classes']) if (r.get('classes') or 1) > 1 else 'one class'
-                done.append('%-22s %-28s %-24s %6s paths %9.0f s' % (name, targets.FUNCS[spec][config], how, r.get('paths', ''),
-                                                                         r.get('seconds', 0)))
-            else:
-                split = targets.SPLIT.get((spec, config))
-                missing.append('%-22s %-28s %s' % (name, targets.FUNCS[spec][config], '%d classes' % split if split else 'one class'))
-    print('proved (%d of %d):' % (len(done), len(done) + len(missing)))
-    print('\n'.join('  ' + x for x in done))
-    if missing:
-        print('not proved (%d):' % len(missing))
-        print('\n'.join('  ' + x for x in missing))
+    out = args.build / 'proof'
+    smoke = ((name, func, spec, None) for name, func, spec, _ in targets.SMOKE)
+    report('Smoke', out / 'asm', smoke, args.summary)
+    report('Extended', out, extended(), args.summary)
 
 
 if __name__ == '__main__':

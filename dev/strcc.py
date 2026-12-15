@@ -19,8 +19,10 @@ def main():
                     help='extra module search directory or .sk file')
     ap.add_argument('--isa', default=None, choices=['sse2', 'sse42', 'avx2', 'evex', 'evex512'])
     ap.add_argument('--abi', default='sysv', choices=['sysv', 'wasm2o'], help="the library's calling convention (dev/opt/mir.py)")
-    ap.add_argument('--phase', type=int, choices=range(0, 64, 16), metavar='0|16|32|48',
-                    help="every function's entry at this offset in its 64-byte line, not dev/phases.json's (strbench's variants)")
+    layout = ap.add_mutually_exclusive_group()
+    layout.add_argument('--phase', type=int, choices=range(0, 64, 16), metavar='0|16|32|48',
+                        help="place every function's entry at this offset in its 64-byte line")
+    layout.add_argument('--profiles', type=Path, help='use this file instead of dev/profiles.json')
     ap.add_argument('--variants', type=Path, default=None, help='JSON file mapping func names to extra compiler-profile variants for tuning')
     ap.add_argument('--dump', choices=['ir', 'mir', 'asm'])
     ap.add_argument('--function')
@@ -49,9 +51,13 @@ def main():
         if args.output is None:
             ap.error('a library build needs -o ARCHIVE')
         from opt.library import AllAt, compile_library
+        from opt.profile import load_profiles
         import json
         variants = json.loads(args.variants.read_text()) if args.variants else None
-        result = compile_library(args.source, args.output, args.out, defines, phases=None if args.phase is None else AllAt(args.phase), abi=args.abi, variants=variants, includes=args.includes)
+        if args.profiles is not None and not args.profiles.is_file():
+            ap.error('missing profile file %s' % args.profiles)
+        phases = load_profiles(args.source, args.profiles) if args.phase is None else AllAt(args.phase)
+        result = compile_library(args.source, args.output, args.out, defines, phases=phases, abi=args.abi, variants=variants, includes=args.includes)
         print('%s: %d objects' % (result['archive'], len(result['objects'])))
         return
     from opt import mir

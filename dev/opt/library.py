@@ -2,7 +2,7 @@ import json
 import struct
 from pathlib import Path
 
-from . import mir
+from . import asm, mir
 from .codegen import compile_function, prepare_function, finish_function
 from .cvp import SIGNED, bound, learn_cond
 from .elfout import write_archive, write_object
@@ -191,10 +191,12 @@ def profile_of(profiles, name, configs, jcc):
     return next(iter(seen.values())) if len(seen) == 1 else normalize_profile(None)
 
 
-def resolve_phase(prof, amd=False):
+def resolve_phase(prof, bundle=''):
     if prof['phase'] == 'auto':
         prof = dict(prof)
-        prof['phase'] = 'auto64' if amd else 'auto32'
+        # Shared AVX2 and EVEX512 entries retain the wider AMD phase search.
+        wide = bundle in ('avx2', 'evex512') or 'amd' in bundle.split('_')
+        prof['phase'] = 'auto64' if wide else 'auto32'
     return prof
 
 
@@ -355,8 +357,7 @@ def build_library(source, archive, out, defines, phases, abi, variants=None, inc
             copy = copy_function(fn, '%s.%s' % (config.name, name), {**rename, **local})
             if devirt:
                 devirtualize_table(copy, config, table_fields)
-            is_amd = 'amd' in config.name.split('_')
-            prof = resolve_phase(profiles.get('%s.%s' % (config.name, unpadded(name))), amd=is_amd)
+            prof = resolve_phase(profiles.get('%s.%s' % (config.name, unpadded(name))), config.name)
             item = (unit, isa_of[unit], copy, prof, jcc, group if entry else None)
             (hot if entry else cold).append(item)
         report.append('%s: %d entries, %d of them padded for the JCC erratum, %d functions of theirs' % (
@@ -434,9 +435,10 @@ def build_library(source, archive, out, defines, phases, abi, variants=None, inc
     functions = [f for f in functions if (f[0], f[2].name) in reached]
     for unit, _ in units:
         report.append('%s: %d functions' % (unit, sum(1 for f in functions if f[0] == unit)))
-    data, exported, groups = build_object(modules, functions, api_names(modules), abi, variants=variants)
+    data, exported, groups, lint = build_object(modules, functions, api_names(modules), abi, variants=variants)
     for g, (start, size, pages) in groups.items():
         report.append('%s: %d bytes at %#x, %d pages' % (g, size, start, pages))
+    report.append(lint)
     name = 'libstr.o'
     (out / name).write_bytes(data)
     write_archive(archive, [(name, data, exported)])
@@ -460,6 +462,40 @@ def api_names(modules):
     return out
 
 
+def verify_codegen(compiled_placed):
+    """Hard compile-time machine-code safety lints on every emitted function:
+      1. Zero %zmm instructions outside evex512.
+      2. Zero vzeroupper in sse2/sse42/evex/evex512 (EVEX stays in ymm16..31 / zmm16..31).
+      3. Zero VEX/EVEX encodings in sse2/sse42; zero EVEX encodings in avx2.
+      4. Zero uncovered Intel JCC erratum 32B-boundary crossings in jcc-padded functions.
+    """
+    import x86
+    checked = 0
+    for unit, isa, fn, jcc, start, code in compiled_placed:
+        checked += 1
+        insns = x86.decode(code, start)
+        for i, ins in enumerate(insns):
+            mn = ins['mnemonic']
+            enc = ins['encoding']
+            gas = ins['gas']
+            if isa != 'evex512' and '%zmm' in gas:
+                raise ValueError('codegen lint: %s (%s) uses %%zmm at %#x: %s' % (fn.name, isa, ins['offset'], gas))
+            if isa in ('sse2', 'sse42', 'evex', 'evex512') and mn == 'vzeroupper':
+                raise ValueError('codegen lint: %s (%s) emits vzeroupper at %#x' % (fn.name, isa, ins['offset']))
+            if isa in ('sse2', 'sse42') and enc in ('VEX', 'EVEX'):
+                raise ValueError('codegen lint: %s (%s) uses %s encoding at %#x: %s' % (fn.name, isa, enc, ins['offset'], gas))
+            if isa == 'avx2' and enc == 'EVEX':
+                raise ValueError('codegen lint: %s (%s) uses EVEX encoding at %#x: %s' % (fn.name, isa, ins['offset'], gas))
+            if jcc and ins['flow'] in ('ConditionalBranch', 'UnconditionalBranch', 'Call', 'IndirectCall', 'Return', 'IndirectBranch'):
+                lo, end = ins['offset'], ins['offset'] + ins['len']
+                if ins['flow'] == 'ConditionalBranch' and i and insns[i - 1]['mnemonic'] in asm.FUSIBLE:
+                    lo = insns[i - 1]['offset']
+                # Ending exactly on the boundary also triggers the erratum.
+                if lo // 32 != end // 32:
+                    raise ValueError('codegen lint: %s has JCC 32B crossing at %#x..%#x (%s)' % (fn.name, lo, end, gas))
+    return 'lint: OK (%d functions: 0 zmm leaks, 0 evex vzeroupper, 0 illegal encodings, 0 jcc crossings)' % checked
+
+
 def build_object(modules, functions, api, abi='sysv', variants=None):
     obj = Object()
     for unit, m in modules.items():
@@ -479,18 +515,18 @@ def build_object(modules, functions, api, abi='sysv', variants=None):
     regions = []
     prepared = [(unit, isa, fn, prof, jcc, group, prepare_function(fn, isa, profile=prof)) for unit, isa, fn, prof, jcc, group in functions]
     clean_tails = {fn.name for _, _, fn, _, _, _, mf in prepared if always_cleans_ymm(mf)}
-    compiled = [(unit, isa, fn, group, *finish_function(mf, jcc_align=jcc, clean_tails=clean_tails, profile=prof))
+    compiled = [(unit, isa, fn, group, jcc, *finish_function(mf, jcc_align=jcc, clean_tails=clean_tails, profile=prof))
                 for unit, isa, fn, prof, jcc, group, mf in prepared]
     if variants:
         extra = []
-        for (unit, isa, fn, prof, jcc, group, _), (_, _, _, _, _, base_code, base_relocs) in zip(prepared, compiled):
+        for (unit, isa, fn, prof, jcc, group, _), (_, _, _, _, _, _, base_code, base_relocs) in zip(prepared, compiled):
             vlist = variants.get(fn.name)
             if not vlist:
                 continue
             seen = {(base_code, tuple(base_relocs))}
             for v in vlist:
                 vname = '%s__v__%s' % (fn.name, v['name'])
-                vprof = resolve_phase(normalize_profile(v), amd='amd' in fn.name.partition('.')[0].split('_'))
+                vprof = resolve_phase(normalize_profile(v), fn.name.partition('.')[0])
                 vfn = copy_function(fn, vname, {})
                 vmf = prepare_function(vfn, isa, profile=vprof)
                 vmf, vcode, vrelocs = finish_function(vmf, jcc_align=jcc, clean_tails=clean_tails, profile=vprof)
@@ -498,14 +534,15 @@ def build_object(modules, functions, api, abi='sysv', variants=None):
                 if key in seen:
                     continue
                 seen.add(key)
-                extra.append((unit, isa, vfn, None, vmf, vcode, vrelocs))
+                extra.append((unit, isa, vfn, None, jcc, vmf, vcode, vrelocs))
         compiled.extend(extra)
     sizes = {}
-    for _, _, _, group, _, code, _ in compiled:
+    for _, _, _, group, _, _, code, _ in compiled:
         if group is not None:
             sizes[group] = sizes.get(group, 0) + (len(code) + 63) // 64 * 64
     groups, current = {}, None
-    for unit, isa, fn, group, mf, code, relocs in compiled:
+    compiled_placed = []
+    for unit, isa, fn, group, jcc, mf, code, relocs in compiled:
         start = -len(text) % 64 + len(text)
         if group is not None and group != current:
             pages = lambda at: (at + sizes[group] - 1) // 4096 - at // 4096 + 1
@@ -519,6 +556,7 @@ def build_object(modules, functions, api, abi='sysv', variants=None):
             g[1] = len(text) - g[0]
             g[2] = (len(text) - 1) // 4096 - g[0] // 4096 + 1
         entry = start + mf.entry_offset
+        compiled_placed.append((unit, isa, fn, jcc, start, code))
         if (unit, fn.name) in placed:
             raise ValueError('%s: %s twice' % (unit, fn.name))
         placed[(unit, fn.name)] = entry
@@ -582,7 +620,8 @@ def build_object(modules, functions, api, abi='sysv', variants=None):
                    + [x for x in func_symbols if x.bind == 'STB_LOCAL'] + data_globals + [x for x in func_symbols if x.bind != 'STB_LOCAL'])
     if abi == 'wasm2o':
         for_wasm2o(obj, regions)
-    return (*write_object(obj), {g: tuple(v) for g, v in groups.items()})
+    lint = verify_codegen(compiled_placed)
+    return (*write_object(obj), {g: tuple(v) for g, v in groups.items()}, lint)
 
 
 def for_wasm2o(obj, regions):

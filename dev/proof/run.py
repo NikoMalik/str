@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -14,7 +15,12 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
-FILES = ['dev/x86.py', 'dev/elf.py', 'dev/proof/smt.py', 'dev/proof/machine.py', 'dev/proof/prove.py', 'dev/proof/worker.py']
+FILES = [
+    'dev/x86.py', 'dev/elf.py', 'dev/proof/smt.py', 'dev/proof/machine.py', 'dev/proof/prove.py', 'dev/proof/worker.py',
+    # table_contract reads the actual str_table offsets from the DSL.
+    'common.sk', 'dev/opt/__init__.py', 'dev/opt/lang.py', 'dev/opt/ast.py', 'dev/opt/builtins.py',
+    'dev/opt/ctype.py', 'dev/opt/source.py',
+]
 
 
 def ssh(host, cmd, **kw):
@@ -88,6 +94,8 @@ def main():
     ap.add_argument('--classes', type=int, help='the classes to split into, not align_of\'s (16: a shuffle by s & 15 fixed in each)')
     ap.add_argument('--job-memory', type=float, default=7, help='GB a job is given: the jobs a host runs at once (PROVE_MEMORY its solvers\' limit)')
     args = ap.parse_args()
+    if args.classes is not None and (args.classes < 1 or args.classes & (args.classes - 1)):
+        ap.error('--classes must be a positive power of two')
     sys.path.insert(0, str(HERE))
     sys.path.insert(0, str(HERE.parent))
     import machine
@@ -97,8 +105,10 @@ def main():
     mode = ['--induct'] if args.induct else ['--max', str(args.max)]
     def job(spec, f, a, classes=None, timeout=None):
         setmax = targets.SETMAX.get((spec, f.split('.')[0]))
+        lo = targets.KERNEL_LO.get(f.removeprefix('jcc.'))
         return (['--job-timeout', str(timeout)] if timeout else []) + ['--elf', 'libstr.elf', '--func', f, '--spec', spec, *mode] + \
-            (['--classes', str(classes)] if classes else []) + ['--align', str(a)] + (['--setmax', str(setmax)] if setmax else [])
+            (['--classes', str(classes)] if classes else []) + ['--align', str(a)] + (['--setmax', str(setmax)] if setmax else []) + \
+            (['--class-lo', str(lo)] if lo is not None else [])
 
     jobs, same, rep, split = [], {}, {}, {}
     for item in args.func.split(','):
@@ -114,7 +124,7 @@ def main():
             jobs += [job(spec, f, a, classes=k) for a in args.align.split(',')]
             continue
         classes = [job(spec, f, a, classes=k) for a in range(k)]
-        if args.no_one:
+        if args.no_one or k == 1:
             jobs += classes
         elif args.one_only:
             jobs.append(job(spec, f, 0, classes=1, timeout=args.one_timeout))
@@ -147,15 +157,16 @@ def main():
         if not threads[h]:
             return
         if h == 'local':
-            env = dict(os.environ, PATH=str(Path(args.z3).parent) + ':' + os.environ['PATH'])
+            env = dict(os.environ, PROVE_Z3=str(Path(args.z3).absolute()))
             if args.bitwuzla:
-                env['PROVE_BITWUZLA'] = args.bitwuzla
+                env['PROVE_BITWUZLA'] = str(Path(args.bitwuzla).absolute())
             cmd = [sys.executable, str(HERE / 'worker.py'), '--jobs', str(threads[h]), '--stream', '--timeout', str(args.job_timeout)]
             p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env,
                                  cwd=str(Path(args.elf).parent))
         else:
             d = '$HOME/proof/%s' % digest[:16]
-            env = ' '.join('%s=%s' % (k, v) for k, v in os.environ.items() if k.startswith('PROVE_') and k != 'PROVE_BITWUZLA')
+            env = ' '.join('%s=%s' % (k, shlex.quote(v)) for k, v in os.environ.items()
+                           if k.startswith('PROVE_') and k not in ('PROVE_Z3', 'PROVE_BITWUZLA'))
             cmd = ['ssh', '-o', 'LogLevel=ERROR', 'root@%s.mesh' % h, 'cd %s && %s PATH=%s/bin:$PATH python3 dev/proof/worker.py --jobs %d --stream --timeout %d' % (d, env, d, threads[h], args.job_timeout)]
             p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         for line in p.stdout:
@@ -212,8 +223,9 @@ def main():
     for k in sorted(set(want) - set(proved)):
         print('not proved: %s %s (%d of %d classes)' % (k[0], k[1], len(done.get(k, ())), len(want[k])), flush=True)
     bad = [r for r in results if r['result'] != 'proved']
+    single = {(r['func'], r['spec']) for r in results + list(tries.values()) if r['result'] == 'proved' and r['classes'] == 1}
     print('%d of %d functions proved (%d in one class); %d jobs failed or broke; %.0f s wall, %.0f s of proving' % (
-        len(proved), len(want), sum(1 for k in proved if tries.get(k, {}).get('result') == 'proved'), len(bad), time.time() - t0,
+        len(proved), len(want), len(single), len(bad), time.time() - t0,
         sum(r.get('seconds', 0) for r in results + list(tries.values()))))
     sys.exit(0 if len(proved) == len(want) else 1)
 

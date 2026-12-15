@@ -1,154 +1,60 @@
-CONFIGS = ('base', 'avx2', 'evex_jcc', 'evex512')
+CONFIGS = ('base', 'sse42', 'avx2', 'avx2_jcc', 'evex', 'evex_jcc', 'evex512')
+TRUFFLE = ('avx2', 'avx2_jcc', 'evex', 'evex_jcc', 'evex512')
 
-PREFIX = {
-    'base': 'base',
-    'avx2': 'avx2',
-    'evex_jcc': 'evex_jcc',
-    'evex512': 'evex512_amd',
-}
+
+def entries(slot, sse42='sse2', avx2='avx2', evex='evex512', evex512='evex512'):
+    """Public entries are specialized per bundle, including the padded twins."""
+    tiers = dict(base='sse2', sse42=sse42, avx2=avx2, evex=evex, evex512=evex512)
+    out = {}
+    for config in CONFIGS:
+        arch = config.removesuffix('_jcc')
+        suffix = '_jcc' if config != arch else ''
+        out[config] = f'{config}.{slot}_{tiers[arch]}{suffix}'
+    return out
+
+
+def kernels(name, evex='evex512', evex512='evex512'):
+    """Shared kernels use jcc.* symbols for the padded copies."""
+    tiers = ('sse2', 'sse2', 'avx2', 'avx2', evex, evex, evex512)
+    return {c: ('jcc.' if c.endswith('_jcc') else '') + name + '_' + t for c, t in zip(CONFIGS, tiers)}
+
 
 FUNCS = {
-    'strlen': {
-        'base': 'base.strlen_sse2',
-        'avx2': 'avx2.strlen_avx2',
-        'evex_jcc': 'evex_jcc.strlen_evex512_jcc',
-        'evex512': 'evex512_amd.strlen_evex512',
-    },
-    'memchr': {
-        'base': 'base.memchr_sse2',
-        'avx2': 'avx2.memchr_avx2',
-        'evex_jcc': 'evex_jcc.memchr_evex512_jcc',
-        'evex512': 'evex512_amd.memchr_evex512',
-    },
-    'strnlen': {
-        'base': 'base.strnlen_sse2',
-        'avx2': 'avx2.strnlen_avx2',
-        'evex_jcc': 'evex_jcc.strnlen_evex512_jcc',
-        'evex512': 'evex512_amd.strnlen_evex512',
-    },
-    'memset': {
-        'base': 'base.memset_sse2',
-        'avx2': 'avx2.memset_avx2',
-        'evex_jcc': 'evex_jcc.memset_evex_jcc',
-        'evex512': 'evex512_amd.memset_evex512',
-    },
-    'memcpy': {
-        'base': 'base.memcpy_sse2',
-        'avx2': 'avx2.memcpy_sse2',
-        'evex_jcc': 'evex_jcc.memcpy_evex_jcc',
-        'evex512': 'evex512_amd.memcpy_evex512',
-    },
-    'memmove': {
-        'base': 'base.memmove_sse2',
-        'avx2': 'avx2.memmove_avx2',
-        'evex_jcc': 'evex_jcc.memmove_evex_jcc',
-        'evex512': 'evex512_amd.memmove_evex512',
-    },
-    'memcmp': {
-        'base': 'base.memcmp_sse2',
-        'avx2': 'avx2.memcmp_avx2',
-        'evex_jcc': 'evex_jcc.memcmp_evex512_jcc',
-        'evex512': 'evex512_amd.memcmp_evex512',
-    },
-    'strcmp': {
-        'base': 'base.strcmp_sse2',
-        'avx2': 'avx2.strcmp_avx2',
-        'evex_jcc': 'evex_jcc.strcmp_evex512_jcc',
-        'evex512': 'evex512_amd.strcmp_evex512',
-    },
-    'strcpy': {
-        'base': 'base.strcpy_sse2',
-        'avx2': 'avx2.strcpy_avx2',
-        'evex_jcc': 'evex_jcc.strcpy_evex512_jcc',
-        'evex512': 'evex512_amd.strcpy_evex512',
-    },
-    'strcat': {
-        'base': 'base.strcat_sse2',
-        'avx2': 'avx2.strcat_avx2',
-        'evex_jcc': 'evex_jcc.strcat_evex512_jcc',
-        'evex512': 'evex512_amd.strcat_evex512',
-    },
-    'strspn': {
-        'base': 'base.strspn_sse2',
-        'avx2': 'avx2.strspn_sse42',
-        'evex_jcc': 'evex_jcc.strspn_sse42_jcc',
-        'evex512': 'evex512_amd.strspn_sse42',
-    },
-    'strcspn': {
-        'base': 'base.strcspn_sse2',
-        'avx2': 'avx2.strcspn_avx2',
-        'evex_jcc': 'evex_jcc.strcspn_avx2_jcc',
-        'evex512': 'evex512_amd.strcspn_avx2',
-    },
-    'strlen_tail': {
-        'base': 'strlen_tail_sse2',
-        'avx2': 'strlen_tail_avx2',
-        'evex_jcc': 'jcc.strlen_tail_evex512',
-        'evex512': 'strlen_tail_evex512',
-    },
-    'strnlen_large': {
-        'base': 'strnlen_large_sse2',
-        'avx2': 'strnlen_large_avx2',
-        'evex_jcc': 'jcc.strnlen_large_evex512',
-        'evex512': 'strnlen_large_evex512',
-    },
-    'strcmp_tail': {
-        'base': 'strcmp_tail_sse2',
-        'avx2': 'strcmp_tail_avx2',
-        'evex_jcc': 'jcc.strcmp_tail_evex512',
-        'evex512': 'strcmp_tail_evex512',
-    },
-    'strcpy_long': {
-        'base': 'strcpy_long_sse2',
-        'avx2': 'strcpy_long_avx2',
-        'evex_jcc': 'jcc.strcpy_long_evex512',
-        'evex512': 'strcpy_long_evex512',
-    },
-    'copy_no': {
-        'base': 'copy_no_loop_sse2',
-        'avx2': 'copy_no_loop_avx2',
-        'evex_jcc': 'jcc.copy_no_loop_evex',
-        'evex512': 'copy_no_loop_evex512',
-    },
-    'fill_large': {
-        'base': 'fill_loop_sse2',
-        'avx2': 'fill_loop_avx2',
-        'evex_jcc': 'jcc.fill_loop_evex',
-        'evex512': 'fill_loop_evex512',
-    },
-    'memcmp_large': {
-        'base': 'cmp_loop_sse2',
-        'avx2': 'cmp_loop_avx2',
-        'evex_jcc': 'jcc.cmp_loop_evex',
-        'evex512': 'cmp_loop_evex512',
-    },
-    'memchr_large': {
-        'base': 'chr_loop_sse2',
-        'avx2': 'chr_loop_avx2',
-        'evex_jcc': 'jcc.chr_loop_evex',
-        'evex512': 'chr_loop_evex512',
-    },
+    'strlen': entries('strlen'),
+    'memchr': entries('memchr'),
+    'strnlen': entries('strnlen'),
+    'memset': entries('memset', evex='evex'),
+    'memcpy': entries('memcpy', avx2='sse2', evex='evex'),
+    'memmove': entries('memmove', evex='evex'),
+    'memcmp': entries('memcmp'),
+    'strcmp': entries('strcmp'),
+    'strcpy': entries('strcpy', evex='evex'),
+    'strcat': entries('strcat'),
+    'strspn': entries('strspn', sse42='sse42', avx2='sse42', evex='sse42', evex512='sse42'),
+    'strcspn': entries('strcspn', sse42='sse42', evex='avx2', evex512='avx2'),
+    'strlen_tail': kernels('strlen_tail'),
+    'strnlen_large': kernels('strnlen_large'),
+    'strcmp_tail': kernels('strcmp_tail'),
+    'strcpy_long': kernels('strcpy_long'),
+    # Representative loops. The runtime table also selects other kernels by size.
+    'copy_no': kernels('copy_no_loop', evex='avx2', evex512='avx2'),
+    'fill_large': kernels('fill_loop', evex='evex', evex512='evex'),
+    'memcmp_large': kernels('cmp_loop'),
+    'memchr_large': kernels('chr_loop'),
 }
-FUNCS['strspn_long'] = dict(FUNCS['strspn'])
-FUNCS['strcspn_long'] = dict(FUNCS['strcspn'])
-
-TRUFFLE = ('avx2', 'evex_jcc', 'evex512')
-FUNCS['truffle_scan'] = {
-    'avx2': 'avx2.truffle_scan',
-    'evex_jcc': 'evex_jcc.truffle_scan_jcc',
-    'evex512': 'evex512_amd.truffle_scan',
-}
-FUNCS['truffle_scan32'] = {
-    'avx2': 'avx2.truffle_scan32',
-    'evex_jcc': 'evex_jcc.truffle_scan32_jcc',
-    'evex512': 'evex512_amd.truffle_scan32',
-}
+for spec in ('strspn', 'strcspn'):
+    FUNCS[spec + '_long'] = dict(FUNCS[spec])
+for spec in ('truffle_scan', 'truffle_scan32'):
+    FUNCS[spec] = {c: f'{c}.{spec}' + ('_jcc' if c.endswith('_jcc') else '') for c in TRUFFLE}
 
 SPLIT = {
-    **{(s, c): 16 for s in ('strspn', 'strcspn') for c in TRUFFLE},
+    **{(s, c): 16 for s in ('strspn', 'strcspn') for c in ('sse42', *TRUFFLE)},
 }
 
-SAME = {}
+KERNEL_LO = {
+    'copy_no_loop_sse2': 7,
+    'copy_no_loop_avx2': 8,
+}
 
 SETMAX = {
     (s, 'base'): 1
@@ -184,7 +90,7 @@ SLOT_SPECS = {
 }
 
 DEPS = {
-    'strcat': ('strlen', 'strcpy', 'strcpy_long'),
+    'strcat': ('strlen', 'strlen_tail', 'strcpy', 'strcpy_long'),
     'strcmp': ('strcmp_tail',),
     'strcpy': ('strcpy_long',),
     'truffle_scan32': ('truffle_scan',),
@@ -215,19 +121,19 @@ SLOW = (
 SMOKE = (
     ('strlen_sse2', 'base.strlen_sse2', 'strlen', ('--induct', '--classes', '1')),
     ('strlen_avx2', 'avx2.strlen_avx2', 'strlen', ('--induct', '--classes', '1')),
-    ('strlen_evex512', 'evex512_amd.strlen_evex512', 'strlen', ('--induct', '--classes', '1')),
+    ('strlen_evex512', 'evex512.strlen_evex512', 'strlen', ('--induct', '--classes', '1')),
     ('strlen_tail_avx2', 'strlen_tail_avx2', 'strlen_tail', ('--induct', '--align', '0')),
     ('memcpy_sse2', 'base.memcpy_sse2', 'memcpy', ('--induct', '--classes', '1')),
     ('memcpy_avx2', 'avx2.memcpy_sse2', 'memcpy', ('--induct', '--classes', '1')),
     ('memcpy_evex_jcc', 'evex_jcc.memcpy_evex_jcc', 'memcpy', ('--induct', '--classes', '1')),
-    ('memcpy_evex512', 'evex512_amd.memcpy_evex512', 'memcpy', ('--induct', '--classes', '1')),
+    ('memcpy_evex512', 'evex512.memcpy_evex512', 'memcpy', ('--induct', '--classes', '1')),
     ('memmove_avx2', 'avx2.memmove_avx2', 'memmove', ('--induct', '--classes', '1')),
     ('memset_sse2', 'base.memset_sse2', 'memset', ('--induct', '--classes', '1')),
     ('memset_avx2', 'avx2.memset_avx2', 'memset', ('--induct', '--classes', '1')),
     ('memset_evex_jcc', 'evex_jcc.memset_evex_jcc', 'memset', ('--induct', '--classes', '1')),
-    ('memset_evex512', 'evex512_amd.memset_evex512', 'memset', ('--induct', '--classes', '1')),
+    ('memset_evex512', 'evex512.memset_evex512', 'memset', ('--induct', '--classes', '1')),
     ('memcmp_avx2', 'avx2.memcmp_avx2', 'memcmp', ('--induct', '--classes', '1')),
-    ('memchr_avx2', 'avx2.memchr_avx2', 'memchr', ('--induct', '--classes', '1', '--align', '0,19')),
+    ('memchr_avx2', 'avx2.memchr_avx2', 'memchr', ('--induct', '--classes', '1')),
     ('copy_no_128_avx2', 'copy_no_128_avx2', 'copy_no', ('--class-lo', '6', '--class-hi', '6', '--align', '0')),
     ('copy_no_loop_avx2', 'copy_no_loop_avx2', 'copy_no', ('--induct', '--class-lo', '8', '--align', '0')),
     ('copy_ob_loop_evex', 'copy_ob_loop_evex', 'copy_ob', ('--max', '384', '--class-lo', '8', '--align', '0')),

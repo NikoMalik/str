@@ -2,8 +2,8 @@
 """Portfolio compiler-profile auto-tuner across lab hosts.
 
 Runs multi-variant tournaments inside bench (--tune) on per-primitive slices
-with background load + SMT, then writes statistically confirmed winners to
-dev/profiles.json.
+with background load + SMT. Each stage keeps its settings and proposed changes
+under .lab. Only --apply updates dev/profiles.json, after both stages succeed.
 
 Examples:
     dev/lab/tune.py --hosts local,lab1,lab2 --runs 2 --apply
@@ -14,35 +14,56 @@ import json
 import statistics
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.path.insert(0, str(ROOT / 'dev'))
+sys.path.insert(0, str(HERE))
 
 from opt.library import PUBLIC, read_configs, slot_target, unpadded
 from opt.module import Module
-from opt.profile import DEFAULT, diff_default, load_profiles, normalize
-
-HOST_CONFIG = {
-    'local': 'sse42_avx2_avx512_zmm_erms_amd',
-    'lab1': 'sse42_avx2_erms',
-    'lab2': 'sse42_avx2_avx512_erms_jcc',
-    'lab3': 'sse42_avx2_erms',
-}
+from opt.profile import diff_default, load_profiles, normalize
+from run import HOSTS, tag_name
 
 
-def ensure_configs_include():
-    p = ROOT / '.build' / 'configs.sk'
-    if not p.exists():
-        import rules
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(rules.make(ROOT))
-    return [p]
+def selected_bundle(lines):
+    for line in lines:
+        if line.startswith('H '):
+            return dict(p.split('=', 1) for p in line.split()[1:] if '=' in p).get('config')
+    return None
+
+
+def prepare_hosts(args, ap):
+    hosts = [h.strip() for h in args.hosts.split(',') if h.strip()]
+    slots = [s.strip() for s in args.slots.split(',') if s.strip()]
+    if not hosts or set(hosts) - HOSTS.keys() or len(set(hosts)) != len(hosts):
+        ap.error('expected distinct hosts from ' + ','.join(HOSTS))
+    if args.runs < 1 or not slots:
+        ap.error('at least one run and one slot are required')
+    # Only requested outputs are materialized outside the build cache.
+    subprocess.run([ROOT / 'build', 'configs', 'lab_sysroot', 'lab'], cwd=ROOT, check=True)
+    configs = load_config_map()
+    tag = args.tag + '_hosts'
+    subprocess.run([sys.executable, HERE / 'run.py', '--tag', tag, '--hosts', ','.join(hosts),
+                    '--clock', 'free', '--runs', '1', '--only', 'list'], check=True)
+    selected = {}
+    for h in hosts:
+        output = ROOT / '.lab' / tag / h / 'out.txt'
+        name = selected_bundle(output.read_text().splitlines())
+        if name not in configs:
+            ap.error(f'{h}: unknown bundle {name!r}')
+        missing = set(slots) - configs[name].slots.keys()
+        if missing:
+            ap.error(f'{h}: unknown slots {sorted(missing)}')
+        selected[h] = name
+    return configs, selected, slots
 
 
 def load_config_map():
-    m = Module(ROOT / 'dispatch.sk', 'sse2', {'STR_TEST': '1'}, includes=ensure_configs_include())
+    cfg = ROOT / '.build/configs.sk'
+    m = Module(ROOT / 'dispatch.sk', 'sse2', {'STR_TEST': '1'}, includes=[cfg])
     configs, _, _ = read_configs(m)
     return {c.name: c for c in configs}
 
@@ -55,15 +76,13 @@ def active_entries(configs, hosts, slots):
     """Map host -> list of (slot, full_sym, prof_key, is_jcc)."""
     out = {}
     for h in hosts:
-        cname = HOST_CONFIG[h]
+        cname = hosts[h]
         cfg = configs[cname]
         items = []
         for slot in slots:
-            if slot not in cfg.slots:
-                continue
             sym = cfg.slots[slot]
             full = slot_target(cfg, slot)
-            pkey = profile_key(cname, sym) if slot in PUBLIC else ('jcc.' + unpadded(sym) if sym.endswith('_jcc') else sym)
+            pkey = profile_key(cname, sym) if slot in PUBLIC else full
             items.append((slot, full, pkey, sym.endswith('_jcc')))
         out[h] = items
     return out
@@ -102,10 +121,14 @@ def phase_portfolio(base_prof, is_jcc):
     return out
 
 
-def parse_tune_run(path):
+def parse_tune_run(path, expected_config=None):
     """Parse T and W lines from a single bench --tune run."""
     res = {}
-    for ln in Path(path).read_text().splitlines():
+    lines = Path(path).read_text().splitlines()
+    config = selected_bundle(lines)
+    if expected_config and config != expected_config:
+        raise ValueError(f'{path}: expected config {expected_config}, bench selected {config}')
+    for ln in lines:
         if ln.startswith('T '):
             kv = dict(p.split('=', 1) for p in ln.split()[1:])
             slot = kv['slot']
@@ -142,7 +165,7 @@ def choose_winners(runs_data, variant_map, min_gain_ppm=3000):
     A variant beats base iff:
       - it is faster than base in ALL runs (all stage1 deltas < 0), AND
       - median improvement vs base >= min_gain_ppm (default 0.30%), AND
-      - it was winner or best in >= ceil(R/2) runs (or decided in >= 1 run).
+      - it won a run, was best in at least half the runs or cleared twice the threshold.
     """
     out = {}
     slots = sorted({s for rd in runs_data for s in rd})
@@ -154,7 +177,6 @@ def choose_winners(runs_data, variant_map, min_gain_ppm=3000):
         cands = {}
         wins = {}
         bests = {}
-        decided = 0
         for rd in runs_data:
             if slot not in rd:
                 continue
@@ -167,8 +189,6 @@ def choose_winners(runs_data, variant_map, min_gain_ppm=3000):
                 wins[w] = wins.get(w, 0) + 1
             if b:
                 bests[b] = bests.get(b, 0) + 1
-            if ent.get('decided'):
-                decided += 1
         nruns = len(runs_data)
         # Rank candidates by median delta vs base (most negative = fastest)
         ranked = []
@@ -180,151 +200,110 @@ def choose_winners(runs_data, variant_map, min_gain_ppm=3000):
             ranked.append((med, all_faster, wins.get(c, 0), bests.get(c, 0), c, ds))
         ranked.sort(key=lambda x: x[0])
         chosen = None
-        if ranked:
-            med, all_faster, wc, bc, c, ds = ranked[0]
+        for med, all_faster, wc, bc, c, ds in ranked:
             if all_faster and med <= -min_gain_ppm and (wc > 0 or bc >= (nruns + 1) // 2 or med <= -2 * min_gain_ppm):
                 chosen = (c, med, ds, vmap[c])
+                break
         out[slot] = {'base': base, 'chosen': chosen, 'ranked': ranked[:3]}
     return out
 
 
-def run_stage(tag, hosts, slots, variants_by_fn, variant_lookup, runs, min_gain_ppm):
-    vpath = ROOT / '.lab' / tag / 'variants.json'
-    vpath.parent.mkdir(parents=True, exist_ok=True)
-    vpath.write_text(json.dumps(variants_by_fn, indent=2) + '\n')
-    print(f'[{tag}] building bench with variants for {len(variants_by_fn)} functions...')
-    subprocess.run([sys.executable, str(HERE / 'lab.py'), 'build', '--variants', str(vpath)], check=True)
-    cmd = [sys.executable, str(HERE / 'run.py'), '--tag', tag, '--hosts', ','.join(hosts),
-           '--runs', str(runs), '--only', 'tune', '--slots', ','.join(slots)]
-    print(f'[{tag}] running: {" ".join(cmd)}')
-    subprocess.run(cmd, check=True)
-    results = {}
-    for h in hosts:
-        runs_data = []
-        for r in range(runs):
-            p = ROOT / '.lab' / tag / h / (f'r{r}' if runs > 1 else '') / 'out.txt'
-            if not p.exists():
-                p = ROOT / '.lab' / tag / h / 'out.txt'
-            runs_data.append(parse_tune_run(p))
-        results[h] = choose_winners(runs_data, variant_lookup[h], min_gain_ppm=min_gain_ppm)
-    return results
+def save_profiles(path, profiles):
+    path.write_text(json.dumps(profiles, sort_keys=True, indent=2) + '\n')
 
 
-def compact_profile(pkey, prof, phases_fallback):
-    d = diff_default(prof)
-    fb = phases_fallback.get(pkey)
-    if prof['phase'] != fb['phase']:
-        d['phase'] = prof['phase']
-    return d
+def update_profiles(configs, profiles, proposed, decisions):
+    # Decide against the same baseline on every host, regardless of host order.
+    changes = {}
+    for key, picks in decisions.items():
+        if any(p != picks[0] for p in picks):
+            print(f'  {key}: conflicting results, keeping base')
+        elif picks[0] != profiles.get(key):
+            changes[key] = picks[0]
+
+    # Profiles.get lets e.g. avx2_jcc inherit avx2. Preserve the old setting
+    # for any entry that did not independently win the change.
+    entries = {profile_key(cfg.name, fn) for cfg in configs.values()
+               for slot, fn in cfg.slots.items() if slot in PUBLIC}
+    previous = {key: profiles.get(key) for key in sorted(entries - changes.keys())}
+    profiles.update(changes)
+    for key, old in previous.items():
+        if profiles.get(key) != old:
+            profiles[key] = changes[key] = old
+    proposed.update({key: diff_default(prof) for key, prof in changes.items()})
+
+
+def run_variants(tag, hosts, slots, variants, profiles, args, extra=()):
+    out = ROOT / '.lab' / tag
+    out.mkdir(parents=True, exist_ok=True)
+    save_profiles(out / 'variants.json', variants)
+    save_profiles(out / 'profiles.json', profiles)
+    print(f'[{tag}] building bench with variants for {len(variants)} functions...', flush=True)
+    # Keep both the default bench and the source profiles intact during tuning.
+    lab = ROOT / '.build/lab'
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        work = Path(tmp)
+        (work / 'workload.bin').symlink_to(lab / 'workload.bin')
+        subprocess.run([sys.executable, HERE / 'lab.py', 'build', '--out', work, '--sysroot', lab / 'sysroot',
+                        '-I', ROOT / '.build/configs.sk', '--variants', out / 'variants.json',
+                        '--profiles', out / 'profiles.json'], check=True)
+        subprocess.run([sys.executable, HERE / 'run.py', '--tag', tag, '--hosts', ','.join(hosts),
+                        '--binary', work / 'bench', '--workload', work / 'workload.bin', '--clock', args.clock,
+                        '--runs', str(args.runs), '--only', 'tune', '--slots', ','.join(slots), *extra], check=True)
+    return {h: [parse_tune_run(out / h / (f'r{i}' if args.runs > 1 else '') / 'out.txt', hosts[h])
+                for i in range(args.runs)] for h in hosts}
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--tag', default='tune1', help='base tag for .lab/<tag>_s1 and .lab/<tag>_s2')
+    ap.add_argument('--tag', default='tune1', type=tag_name, help='base tag for .lab/<tag>_s1 and .lab/<tag>_s2')
     ap.add_argument('--hosts', default='local,lab1,lab2')
     ap.add_argument('--slots', default=','.join(PUBLIC))
     ap.add_argument('--runs', type=int, default=2)
     ap.add_argument('--stage', choices=['knobs', 'phase', 'all'], default='all')
+    ap.add_argument('--clock', choices=('hold', 'free'), default='hold')
     ap.add_argument('--min-gain-ppm', type=int, default=3500, help='minimum median gain (ppm) to override base')
     ap.add_argument('--apply', action='store_true', help='write winning profiles to dev/profiles.json')
     args = ap.parse_args()
 
-    hosts = [h.strip() for h in args.hosts.split(',') if h.strip()]
-    slots = [s.strip() for s in args.slots.split(',') if s.strip()]
-    configs = load_config_map()
-    profiles = load_profiles(ROOT)
-    phases_path = ROOT / 'dev/phases.json'
-    from opt.profile import Profiles
-    phases_fallback = Profiles({k: {'phase': v} for k, v in json.loads(phases_path.read_text()).items()}) if phases_path.exists() else Profiles({})
+    configs, hosts, slots = prepare_hosts(args, ap)
     entries = active_entries(configs, hosts, slots)
-
-    # Track current best profile per profile_key
-    best_prof = {}
-    for h in hosts:
-        for slot, full, pkey, is_jcc in entries[h]:
-            best_prof[pkey] = normalize(profiles.get(pkey))
-
-    if args.stage in ('knobs', 'all'):
-        variants_by_fn = {}
+    profiles = load_profiles(ROOT)
+    path = ROOT / 'dev/profiles.json'
+    proposed = json.loads(path.read_text())
+    for i, stage in enumerate(('knobs', 'phase'), 1):
+        if args.stage not in ('all', stage):
+            continue
+        tag = f'{args.tag}_s{i}'
+        variants = {}
         lookup = {h: {} for h in hosts}
         for h in hosts:
-            for slot, full, pkey, is_jcc in entries[h]:
-                is_evex = 'evex' in full
-                vlist = knob_portfolio(best_prof[pkey], is_jcc, is_evex)
-                variants_by_fn[full] = vlist
-                lookup[h][slot] = {'%s__v__%s' % (full, v['name']): normalize(v) for v in vlist}
-        res1 = run_stage(args.tag + '_s1', hosts, slots, variants_by_fn, lookup, args.runs, args.min_gain_ppm)
-        print('\n=== Stage 1 (Knobs) winners ===')
+            for slot, full, key, jcc in entries[h]:
+                base = profiles.get(key)
+                choices = knob_portfolio(base, jcc, 'evex' in full) if stage == 'knobs' else phase_portfolio(base, jcc)
+                variants[full] = choices
+                lookup[h][slot] = {full + '__v__' + v['name']: normalize(v) for v in choices}
+        runs = run_variants(tag, hosts, slots, variants, proposed, args)
+        results = {h: choose_winners(runs[h], lookup[h], min_gain_ppm=args.min_gain_ppm) for h in hosts}
+        print(f'\n=== Stage {i} ({stage}) ===')
+        decisions = {}
         for h in hosts:
-            print(f'Host {h} ({HOST_CONFIG[h]}):')
-            for slot, full, pkey, is_jcc in entries[h]:
-                info = res1[h].get(slot)
-                if not info:
-                    continue
-                ch = info['chosen']
-                if ch:
-                    cname, med, ds, prof = ch
-                    best_prof[pkey] = prof
-                    tag_v = cname.split('__v__', 1)[1]
-                    print(f'  {slot:10s} -> {tag_v:10s}  med={med/1e4:+6.2f}%  runs={[round(d/1e4,2) for d in ds]}  {diff_default(prof)}')
+            print(f'Host {h} ({hosts[h]}):')
+            for slot, full, key, jcc in entries[h]:
+                chosen = results[h].get(slot, {}).get('chosen')
+                if chosen:
+                    name, med, ds, prof = chosen
+                    print(f'  {slot:10s} -> {name.split("__v__")[-1]:10s} med={med/1e4:+6.2f}% runs={ds} ppm')
                 else:
-                    top = info['ranked'][0] if info['ranked'] else None
-                    top_s = f" (best {top[4].split('__v__')[-1]} {top[0]/1e4:+.2f}%)" if top else ''
-                    print(f'  {slot:10s} -> keep base{top_s}')
+                    prof = profiles.get(key)
+                    print(f'  {slot:10s} -> keep base')
+                decisions.setdefault(key, []).append(prof)
 
-    if args.stage in ('phase', 'all'):
-        # Write temporary profiles so Stage 2 base_fn itself uses Stage 1 winners!
-        tmp_profiles = ROOT / 'dev/profiles.json'
-        orig_text = tmp_profiles.read_text() if tmp_profiles.exists() else '{}\n'
-        merged = json.loads(orig_text) if orig_text.strip() else {}
-        for pkey, prof in best_prof.items():
-            d = compact_profile(pkey, prof, phases_fallback)
-            if d:
-                merged[pkey] = d
-            else:
-                merged.pop(pkey, None)
-        tmp_profiles.write_text(json.dumps(dict(sorted(merged.items())), indent=2) + '\n')
-        try:
-            variants_by_fn = {}
-            lookup = {h: {} for h in hosts}
-            for h in hosts:
-                for slot, full, pkey, is_jcc in entries[h]:
-                    vlist = phase_portfolio(best_prof[pkey], is_jcc)
-                    variants_by_fn[full] = vlist
-                    lookup[h][slot] = {'%s__v__%s' % (full, v['name']): normalize(v) for v in vlist}
-            res2 = run_stage(args.tag + '_s2', hosts, slots, variants_by_fn, lookup, args.runs, args.min_gain_ppm)
-            print('\n=== Stage 2 (Phase + jcc64) winners ===')
-            for h in hosts:
-                print(f'Host {h} ({HOST_CONFIG[h]}):')
-                for slot, full, pkey, is_jcc in entries[h]:
-                    info = res2[h].get(slot)
-                    if not info:
-                        continue
-                    ch = info['chosen']
-                    if ch:
-                        cname, med, ds, prof = ch
-                        best_prof[pkey] = prof
-                        tag_v = cname.split('__v__', 1)[1]
-                        print(f'  {slot:10s} -> {tag_v:10s}  med={med/1e4:+6.2f}%  runs={[round(d/1e4,2) for d in ds]}  {diff_default(prof)}')
-                    else:
-                        top = info['ranked'][0] if info['ranked'] else None
-                        top_s = f" (best {top[4].split('__v__')[-1]} {top[0]/1e4:+.2f}%)" if top else ''
-                        print(f'  {slot:10s} -> keep base{top_s}')
-        finally:
-            if not args.apply:
-                tmp_profiles.write_text(orig_text)
-
+        update_profiles(configs, profiles, proposed, decisions)
+        save_profiles(ROOT / '.lab' / tag / 'winners.json', proposed)
     if args.apply:
-        prof_path = ROOT / 'dev/profiles.json'
-        cur = json.loads(prof_path.read_text()) if prof_path.exists() and prof_path.read_text().strip() else {}
-        for pkey, prof in best_prof.items():
-            d = compact_profile(pkey, prof, phases_fallback)
-            if d:
-                cur[pkey] = d
-            else:
-                cur.pop(pkey, None)
-        prof_path.write_text(json.dumps(dict(sorted(cur.items())), indent=2) + '\n')
-        print(f'\nWrote {len(cur)} profiles to {prof_path}')
+        save_profiles(path, proposed)
+        print(f'\nWrote {len(proposed)} profiles to {path}')
 
 
 if __name__ == '__main__':

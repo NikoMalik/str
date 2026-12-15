@@ -306,97 +306,6 @@ pub fn chr_loop_avx2(s: *const u8, c: u8, n: usize) -> *void {
     return null
 }
 
-@inline
-fn copy_128(d: *u8, s: *const u8, n: usize) {
-    let head = pack2.load(s)
-    let tail = pack2.load(s + n - 64)
-    store(d, head)
-    store(d + n - 64, tail)
-}
-
-@inline
-fn copy_256(d: *u8, s: *const u8, n: usize) {
-    let head = pack4.load(s)
-    let tail = pack4.load(s + n - 128)
-    store(d, head)
-    store(d + n - 128, tail)
-}
-
-@kernel(copy_no, 6..6)
-@returns(d)
-pub fn copy_no_128_avx2(d: *u8, s: *const u8, n: usize) -> *void {
-    copy_128(d, s, n)
-    return d
-}
-
-@kernel(copy_of, 6..6)
-@returns(d)
-pub fn copy_of_128_avx2(d: *u8, s: *const u8, n: usize) -> *void {
-    copy_128(d, s, n)
-    return d
-}
-
-@kernel(copy_ob, 6..6)
-@returns(d)
-pub fn copy_ob_128_avx2(d: *u8, s: *const u8, n: usize) -> *void {
-    copy_128(d, s, n)
-    return d
-}
-
-@kernel(copy_no, 7..7)
-@returns(d)
-pub fn copy_no_256_avx2(d: *u8, s: *const u8, n: usize) -> *void {
-    copy_256(d, s, n)
-    return d
-}
-
-@kernel(copy_of, 7..7)
-@returns(d)
-pub fn copy_of_256_avx2(d: *u8, s: *const u8, n: usize) -> *void {
-    copy_256(d, s, n)
-    return d
-}
-
-@kernel(copy_ob, 7..7)
-@returns(d)
-pub fn copy_ob_256_avx2(d: *u8, s: *const u8, n: usize) -> *void {
-    copy_256(d, s, n)
-    return d
-}
-
-@inline
-fn copy_512(d: *u8, s: *const u8, n: usize) {
-    let h0 = pack4.load(s)
-    let h1 = pack4.load(s + 128)
-    let t0 = pack4.load(s + n - 256)
-    let t1 = pack4.load(s + n - 128)
-    store(d, h0)
-    store(d + 128, h1)
-    store(d + n - 256, t0)
-    store(d + n - 128, t1)
-}
-
-@kernel(copy_no, 8..8)
-@returns(d)
-pub fn copy_no_512_avx2(d: *u8, s: *const u8, n: usize) -> *void {
-    copy_512(d, s, n)
-    return d
-}
-
-@kernel(copy_of, 8..8)
-@returns(d)
-pub fn copy_of_512_avx2(d: *u8, s: *const u8, n: usize) -> *void {
-    copy_512(d, s, n)
-    return d
-}
-
-@kernel(copy_ob, 8..8)
-@returns(d)
-pub fn copy_ob_512_avx2(d: *u8, s: *const u8, n: usize) -> *void {
-    copy_512(d, s, n)
-    return d
-}
-
 @returns(dst)
 pub fn memcpy_avx2(dst: *void, src: *const void, n: usize) -> *void {
     let d: *u8 = dst
@@ -407,9 +316,9 @@ pub fn memcpy_avx2(dst: *void, src: *const void, n: usize) -> *void {
     } else if n <= 64 {
         copy_33_64(d, s, n)
     } else if n <= 128 {
-        copy_128(d, s, n)
+        simd_copy_128(d, s, n)
     } else if n <= 256 {
-        copy_256(d, s, n)
+        simd_copy_256(d, s, n)
     } else if n <= 2048 {
         return simd_copy_forward(d, s, n)
     } else {
@@ -429,9 +338,9 @@ pub fn memmove_avx2(dst: *void, src: *const void, n: usize) -> *void {
     } else if n <= 64 {
         copy_33_64(d, s, n)
     } else if n <= 128 {
-        copy_128(d, s, n)
+        simd_copy_128(d, s, n)
     } else if n <= 256 {
-        copy_256(d, s, n)
+        simd_copy_256(d, s, n)
     } else if overlap_back(d, s, n) {
         return str_table.copy_ob[size_class(n)](d, s, n)
     } else if n <= 2048 {
@@ -484,15 +393,6 @@ pub fn copy_of_rep_align(d: *u8, s: *const u8, n: usize) -> *void {
     }
 
     return copy_rep_aligned(d, s, n)
-}
-
-@kernel(fill, 7..7)
-@returns(d)
-pub fn fill_256_avx2(d: *u8, c: i32, n: usize) -> *void {
-    let p4 = pack4.splat(i8(c))
-    store(d, p4)
-    store(d + n - 128, p4)
-    return d
 }
 
 @inline

@@ -2,9 +2,9 @@
 import argparse
 import json
 import os
-import re
 import subprocess
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -12,25 +12,32 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 
 
-def table_slots():
+@lru_cache(maxsize=1)
+def records():
     from opt.lang import parse_file
-    rec = parse_file(HERE.parent.parent / 'common.sk', isa='sse2').records['str_table']
+    return parse_file(HERE.parent.parent / 'common.sk', isa='sse2').records
+
+
+def table_slots():
     out = []
-    for fn, fty, _ in rec.fields:
-        if fty.kind == 'ptr' and fty.base.kind == 'func':
-            out.append(fn)
-        elif fty.kind == 'array' and fty.base.kind == 'ptr' and fty.base.base.kind == 'func':
-            out.extend([fn] * fty.length)
+    for fn, fty, offset in records()['str_table'].fields:
+        ty = fty.base if fty.kind == 'array' else fty
+        if ty.kind == 'ptr' and ty.base.kind == 'function':
+            assert offset == 8 * len(out)
+            out.extend([fn] * (fty.count if fty.kind == 'array' else 1))
     return out
 
 
-def slot_implementations(img, k, nslots):
-    from opt.lang import parse_file
-    word = lambda at, n: int.from_bytes(bytes(img.byte(at + i) for i in range(n)), 'little')
-    stride = parse_file(HERE.parent.parent / 'dispatch.sk', isa='sse2').records['str_bundle'].size
-    count = img.object_sizes['str_bundles'] // stride
-    assert 16 + 8 * k < stride
-    return [img.names.get(word(img.symbols['str_bundles'] + stride * j + 16 + 8 * k, 8), '?') for j in range(count)]
+def slot_implementations(img, slot):
+    bundle = records()['str_bundle']
+    offset = next(off for name, _, off in bundle.fields if name == slot)
+    size = img.object_sizes['str_bundles']
+    if not size or size % bundle.size:
+        raise ValueError('str_bundles does not match the str_bundle layout')
+    for start in range(0, size, bundle.size):
+        at = img.symbols['str_bundles'] + start + offset
+        target = int.from_bytes(bytes(img.byte(at + i) for i in range(8)), 'little')
+        yield img.names[target]
 
 
 def entry_slot(img, addr):
@@ -42,25 +49,24 @@ def entry_slot(img, addr):
     return k if r == 0 else None
 
 
-def derived_callees(img, spec, func, callees):
+def derived_requirements(img, spec, func):
     import prove
     import targets
-    proved = {}
-    for o in callees:
-        r = result_of(o)
-        if r and r.get('result') == 'proved':
-            proved.setdefault(r['func'], set()).add(r['spec'])
-    names = {a: n for n, a in img.symbols.items()}
-    slots, missing = table_slots(), []
+    slots = table_slots()
     for t in prove.contract_callees(spec, img, img.symbols[func]):
-        n = names.get(t, hex(t))
+        n = img.names.get(t, hex(t))
         k = entry_slot(img, t)
-        if k is None or k >= len(slots) or n != 'str_' + slots[k]:
-            missing.append('%s: not the jump through its slot' % n)
-            continue
-        for impl in slot_implementations(img, k, len(slots)):
-            missing += ['%s by %s' % (impl, x) for x in targets.SLOT_SPECS.get(slots[k], (slots[k],)) if x not in proved.get(impl, ())]
-    return missing
+        if k is None or not 0 <= k < len(slots) or n != 'str_' + slots[k]:
+            raise ValueError('%s: not the jump through its slot' % n)
+        for impl in slot_implementations(img, slots[k]):
+            for requirement in targets.SLOT_SPECS.get(slots[k], (slots[k],)):
+                yield impl, requirement
+
+
+def derived_callees(img, spec, func, callees):
+    results = (result_of(o) for o in callees)
+    proved = {(r['func'], r['spec']) for r in results if complete(r)}
+    return ['%s by %s' % pair for pair in derived_requirements(img, spec, func) if pair not in proved]
 
 
 def result_of(path):
@@ -68,6 +74,12 @@ def result_of(path):
         if line.startswith('RESULT '):
             return json.loads(line[7:])
     return None
+
+
+def complete(r):
+    """A bounded run, a path prefix or just one of several classes cannot supply a contract."""
+    return (r and r.get('result') == 'proved' and r.get('max') == 'induct' and not r.get('prefix')
+            and (r.get('classes') == 1 or 'align' not in r))
 
 
 def write(out, r, text=''):
@@ -92,9 +104,10 @@ def main():
     import machine as X
     import prove
     import run
+    import targets
     img = X.Image(args.elf)
 
-    if not args.of and args.spec in __import__('targets').DERIVED:
+    if not args.of and args.spec in targets.DERIVED:
         missing = derived_callees(img, args.spec, args.func, args.callee)
         if missing:
             sys.exit('%s: callees without a proof among the dependencies: %s' % (args.func, ', '.join(missing)))
@@ -102,7 +115,7 @@ def main():
         proved = {}
         for o in args.callee:
             r = result_of(o)
-            if r and r.get('result') == 'proved':
+            if complete(r):
                 proved[r['func']] = r
         names = {a: n for n, a in img.symbols.items()}
         need = prove.contract_callees(args.spec, img, img.symbols[args.func])
@@ -113,19 +126,24 @@ def main():
     if args.same_as:
         if prove.has_bmi(args.func) != prove.has_bmi(args.same_as) or run.fingerprint(img, img.symbols[args.func], prove.contract_stops(args.spec, img, img.symbols[args.func])) != \
                 run.fingerprint(img, img.symbols[args.same_as], prove.contract_stops(args.spec, img, img.symbols[args.same_as])):
-            sys.exit('%s: its code is not %s\'s any more: targets.SAME is stale' % (args.func, args.same_as))
+            sys.exit('%s: code differs from %s' % (args.func, args.same_as))
         r = result_of(args.of[0])
-        if not r or r.get('result') != 'proved':
+        if not complete(r) or (r['func'], r['spec']) != (args.same_as, args.spec):
             sys.exit('%s: %s is not proved' % (args.func, args.same_as))
         write(args.out, {**r, 'func': args.func, 'same_as': args.same_as}, 'the code of %s, proved with it\n' % args.same_as)
         return
 
     if args.of:
         rs = [result_of(o) for o in args.of]
-        bad = [o for o, r in zip(args.of, rs) if not r or r.get('result') != 'proved']
+        bad = [o for o, r in zip(args.of, rs) if not r or r.get('result') != 'proved' or r.get('max') != 'induct'
+               or r.get('prefix') or r.get('setmax') != (args.setmax or prove.SETMAX)
+               or (r['func'], r['spec'], r['classes']) != (args.func, args.spec, len(rs))]
+        if not bad and {r['align'] for r in rs} != set(range(len(rs))):
+            sys.exit('%s: duplicate or missing alignment classes' % args.func)
         if bad:
             sys.exit('%s: classes not proved: %s' % (args.func, ', '.join(bad)))
         write(args.out, {'func': args.func, 'spec': args.spec, 'classes': len(rs), 'result': 'proved',
+                         'max': 'induct', 'setmax': args.setmax or prove.SETMAX,
                          'paths': sum(r['paths'] for r in rs), 'obligations': sum(r['obligations'] for r in rs),
                          'seconds': round(sum(r['seconds'] for r in rs), 1)})
         return
@@ -151,6 +169,9 @@ def main():
     cmd = [sys.executable, str(HERE / 'prove.py'), '--elf', args.elf, '--func', args.func, '--spec', args.spec, '--induct',
            '--classes', str(args.classes or 1), '--align', str(args.align), '--workers', os.environ.get('STR_PROOF_WORKERS', '1')] + \
         (['--setmax', str(args.setmax)] if args.setmax else [])
+    lo = targets.KERNEL_LO.get(args.func.removeprefix('jcc.'))
+    if lo is not None:
+        cmd += ['--class-lo', str(lo)]
     limit = int(os.environ.get('STR_PROOF_NODE_TIMEOUT') or 0) or None
     p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:

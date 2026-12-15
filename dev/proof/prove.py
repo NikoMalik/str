@@ -2722,7 +2722,42 @@ class Prover:
                 return S.not_(S.and_(S.ule(lo, spec.z), S.ult(spec.z, end)))
         return None
 
-    def never(self, st, conds, what, lanes=True, end=None):
+    def checked_block(self, st, load, plain, recent, flat):
+        # Try one step, or half a step in loops that test two blocks.
+        spec, f = self.spec, st.front_lo
+        if f is None or not isinstance(spec, (StrCopyLong, StrnlenLarge, MemchrLarge)):
+            return False
+        step = st.gen['step']
+        delta = S.sub(load, f)
+        if S.is_const(delta):
+            gap = S.signed(delta)
+            size = step if gap >= step else step // 2 if gap >= step // 2 else 0
+        elif S.has_array(load):
+            # strcpy reloads a vector ending at the first set bit of a
+            # mask. Keep the tests on that mask when checking the address.
+            size = step // 2
+            plain = plain + recent
+        else:
+            return False
+        if size > 256 or (size and not recent):
+            return False
+        lo, stop = S.sub(f, spec.s), S.add(spec.s, spec.z)
+        # A match at z >= lo must follow a block without a match. Keep
+        # wraparound and the bounded scan's z == n sentinel as alternatives.
+        # At the loop head size is zero and the bound is just the address
+        # form of lo <= z, valid even when z == n.
+        limit = S.or_(S.ult(spec.z, lo), S.ult(stop, spec.s), S.ule(S.add(f, const(64, size)), stop),
+                      S.eq(spec.z, spec.n) if size and spec.bounded else S.FALSE)
+        if self.solver.check(*plain, limit, *flat, bare=True, timeout=AUX) != 'unsat':
+            return False
+        # Just the tests in this iteration must rule out every matching byte.
+        for start in range(0, size, CHUNK):
+            hit = S.or_(*[spec.at(S.add(lo, const(64, i))) for i in range(start, min(start + CHUNK, size))])
+            if self.solver.check(*recent, hit, bare=True, timeout=AUX) != 'unsat':
+                return False
+        return True
+
+    def never(self, st, conds, what, lanes=True, end=None, load=None):
         self.solver.doing = what
         flat = []
         for c in conds:
@@ -2738,12 +2773,14 @@ class Prover:
         if ors:
             rest = [c for c in flat if c is not ors[0]]
             for x in ors[0].args:
-                self.never(st, rest + [x], what, lanes, end)
+                self.never(st, rest + [x], what, lanes, end, load)
             return
         plain = self.plain(st)
         if len(plain) < len(self.solver.assumed) + len(st.pc) and self.solver.check(*plain, *flat, bare=True, timeout=AUX, abstract=self.abstract_of(st)) == 'unsat':
             return
         recent = [c for c in st.pc[st.gen['pc']:] if S.has_array(c)] if st.gen is not None and 'pc' in st.gen else []
+        if load is not None and st.gen and self.checked_block(st, load, plain, recent, flat):
+            return
         if recent:
             recent = [c for c in self.solver.assumed if S.has_array(c)] + recent
         if recent and len(plain) + len(recent) < len(self.solver.assumed) + len(st.pc) and \
@@ -3415,7 +3452,7 @@ class Prover:
                 if len(new) == 1:
                     la, ln, lrip, lc = new[0]
                     self.later(self.never, st, [lc, self.spec.early(la, ln)], 'the load at %#x reaches past what the object allows' % lrip,
-                               end=stop_end(la, ln))
+                               end=stop_end(la, ln), load=la)
                 elif new:
                     what = 'the load at %#x reaches past what the object allows' % new[0][2]
                     la0, p0 = new[0][0], page(new[0][0])

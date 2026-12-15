@@ -333,6 +333,18 @@ both the bounded span and the range described by the loads, splitting
 large disjunctions into groups of 32. Every group in one formulation must
 be unsatisfiable before the lemma can be used.
 
+For loads in strcpy_long, strnlen_large and memchr_large, a loop may
+already have tested one block in the current iteration. The prover tries
+one step, or half a step when the loop tests two blocks. At the loop head
+it just restates the frontier bound on offsets as a bound on addresses.
+For a nonempty block it asks if a stop beyond the block would settle the
+load's bound, allowing for a stop before the block, address wraparound and
+the bounded scan's no-match case `z == n`. A final load whose address comes
+from a byte mask also uses the tests on that mask. To use the bound, the current
+iteration's tests must rule out a match at every byte in the block, in
+groups of 32. A possible match or an undecided query leaves the original
+path check in place.
+
 strspn's set near its page end is loaded shuffled by set & 15; at a loop's
 first arrival a register the path proves holds the set's bytes up to its
 NUL becomes those bytes there and unknown ones past it (pcmpistri reads a

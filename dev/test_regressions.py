@@ -270,6 +270,51 @@ class ProofTest(unittest.TestCase):
         for end in (0, 15, 17, 48, 144):
             self.assertEqual(accepted(0, end), (False, False))
 
+    def test_loop_load_needs_a_bound_and_every_byte_of_the_block(self):
+        from proof import prove
+
+        smt = prove.S
+        spec = prove.StrnlenLarge(0, True)
+        spec.setup(0, 1)
+        f = smt.add(spec.s, smt.const(64, 256))
+        matches = [spec.at(smt.const(64, 256 + i)) for i in range(256)]
+        recent = smt.not_(matches[0])
+        st = SimpleNamespace(front_lo=f, pc=[recent], gen={'step': 256, 'pc': 0})
+        bad = smt.var('bad_load', smt.BOOL)
+        tail = smt.add(f, smt.zext(spec.byte(f), 64))
+        for size, load in [(0, f), (128, smt.add(f, smt.const(64, 128))), (256, smt.add(f, smt.const(64, 256))), (128, tail)]:
+            for bound, last in [('unsat', 'unsat'), ('unknown', 'unsat'), ('sat', 'unsat'), ('unsat', 'unknown'), ('unsat', 'sat')]:
+                seen, full = set(), []
+
+                def check(*conds, **kw):
+                    if kw.get('keep'):
+                        full.append(conds)
+                        return 'unsat'
+                    self.assertTrue(kw['bare'])
+                    if conds == (bad,):
+                        return 'sat'
+                    if conds[-1] is bad:
+                        self.assertEqual(conds[:-2], (recent,) if load is tail else ())
+                        limit = conds[-2].args
+                        stop = smt.add(spec.s, spec.z)
+                        self.assertIn(smt.ult(spec.z, smt.const(64, 256)), limit)
+                        self.assertIn(smt.ult(stop, spec.s), limit)
+                        self.assertIn(smt.ule(smt.add(f, smt.const(64, size)), stop), limit)
+                        self.assertEqual(smt.eq(spec.z, spec.n) in limit, bool(size))
+                        return bound
+                    self.assertIs(conds[0], recent)
+                    chunk = conds[1].args
+                    self.assertLessEqual(len(chunk), prove.CHUNK)
+                    seen.update(chunk)
+                    return last if matches[size - 1] in chunk else 'unsat'
+
+                with self.subTest(size=size, tail=load is tail, bound=bound, last=last):
+                    p = prove.Prover(SimpleNamespace(), None, spec, SimpleNamespace(check=check, assumed=[]), 0)
+                    p.never(st, [bad], 'load', load=load)
+                    self.assertEqual(seen, set(matches[:size]) if bound == 'unsat' else set())
+                    ok = bound == 'unsat' and (not size or last == 'unsat')
+                    self.assertEqual(full, [] if ok else [(recent, bad)])
+
     def test_stop_bound_requires_every_chunk_of_the_alternative(self):
         from proof import prove
 

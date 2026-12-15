@@ -14,15 +14,36 @@ pub fn str_explicit_bzero(d: *void, n: usize) {
     str_memset(d, 0, n)
 }
 
-pub fn str_mempcpy(d: *void, s: *const void, n: usize) -> *void {
+@noinline
+fn mempcpy_large(d: *void, s: *const void, n: usize) -> *void {
     return (*u8)(str_memcpy(d, s, n)) + n
+}
+
+pub fn str_mempcpy(d: *void, s: *const void, n: usize) -> *void {
+    likely if n <= 32 {
+        copy_small(d, s, n)
+        return (*u8)(d) + n
+    }
+
+    if n <= 64 {
+        copy_33_64(d, s, n)
+        return (*u8)(d) + n
+    }
+
+    return mempcpy_large(d, s, n)
 }
 
 @returns(d)
 pub fn str_strncat(d: *u8, s: *const u8, n: usize) -> *u8 {
     let e = d + str_strlen(d)
     let k = str_strnlen(s, n)
-    str_memcpy(e, s, k)
+
+    likely if k <= 32 {
+        copy_small(e, s, k)
+    } else {
+        str_memcpy(e, s, k)
+    }
+
     e[k] = 0
     return d
 }
@@ -32,7 +53,13 @@ pub fn str_strlcpy(d: *u8, s: *const u8, n: usize) -> usize {
 
     if n {
         let k = select(l < n - 1, l, n - 1)
-        str_memcpy(d, s, k)
+
+        likely if k <= 32 {
+            copy_small(d, s, k)
+        } else {
+            str_memcpy(d, s, k)
+        }
+
         d[k] = 0
     }
 
@@ -46,7 +73,19 @@ pub fn str_strlcat(d: *u8, s: *const u8, n: usize) -> usize {
         return l + str_strlen(s)
     }
 
-    return l + str_strlcpy(d + l, s, n - l)
+    let sl = str_strlen(s)
+    let rem = n - l - 1
+    let k = select(sl < rem, sl, rem)
+    let e = d + l
+
+    likely if k <= 32 {
+        copy_small(e, s, k)
+    } else {
+        str_memcpy(e, s, k)
+    }
+
+    e[k] = 0
+    return l + sl
 }
 
 pub fn str_strpbrk(s: *const u8, set: *const u8) -> *u8 {
@@ -143,6 +182,7 @@ fn maximal_suffix(n: *const u8, l: usize, rev: bool) -> (usize, usize) {
     return (a, p)
 }
 
+@noinline
 fn two_way(hay: *const u8, end_in: *const u8, n: *const u8, l: usize, grow_in: bool) -> *const u8 {
     var h = hay
     var end = end_in
@@ -243,193 +283,271 @@ pub fn str_memmem(hay: *const void, hl: usize, needle: *const void, nl: usize) -
         return str_memchr(h, i32(n[0]), hl)
     }
 
-    let start = h
-    let end = h + hl
-    let last = end - nl
-    let first_v = v16.splat(i8(n[0]))
-    let last_v = v16.splat(i8(n[nl - 1]))
+    let last = h + (hl - nl)
     let off = nl - 1
+
+    if last - h < 15 {
+        let n0 = n[0]
+        let nlast = n[off]
+
+        while h <= last {
+            if h[0] == n0 && h[off] == nlast {
+                var j: usize = 1
+
+                while j < off && h[j] == n[j] {
+                    j += 1
+                }
+
+                if j == off {
+                    return h
+                }
+            }
+
+            h += 1
+        }
+
+        return null
+    }
+
+    let start = h
+    let first_v = v16.splat(i8(n[0]))
+    let last_v = v16.splat(i8(n[off]))
     var work: usize = 0
 
     while last - h >= 15 {
         var m = (v16.load(h).eq(first_v) & v16.load(h + off).eq(last_v)).movemask()
 
-        while m {
-            let i = usize(ctz(m))
+        if m {
+            while m {
+                let p = h + usize(ctz(m))
+                var j: usize = 1
 
-            if nl == 2 || !str_memcmp(h + i + 1, n + 1, nl - 2) {
-                return h + i
+                while j < off && p[j] == n[j] {
+                    j += 1
+                }
+
+                if j == off {
+                    return p
+                }
+
+                work += CANDIDATE + j
+                m &= m - 1
             }
 
-            work += nl
-            m &= m - 1
+            if work > usize(h + 16 - start) + BUDGET {
+                return two_way(h + 16, last + off + 1, n, off + 1, false)
+            }
         }
 
         h += 16
-
-        if work > usize(h - start) + 2 * nl + BUDGET {
-            return two_way(h, end, n, nl, false)
-        }
     }
 
-    if h > last {
-        return null
-    }
-
-    loop {
-        let p: *const u8 = str_memchr(h, i32(n[0]), usize(last - h) + 1)
-
-        if !p {
-            return null
-        }
-
-        if p[1] == n[1] {
-            if !str_memcmp(p + 2, n + 2, nl - 2) {
-                return p
-            }
-
-            work += nl
-        }
-
-        if p == last {
-            return null
-        }
-
-        h = p + 1
-        work += CANDIDATE
-
-        if work > usize(h - start) + 2 * nl + BUDGET {
-            return two_way(h, end, n, nl, false)
-        }
-    }
-}
-
-fn strstr_short(hay: *const u8, n: *const u8, nv: v16, nl: usize, need: u32) -> *const u8 {
-    var h = hay
-    let n0 = n[0]
-    let first = v16.splat(i8(n0))
-    let last_v = v16.splat(i8(n[nl - 1]))
-    let off = nl - 1
-    let start = h
-    var work: usize = 0
-
-    loop {
-        while page_left(h) >= 32 {
-            let hv = v16.load(h)
-            let z = zero_mask16(hv)
-            var hits = (hv.eq(first) & v16.load(h + off).eq(last_v)).movemask()
-
-            if z {
-                hits &= z - 1
-            }
-
-            while hits {
-                let i = usize(ctz(hits))
-
-                if nl == 2 || (eq_mask16(v16.load(h + i), nv) & need) == need {
-                    return h + i
-                }
-
-                work += nl
-                hits &= hits - 1
-            }
-
-            if z {
-                return null
-            }
-
-            h += 16
-
-            if work > usize(h - start) + BUDGET {
-                return two_way(h, h, n, nl, true)
-            }
-        }
-
-        if !*h {
-            return null
-        }
-
-        if *h == n0 {
+    while h <= last {
+        if h[0] == n[0] && h[off] == n[off] {
             var j: usize = 1
 
-            while j < nl && h[j] == n[j] {
+            while j < off && h[j] == n[j] {
                 j += 1
             }
 
-            if j == nl {
+            if j == off {
                 return h
             }
-
-            if !h[j] {
-                return null
-            }
-
-            work += CANDIDATE + j
         }
 
         h += 1
-
-        if work > usize(h - start) + BUDGET {
-            return two_way(h, h, n, nl, true)
-        }
     }
+
+    return null
+}
+
+@noinline
+fn strstr_chr(h: *const u8, c: u8) -> *const u8 {
+    let p = h + str_table.strcspn_1(h, h, c)
+    return select(*p, p, null)
+}
+
+@noinline
+fn strstr_two_way(h: *const u8, n: *const u8) -> *const u8 {
+    return two_way(h, h, n, str_strlen(n), true)
 }
 
 pub fn str_strstr(hay: *const u8, needle: *const u8) -> *u8 {
     var h = hay
     let n = needle
+    let n0 = n[0]
 
-    if !n[0] {
+    if !n0 {
         return h
     }
 
-    if !n[1] {
-        let p = h + str_strcspn(h, n)
-        return select(*p, p, null)
-    }
+    let n1 = n[1]
 
-    if page_left(n) >= 16 {
-        let nv = v16.load(n)
-        let nz = zero_mask16(nv)
+    if !n1 {
+        likely if page_left(h) >= 16 {
+            let hv = v16.load(h)
+            let m = (hv.eq(v16.splat(i8(n0))) | hv.eq(v16.splat(0i8))).movemask()
 
-        if nz {
-            let nl = usize(ctz(nz))
-            return strstr_short(h, n, nv, nl, (1u32 << nl) - 1)
+            if m {
+                let p = h + usize(ctz(m))
+                return select(*p, p, null)
+            }
+
+            h += 16
         }
+
+        return strstr_chr(h, n0)
     }
 
-    var first: [2]u8
-    first[0] = n[0]
-    first[1] = 0
+    let zero = v16.splat(0i8)
+    let first = v16.splat(i8(n0))
+    let second = v16.splat(i8(n1))
     let start = h
     var work: usize = 0
 
     loop {
-        h += str_strcspn(h, first)
+        let limit32 = (*const u8)((usize(h) | 4095) - 31)
 
-        if !*h {
-            return null
+        while h < limit32 {
+            let hv0 = v16.load(h)
+            let m0 = ((hv0.eq(first) & v16.load(h + 1).eq(second)) | hv0.eq(zero)).movemask()
+            let hv1 = v16.load(h + 16)
+            let m1 = ((hv1.eq(first) & v16.load(h + 17).eq(second)) | hv1.eq(zero)).movemask()
+            var m = m0 | (m1 << 16)
+
+            if !m {
+                h += 32
+                continue
+            }
+
+            while m {
+                let p = h + usize(ctz(m))
+
+                if !*p {
+                    return null
+                }
+
+                let n2 = n[2]
+
+                if !n2 {
+                    return p
+                }
+
+                if p[2] == n2 {
+                    var j: usize = 3
+
+                    while n[j] && p[j] == n[j] {
+                        j += 1
+                    }
+
+                    if !n[j] {
+                        return p
+                    }
+
+                    if !p[j] {
+                        return null
+                    }
+
+                    work += j
+                }
+
+                work += CANDIDATE
+                m &= m - 1
+            }
+
+            h += 32
+
+            if work > usize(h - start) + BUDGET {
+                return strstr_two_way(h, n)
+            }
         }
 
-        var j: usize = 1
+        if page_left(h) >= 17 {
+            let hv = v16.load(h)
+            var m = ((hv.eq(first) & v16.load(h + 1).eq(second)) | hv.eq(zero)).movemask()
 
-        while n[j] && h[j] == n[j] {
-            j += 1
+            if m {
+                while m {
+                    let p = h + usize(ctz(m))
+
+                    if !*p {
+                        return null
+                    }
+
+                    let n2 = n[2]
+
+                    if !n2 {
+                        return p
+                    }
+
+                    if p[2] == n2 {
+                        var j: usize = 3
+
+                        while n[j] && p[j] == n[j] {
+                            j += 1
+                        }
+
+                        if !n[j] {
+                            return p
+                        }
+
+                        if !p[j] {
+                            return null
+                        }
+
+                        work += j
+                    }
+
+                    work += CANDIDATE
+                    m &= m - 1
+                }
+
+                if work > usize(h + 16 - start) + BUDGET {
+                    return strstr_two_way(h + 16, n)
+                }
+            }
+
+            h += 16
         }
 
-        if !n[j] {
-            return h
-        }
+        while page_left(h) < 17 {
+            if !h[0] {
+                return null
+            }
 
-        if !h[j] {
-            return null
-        }
+            if h[0] == n[0] && h[1] == n[1] {
+                let n2 = n[2]
 
-        h += 1
-        work += CANDIDATE + j
+                if !n2 {
+                    return h
+                }
 
-        if work > usize(h - start) + BUDGET {
-            return two_way(h, h, n, str_strlen(needle), true)
+                if h[2] == n2 {
+                    var j: usize = 3
+
+                    while n[j] && h[j] == n[j] {
+                        j += 1
+                    }
+
+                    if !n[j] {
+                        return h
+                    }
+
+                    if !h[j] {
+                        return null
+                    }
+
+                    work += j
+                }
+
+                work += CANDIDATE
+
+                if work > usize(h + 1 - start) + BUDGET {
+                    return strstr_two_way(h + 1, n)
+                }
+            }
+
+            h += 1
         }
     }
 }

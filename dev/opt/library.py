@@ -1,4 +1,5 @@
 import json
+import re
 import struct
 from pathlib import Path
 
@@ -462,10 +463,13 @@ def api_names(modules):
     return out
 
 
+LOW_YMM_ZMM = re.compile(r'%[yz]mm(?:[0-9]|1[0-5])(?![0-9])')
+
+
 def verify_codegen(compiled_placed):
     """Hard compile-time machine-code safety lints on every emitted function:
       1. Zero %zmm instructions outside evex512.
-      2. Zero vzeroupper in sse2/sse42/evex/evex512 (EVEX stays in ymm16..31 / zmm16..31).
+      2. Zero vzeroupper in sse2/sse42/evex/evex512; zero low-bank %ymm0..15/%zmm0..15 in evex/evex512.
       3. Zero VEX/EVEX encodings in sse2/sse42; zero EVEX encodings in avx2.
       4. Zero uncovered Intel JCC erratum 32B-boundary crossings in jcc-padded functions.
     """
@@ -482,6 +486,8 @@ def verify_codegen(compiled_placed):
                 raise ValueError('codegen lint: %s (%s) uses %%zmm at %#x: %s' % (fn.name, isa, ins['offset'], gas))
             if isa in ('sse2', 'sse42', 'evex', 'evex512') and mn == 'vzeroupper':
                 raise ValueError('codegen lint: %s (%s) emits vzeroupper at %#x' % (fn.name, isa, ins['offset']))
+            if isa in ('evex', 'evex512') and LOW_YMM_ZMM.search(gas):
+                raise ValueError('codegen lint: %s (%s) uses low-bank vector register at %#x: %s' % (fn.name, isa, ins['offset'], gas))
             if isa in ('sse2', 'sse42') and enc in ('VEX', 'EVEX'):
                 raise ValueError('codegen lint: %s (%s) uses %s encoding at %#x: %s' % (fn.name, isa, enc, ins['offset'], gas))
             if isa == 'avx2' and enc == 'EVEX':
@@ -493,7 +499,7 @@ def verify_codegen(compiled_placed):
                 # Ending exactly on the boundary also triggers the erratum.
                 if lo // 32 != end // 32:
                     raise ValueError('codegen lint: %s has JCC 32B crossing at %#x..%#x (%s)' % (fn.name, lo, end, gas))
-    return 'lint: OK (%d functions: 0 zmm leaks, 0 evex vzeroupper, 0 illegal encodings, 0 jcc crossings)' % checked
+    return 'lint: OK (%d functions: 0 zmm leaks, 0 evex vzeroupper/low-bank, 0 illegal encodings, 0 jcc crossings)' % checked
 
 
 def build_object(modules, functions, api, abi='sysv', variants=None):

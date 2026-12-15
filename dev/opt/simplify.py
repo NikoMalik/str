@@ -752,7 +752,9 @@ class Simplifier:
                 idx = 0
         if idx is not None and 1 + idx < len(op.args):
             arg = op.args[1 + idx]
-            if arg.ty is op.result.ty:
+            # Replacing a call result with an argument whose only use is this
+            # call extends its live range across the call and forces a spill.
+            if arg.ty is op.result.ty and (arg.const is not None or len(arg.uses) > 1):
                 return arg
         return None
 

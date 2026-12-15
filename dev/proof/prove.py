@@ -2263,7 +2263,6 @@ class OverMempcpy(Over):
         return [self.d.base, self.s.base, self.n]
 
     def obligations(self, st):
-        self.one(st, 'memcpy')
         want = lambda x: S.ite(S.ult(x, self.n), S.select(self.s.arr, x), S.select(self.d.arr, x))
         return (self.answer(st, S.add(self.d.base, self.n), 'the answer d + n') + self.memory_is(st, self.d, want, 'd: s\'s n bytes, nothing else')
                 + self.unchanged(st, self.d)), self.show()

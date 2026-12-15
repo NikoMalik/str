@@ -1304,14 +1304,14 @@ class StrCat(Writer):
 
     def c_strlen(self, prover, st):
         prover.prove(st, [('strlen is called on d', [S.not_(S.eq(st.gpr['rdi'], self.d))])], self.show())
-        self.length_result(st)
+        self.length_result(prover, st)
 
     def c_strlen_tail(self, prover, st):
         checks = strlen_tail_checks(self, st, self.d, const(64, 0), self.dnul)
         prover.prove(st, checks, self.show())
-        self.length_result(st, S.sub(st.gpr['rdi'], self.d))
+        self.length_result(prover, st, S.sub(st.gpr['rdi'], self.d))
 
-    def length_result(self, st, scanned=None):
+    def length_result(self, prover, st, scanned=None):
         if st.stores:
             raise Failure('strlen of d after stores')
         self.calls += 1
@@ -1321,7 +1321,7 @@ class StrCat(Writer):
             st.pc.append(S.ule(scanned, r))
         st.facts = getattr(st, 'facts', []) + [('d', const(64, 0), r)]
         st.dfront = r
-        X.call_return(st, r, 'c%d_' % self.calls)
+        X.call_return(st, r, 'c%d_' % self.calls, preserved=preserved_gprs(prover.img, st.rip))
 
     def copy_call(self, prover, st, what):
         dst, src = st.gpr['rdi'], st.gpr['rsi']
@@ -1347,7 +1347,7 @@ class StrCat(Writer):
         st.regions[0] = (self.base, S.lam(x, S.ite(S.and_(S.ule(q, x), S.ult(x, S.add(q, n))),
                                                   S.select(self.S, S.add(S.sub(self.s, self.sbase), S.sub(x, q))), S.select(old, x))))
         st.stores.append((dst, n, st.rip, S.TRUE, ('movs', src, self.S, S.sub(src, self.sbase))))
-        X.call_return(st, dst, 'c%d_' % self.calls)
+        X.call_return(st, dst, 'c%d_' % self.calls, preserved=preserved_gprs(prover.img, st.rip))
         return L
 
     def c_strcpy(self, prover, st):
@@ -1940,7 +1940,7 @@ class TruffleScan32:
         if st.gpr['rsp'] is X.RSP0:
             return tail_call(self, prover, st, pre)
         prover.later(prover.prove, st, pre, self.show())
-        X.call_return(st, self.r, 'c_')
+        X.call_return(st, self.r, 'c_', preserved=preserved_gprs(prover.img, st.rip))
 
     def early(self, a, n):
         return nonempty(n)
@@ -2078,9 +2078,9 @@ class Over:
             raise Failure('%d calls of %s on a path' % (len(got), name))
         return got[0]
 
-    def returns(self, st, rax):
+    def returns(self, prover, st, rax):
         self.calls += 1
-        X.call_return(st, rax, 'c%d_' % self.calls)
+        X.call_return(st, rax, 'c%d_' % self.calls, preserved=preserved_gprs(prover.img, st.rip))
 
     def tail(self, st):
         return st.gpr['rsp'] is X.RSP0
@@ -2102,8 +2102,8 @@ class Over:
         self.log(none, 'memchr', o, S.FALSE, r)
         st.pc += [S.ult(r, n), S.is_zero(S.select(o.arr, r)), S.ule(r, o.stop)]
         self.log(st, 'memchr', o, S.TRUE, r)
-        self.returns(st, S.add(p, r))
-        self.returns(none, const(64, 0))
+        self.returns(prover, st, S.add(p, r))
+        self.returns(prover, none, const(64, 0))
         prover.works[-1].append(none)
 
     def c_strnlen(self, prover, st):
@@ -2119,8 +2119,8 @@ class Over:
         self.log(none, 'strnlen', o, S.FALSE, r)
         st.pc += [S.ult(r, n), S.is_zero(S.select(o.arr, r)), S.ule(r, o.stop)]
         self.log(st, 'strnlen', o, S.TRUE, r)
-        self.returns(st, r)
-        self.returns(none, n)
+        self.returns(prover, st, r)
+        self.returns(prover, none, n)
         prover.works[-1].append(none)
 
     def c_strlen(self, prover, st):
@@ -2133,7 +2133,7 @@ class Over:
         L = var('len%d' % (self.calls + 1), 64)
         st.pc += [S.is_zero(S.select(o.arr, S.add(off, L))), S.ule(L, S.sub(o.stop, off))]
         self.log(st, 'strlen', o, off, L)
-        self.returns(st, L)
+        self.returns(prover, st, L)
 
     def span_call(self, prover, st, name, stops):
         p, setp = st.gpr['rdi'], st.gpr['rsi']
@@ -2146,7 +2146,7 @@ class Over:
         r = var('span%d' % (self.calls + 1), 64)
         st.pc += [S.ule(r, S.sub(o.stop, off)), stops(S.select(o.arr, S.add(off, r)))]
         self.log(st, name, o, off, r)
-        self.returns(st, r)
+        self.returns(prover, st, r)
 
     def c_strspn(self, prover, st):
         self.span_call(prover, st, 'strspn', lambda b: S.not_(member(self.inset, b)))
@@ -2171,7 +2171,7 @@ class Over:
         old, src = st.regions[od.k][1], st.regions[os_.k][1]
         st.regions[od.k] = (od.base, S.lam(x, S.ite(X.within(x, xd, n), S.select(src, S.add(xs, S.sub(x, xd))), S.select(old, x))))
         self.log(st, 'memcpy', od, xd, os_, xs, n)
-        self.returns(st, d)
+        self.returns(prover, st, d)
 
     def tail_only(self, prover, st, name):
         if not self.tail(st):
@@ -2445,6 +2445,99 @@ def has_bmi(func):
     # EVEX bundles pass the same AVX2 + BMI gate even for entries named *_sse42.
     return ('avx2' in cfg or 'avx512' in cfg or cfg.startswith('evex')
             or func.removesuffix('_jcc').endswith(('_avx2', '_evex', '_evex512')))
+
+
+CALLER_GPRS = ('rcx', 'rdx', 'rsi', 'rdi', 'r8', 'r9', 'r10', 'r11')
+TABLE_FAMILIES = ('copy_no', 'copy_of', 'copy_ob', 'fill', 'cmp', 'chr')
+
+
+def preserved_gprs(img, addr):
+    """Caller-saved GPRs provably untouched by every reachable instruction of addr in img."""
+    cache = getattr(img, '_preserved_gprs', None)
+    if cache is None:
+        cache = img._preserved_gprs = {}
+    if addr in cache:
+        return cache[addr]
+    import node as proof_node
+    slots = proof_node.table_slots()
+    table_base = img.symbols.get('str_table')
+    bundle_fields = {name for name, _, _ in proof_node.records()['str_bundle'].fields}
+    seen = set()
+    written = set()
+    todo = [addr]
+    lea_table = {}
+    while todo:
+        pc = todo.pop()
+        if pc in seen:
+            continue
+        seen.add(pc)
+        ins = img.decode(pc)
+        nxt = pc + ins['len']
+        w = {r['full'] for r in ins['regs'] if r['access'] in ('Write', 'ReadWrite', 'CondWrite')}
+        written.update(w & set(CALLER_GPRS))
+        mn = ins['mnemonic']
+        op0 = ins['ops'][0] if ins['ops'] else None
+        op1 = ins['ops'][1] if len(ins['ops']) > 1 else None
+        if mn == 'lea' and table_base is not None and op0 and op0['kind'] == 'Register' \
+                and op1 and op1['kind'] == 'Memory' and op1['mem'].get('rip_rel'):
+            lea_table[pc] = (op0['reg'], nxt + op1['mem']['disp'] - table_base)
+        flow = ins['flow']
+        if flow in ('Return', 'Exception'):
+            continue
+        if flow == 'Next':
+            todo.append(nxt)
+            continue
+        if flow == 'ConditionalBranch':
+            todo.append(nxt)
+            if ins.get('branch_target') is not None:
+                todo.append(ins['branch_target'])
+            continue
+        if flow in ('UnconditionalBranch', 'Call'):
+            if flow == 'Call':
+                todo.append(nxt)
+            tgt = ins.get('branch_target')
+            if tgt is None:
+                cache[addr] = frozenset()
+                return frozenset()
+            todo.append(tgt)
+            continue
+        if flow in ('IndirectBranch', 'IndirectCall'):
+            if flow == 'IndirectCall':
+                todo.append(nxt)
+            k = proof_node.entry_slot(img, pc)
+            if k is not None and 0 <= k < len(slots):
+                slot = slots[k]
+                if slot in bundle_fields:
+                    for impl in proof_node.slot_implementations(img, slot):
+                        todo.append(img.symbols[impl])
+                    continue
+                if slot in TABLE_FAMILIES:
+                    for name, a in img.symbols.items():
+                        base = name[4:] if name.startswith('jcc.') else name
+                        if base.startswith(slot + '_'):
+                            todo.append(a)
+                    continue
+            if op0 and op0['kind'] == 'Memory' and table_base is not None:
+                base_reg = op0['mem'].get('base')
+                disp = op0['mem'].get('disp', 0)
+                matched = [off + disp for lpc, (reg, off) in lea_table.items()
+                           if reg == base_reg and lpc < pc and pc - lpc <= 16]
+                if len(matched) == 1 and matched[0] % 8 == 0:
+                    k = matched[0] // 8
+                    if 0 <= k < len(slots) and slots[k] in TABLE_FAMILIES:
+                        fam = slots[k]
+                        for name, a in img.symbols.items():
+                            base = name[4:] if name.startswith('jcc.') else name
+                            if base.startswith(fam + '_'):
+                                todo.append(a)
+                        continue
+            cache[addr] = frozenset()
+            return frozenset()
+        cache[addr] = frozenset()
+        return frozenset()
+    res = frozenset(CALLER_GPRS) - written
+    cache[addr] = res
+    return res
 
 
 def contract_stops(spec, img, entry):

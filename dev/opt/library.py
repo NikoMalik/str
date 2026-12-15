@@ -306,6 +306,123 @@ def devirtualize_table(fn, config, table_fields):
     return changed
 
 
+def collect_slot_targets(dispatch, configs, table_fields, data_names=()):
+    """Map str_table byte offsets -> field names and every field -> all possible target symbols."""
+    table_slots = {}
+    slot_targets = {}
+    for fname, fty, foff in table_fields:
+        cnt = fty.size // 8
+        for i in range(cnt):
+            table_slots[foff + 8 * i] = fname
+        slot_targets.setdefault(fname, set())
+    for c in configs:
+        for fname in c.slots:
+            if fname in slot_targets:
+                slot_targets[fname].add(slot_target(c, fname))
+    table_sec = dispatch.data.sections.get('.data.str_table')
+    if table_sec is not None:
+        for r in table_sec.relocs:
+            if not r.symbol_is_section and r.offset in table_slots:
+                slot_targets[table_slots[r.offset]].add(r.symbol)
+    families = ('copy_no', 'copy_of', 'copy_ob', 'fill', 'cmp', 'chr')
+    for fn in dispatch.functions.values():
+        for fam in families:
+            if fn.name == 'pick_' + fam or fn.name.startswith('pick_' + fam + '_'):
+                for sym in referenced(fn):
+                    if sym not in data_names:
+                        slot_targets[fam].add(sym)
+    cand_sec = dispatch.data.sections.get('.data.rel.ro.str_candidates') or dispatch.data.sections.get('.rodata.str_candidates')
+    if cand_sec is not None and 'str_config' in dispatch.ast.records:
+        cfg_rec = dispatch.ast.records['str_config']
+        table_off = next(foff for fn_, _, foff in cfg_rec.fields if fn_ == 'table')
+        for r in cand_sec.relocs:
+            if not r.symbol_is_section:
+                in_cfg = r.offset % cfg_rec.size
+                if in_cfg >= table_off and (in_cfg - table_off) in table_slots:
+                    slot_targets[table_slots[in_cfg - table_off]].add(r.symbol)
+    kern_sec = dispatch.data.sections.get('.data.rel.ro.str_kernels') or dispatch.data.sections.get('.rodata.str_kernels')
+    if kern_sec is not None and 'str_kernel' in dispatch.ast.records:
+        k_rec = dispatch.ast.records['str_kernel']
+        fam_off = next(foff for fn_, _, foff in k_rec.fields if fn_ == 'family')
+        ptr_offs = {foff for fn_, _, foff in k_rec.fields if fn_ in ('copy', 'fill', 'cmp', 'chr')}
+        for r in kern_sec.relocs:
+            if not r.symbol_is_section and (r.offset % k_rec.size) in ptr_offs:
+                base = r.offset - (r.offset % k_rec.size)
+                fam_id = int.from_bytes(kern_sec.data[base + fam_off:base + fam_off + 4], 'little')
+                if 0 <= fam_id < len(families):
+                    slot_targets[families[fam_id]].add(r.symbol)
+    return table_slots, slot_targets
+
+
+def ir_call_keys(fn, table_slots):
+    """Collect call/tail target keys referenced by IR call instructions in fn."""
+    keys = set()
+    for b in fn.blocks:
+        for op in b.ops:
+            if op.kind != 'call':
+                continue
+            c = op.args[0].op
+            if c.kind == 'sym':
+                keys.add(c.attrs['name'])
+            elif c.kind == 'load' and table_slots:
+                addr = c.args[0].op
+                off = None
+                if addr.kind == 'sym' and addr.attrs['name'] == 'str_table':
+                    off = 0
+                elif addr.kind == 'ptradd':
+                    p, delta = addr.args
+                    if p.op.kind == 'sym' and p.op.attrs['name'] == 'str_table':
+                        if delta.const is not None:
+                            off = delta.const
+                        elif delta.op.kind == 'add' and delta.op.args[1].const is not None:
+                            off = delta.op.args[1].const
+                    elif p.op.kind == 'ptradd' and p.op.args[0].op.kind == 'sym' \
+                            and p.op.args[0].op.attrs['name'] == 'str_table' and p.op.args[1].const is not None:
+                        off = p.op.args[1].const
+                if off is not None and off in table_slots:
+                    keys.add('str_table.' + table_slots[off])
+    return keys
+
+
+def tarjan_sccs(nodes, edges):
+    """Return SCCs in bottom-up topological order (callees before callers)."""
+    index = {}
+    lowlink = {}
+    stack = []
+    on_stack = set()
+    order = []
+    counter = [0]
+
+    def strongconnect(v):
+        index[v] = lowlink[v] = counter[0]
+        counter[0] += 1
+        stack.append(v)
+        on_stack.add(v)
+        for w in edges.get(v, ()):
+            if w not in nodes:
+                continue
+            if w not in index:
+                strongconnect(w)
+                if lowlink[w] < lowlink[v]:
+                    lowlink[v] = lowlink[w]
+            elif w in on_stack and index[w] < lowlink[v]:
+                lowlink[v] = index[w]
+        if lowlink[v] == index[v]:
+            comp = []
+            while True:
+                w = stack.pop()
+                on_stack.remove(w)
+                comp.append(w)
+                if w == v:
+                    break
+            order.append(comp)
+
+    for v in nodes:
+        if v not in index:
+            strongconnect(v)
+    return order
+
+
 def build_library(source, archive, out, defines, phases, abi, variants=None, includes=None):
     units = UNITS
     if abi == 'wasm2o':
@@ -436,7 +553,12 @@ def build_library(source, archive, out, defines, phases, abi, variants=None, inc
     functions = [f for f in functions if (f[0], f[2].name) in reached]
     for unit, _ in units:
         report.append('%s: %d functions' % (unit, sum(1 for f in functions if f[0] == unit)))
-    data, exported, groups, lint = build_object(modules, functions, api_names(modules), abi, variants=variants)
+    data_names = {x.name for m in modules.values() for x in m.data.symbols if x.type == 'STT_OBJECT'}
+    table_slots, slot_targets = collect_slot_targets(modules['dispatch'], configs, table_fields, data_names=data_names)
+    data, exported, groups, lint = build_object(
+        modules, functions, api_names(modules), abi, variants=variants,
+        table_slots=table_slots, slot_targets=slot_targets,
+    )
     for g, (start, size, pages) in groups.items():
         report.append('%s: %d bytes at %#x, %d pages' % (g, size, start, pages))
     report.append(lint)
@@ -466,43 +588,163 @@ def api_names(modules):
 LOW_YMM_ZMM = re.compile(r'%[yz]mm(?:[0-9]|1[0-5])(?![0-9])')
 
 
-def verify_codegen(compiled_placed):
+def verify_codegen(compiled_placed, table_slots=None, slot_targets=None):
     """Hard compile-time machine-code safety lints on every emitted function:
       1. Zero %zmm instructions outside evex512.
       2. Zero vzeroupper in sse2/sse42/evex/evex512; zero low-bank %ymm0..15/%zmm0..15 in evex/evex512.
       3. Zero VEX/EVEX encodings in sse2/sse42; zero EVEX encodings in avx2.
       4. Zero uncovered Intel JCC erratum 32B-boundary crossings in jcc-padded functions.
+      5. Every non-tail call's assumed GPR clobber mask covers all caller-saved GPRs written
+         transitively by the decoded machine bytes of every reachable callee / str_table candidate.
     """
     import x86
+    caller_saved = frozenset(mir.abi.caller_saved)
+    table_slots = table_slots or {}
+    slot_targets = slot_targets or {}
+    items = [entry if len(entry) == 8 else (*entry, None, ()) for entry in compiled_placed]
+    fn_nodes = {(unit, fn.name) for unit, _, fn, *_ in items}
+    by_name = {}
+    for unit, _, fn, *_ in items:
+        by_name.setdefault(fn.name, []).append((unit, fn.name))
+
+    def resolve_key(unit, key):
+        if key is None:
+            return None
+        if key.startswith('str_table.'):
+            f = key[10:]
+            return ('table', f) if f in slot_targets else None
+        if (unit, key) in fn_nodes:
+            return (unit, key)
+        cands = by_name.get(key, ())
+        return cands[0] if len(cands) == 1 else None
+
+    direct_writes = {}
+    edges = {}
+    unknown_out = set()
     checked = 0
-    for unit, isa, fn, jcc, start, code in compiled_placed:
+    for unit, isa, fn, jcc, start, code, mf, relocs in items:
         checked += 1
+        node = (unit, fn.name)
+        writes = set()
+        node_edges = set()
         insns = x86.decode(code, start)
+        reloc_list = [(start + off, rtype, sym, addend) for off, rtype, sym, addend in relocs]
+        lea_table = {}
         for i, ins in enumerate(insns):
             mn = ins['mnemonic']
             enc = ins['encoding']
             gas = ins['gas']
+            lo, end = ins['offset'], ins['offset'] + ins['len']
             if isa != 'evex512' and '%zmm' in gas:
-                raise ValueError('codegen lint: %s (%s) uses %%zmm at %#x: %s' % (fn.name, isa, ins['offset'], gas))
+                raise ValueError('codegen lint: %s (%s) uses %%zmm at %#x: %s' % (fn.name, isa, lo, gas))
             if isa in ('sse2', 'sse42', 'evex', 'evex512') and mn == 'vzeroupper':
-                raise ValueError('codegen lint: %s (%s) emits vzeroupper at %#x' % (fn.name, isa, ins['offset']))
+                raise ValueError('codegen lint: %s (%s) emits vzeroupper at %#x' % (fn.name, isa, lo))
             if isa in ('evex', 'evex512') and LOW_YMM_ZMM.search(gas):
-                raise ValueError('codegen lint: %s (%s) uses low-bank vector register at %#x: %s' % (fn.name, isa, ins['offset'], gas))
+                raise ValueError('codegen lint: %s (%s) uses low-bank vector register at %#x: %s' % (fn.name, isa, lo, gas))
             if isa in ('sse2', 'sse42') and enc in ('VEX', 'EVEX'):
-                raise ValueError('codegen lint: %s (%s) uses %s encoding at %#x: %s' % (fn.name, isa, enc, ins['offset'], gas))
+                raise ValueError('codegen lint: %s (%s) uses %s encoding at %#x: %s' % (fn.name, isa, enc, lo, gas))
             if isa == 'avx2' and enc == 'EVEX':
-                raise ValueError('codegen lint: %s (%s) uses EVEX encoding at %#x: %s' % (fn.name, isa, ins['offset'], gas))
+                raise ValueError('codegen lint: %s (%s) uses EVEX encoding at %#x: %s' % (fn.name, isa, lo, gas))
             if jcc and ins['flow'] in ('ConditionalBranch', 'UnconditionalBranch', 'Call', 'IndirectCall', 'Return', 'IndirectBranch'):
-                lo, end = ins['offset'], ins['offset'] + ins['len']
+                jlo = lo
                 if ins['flow'] == 'ConditionalBranch' and i and insns[i - 1]['mnemonic'] in asm.FUSIBLE:
-                    lo = insns[i - 1]['offset']
+                    jlo = insns[i - 1]['offset']
                 # Ending exactly on the boundary also triggers the erratum.
-                if lo // 32 != end // 32:
-                    raise ValueError('codegen lint: %s has JCC 32B crossing at %#x..%#x (%s)' % (fn.name, lo, end, gas))
-    return 'lint: OK (%d functions: 0 zmm leaks, 0 evex vzeroupper/low-bank, 0 illegal encodings, 0 jcc crossings)' % checked
+                if jlo // 32 != end // 32:
+                    raise ValueError('codegen lint: %s has JCC 32B crossing at %#x..%#x (%s)' % (fn.name, jlo, end, gas))
+            written = {r['full'] for r in ins['regs'] if r['access'] in ('Write', 'ReadWrite', 'CondWrite')}
+            writes.update(written & caller_saved)
+            ins_relocs = [r for r in reloc_list if lo <= r[0] < end]
+            if mn == 'lea' and ins_relocs and ins_relocs[0][2] == 'str_table' and len(written) == 1:
+                roff, _, _, addend = ins_relocs[0]
+                lea_table[next(iter(written))] = addend + (end - roff)
+            else:
+                for reg in written:
+                    lea_table.pop(reg, None)
+            if ins['flow'] in ('Call', 'UnconditionalBranch', 'IndirectCall', 'IndirectBranch'):
+                if ins['flow'] == 'UnconditionalBranch' and not ins_relocs:
+                    tgt = ins.get('branch_target')
+                    if tgt is not None and start <= tgt < start + len(code):
+                        lea_table.clear()
+                        continue
+                resolved = None
+                if ins_relocs:
+                    roff, _, sym, addend = ins_relocs[0]
+                    if sym == 'str_table':
+                        disp = addend + (end - roff)
+                        field = table_slots.get(disp)
+                        resolved = ('table', field) if field in slot_targets else None
+                    else:
+                        resolved = resolve_key(unit, sym)
+                elif ins['flow'] in ('IndirectCall', 'IndirectBranch') and ins['mems']:
+                    mem = ins['mems'][0]
+                    if mem['base'] in lea_table:
+                        disp = lea_table[mem['base']] + mem['disp']
+                        field = table_slots.get(disp)
+                        resolved = ('table', field) if field in slot_targets else None
+                if resolved is None:
+                    unknown_out.add(node)
+                else:
+                    node_edges.add(resolved)
+                lea_table.clear()
+            elif ins['flow'] != 'Next':
+                lea_table.clear()
+        direct_writes[node] = writes
+        edges[node] = node_edges
+
+    for field, targets in slot_targets.items():
+        tnode = ('table', field)
+        direct_writes[tnode] = set()
+        tedges = set()
+        if not targets:
+            unknown_out.add(tnode)
+        for t in targets:
+            rn = resolve_key('dispatch', t)
+            if rn is None:
+                unknown_out.add(tnode)
+            else:
+                tedges.add(rn)
+        edges[tnode] = tedges
+
+    actual = {n: (set(caller_saved) if n in unknown_out else set(w)) for n, w in direct_writes.items()}
+    changed = True
+    while changed:
+        changed = False
+        for n, es in edges.items():
+            before = len(actual[n])
+            for e in es:
+                actual[n].update(actual.get(e, caller_saved))
+            if len(actual[n]) != before:
+                changed = True
+
+    calls_checked = 0
+    narrowed = 0
+    for unit, isa, fn, jcc, start, code, mf, relocs in items:
+        if mf is None:
+            continue
+        for b in mf.blocks:
+            for ins in b.ins:
+                if ins.kind != 'call':
+                    continue
+                calls_checked += 1
+                assumed = ins.imp_def & caller_saved
+                if len(assumed) < len(caller_saved):
+                    narrowed += 1
+                rn = resolve_key(unit, ins.call_key)
+                needed = actual.get(rn, caller_saved) if rn is not None else caller_saved
+                if not (needed <= assumed):
+                    raise ValueError(
+                        'codegen lint: %s calls %s assuming preserved %s, but machine code writes %s' % (
+                            fn.name, ins.call_key, sorted(caller_saved - assumed), sorted(needed - assumed),
+                        )
+                    )
+    return (
+        'lint: OK (%d functions, %d calls/%d IPA-narrowed: 0 zmm leaks, 0 evex vzeroupper/low-bank, '
+        '0 illegal encodings, 0 jcc crossings, 0 clobber violations)' % (checked, calls_checked, narrowed)
+    )
 
 
-def build_object(modules, functions, api, abi='sysv', variants=None):
+def build_object(modules, functions, api, abi='sysv', variants=None, table_slots=None, slot_targets=None):
     obj = Object()
     for unit, m in modules.items():
         for name, section in m.data.sections.items():
@@ -519,7 +761,91 @@ def build_object(modules, functions, api, abi='sysv', variants=None):
     pools, pool_offsets, pool_symbols = {}, {}, []
     strings = {}
     regions = []
-    prepared = [(unit, isa, fn, prof, jcc, group, prepare_function(fn, isa, profile=prof)) for unit, isa, fn, prof, jcc, group in functions]
+    caller_saved = frozenset(mir.abi.caller_saved)
+    table_slots = table_slots or {}
+    slot_targets = slot_targets or {}
+    fn_by_key = {(unit, fn.name): (unit, isa, fn, prof, jcc, group) for unit, isa, fn, prof, jcc, group in functions}
+    fn_names = {}
+    for unit, _, fn, *_ in functions:
+        fn_names.setdefault(fn.name, []).append((unit, fn.name))
+
+    def resolve_ir_key(unit, key):
+        if key.startswith('str_table.'):
+            f = key[10:]
+            return ('table', f) if f in slot_targets else None
+        if (unit, key) in fn_by_key:
+            return (unit, key)
+        cands = fn_names.get(key, ())
+        return cands[0] if len(cands) == 1 else None
+
+    if variants:
+        prepared = [(unit, isa, fn, prof, jcc, group, prepare_function(fn, isa, profile=prof, table_slots=table_slots))
+                    for unit, isa, fn, prof, jcc, group in functions]
+    else:
+        nodes = list(fn_by_key.keys()) + [('table', f) for f in slot_targets]
+        node_set = set(nodes)
+        cg = {}
+        for unit, _, fn, prof, *_ in functions:
+            key = (unit, fn.name)
+            p = normalize_profile(prof)
+            tfn = fn.attrs['pre_merge_ivs'] if not p.get('merge_ivs', True) and 'pre_merge_ivs' in fn.attrs else fn
+            es = set()
+            for ck in ir_call_keys(tfn, table_slots):
+                rn = resolve_ir_key(unit, ck)
+                if rn is not None:
+                    es.add(rn)
+            cg[key] = es
+        for f, targets in slot_targets.items():
+            es = set()
+            for t in targets:
+                rn = resolve_ir_key('dispatch', t)
+                if rn is not None:
+                    es.add(rn)
+            cg[('table', f)] = es
+
+        node_clobbers = {}
+        mf_of = {}
+        for comp in tarjan_sccs(node_set, cg):
+            cyclic = len(comp) > 1 or (len(comp) == 1 and comp[0] in cg.get(comp[0], ()))
+            if cyclic:
+                for n in comp:
+                    node_clobbers[n] = set(caller_saved)
+            for n in comp:
+                if n[0] == 'table':
+                    field = n[1]
+                    targets = slot_targets.get(field, ())
+                    if not targets:
+                        node_clobbers[n] = set(caller_saved)
+                    else:
+                        u = set()
+                        for t in targets:
+                            rn = resolve_ir_key('dispatch', t)
+                            u.update(node_clobbers.get(rn, caller_saved) if rn is not None else caller_saved)
+                        node_clobbers[n] = u
+                    continue
+                unit, isa, fn, prof, jcc, group = fn_by_key[n]
+                local_clobbers = {'str_table.' + f: node_clobbers[('table', f)]
+                                  for f in slot_targets if ('table', f) in node_clobbers}
+                for name, cands in fn_names.items():
+                    if len(cands) == 1 and cands[0] in node_clobbers:
+                        local_clobbers[name] = node_clobbers[cands[0]]
+                for u2, name in fn_by_key:
+                    if u2 == unit and (u2, name) in node_clobbers:
+                        local_clobbers[name] = node_clobbers[(u2, name)]
+                mf = prepare_function(fn, isa, profile=prof, call_clobbers=local_clobbers, table_slots=table_slots)
+                mf_of[n] = mf
+                if not cyclic:
+                    clob = set()
+                    for b in mf.blocks:
+                        for ins in b.ins:
+                            if ins.kind in ('call', 'tail'):
+                                rn = resolve_ir_key(unit, ins.call_key) if ins.call_key else None
+                                clob.update(node_clobbers.get(rn, caller_saved) if rn is not None else caller_saved)
+                            else:
+                                clob.update(r for r in ins.defs() if isinstance(r, str) and r in caller_saved)
+                    node_clobbers[n] = clob
+        prepared = [(unit, isa, fn, prof, jcc, group, mf_of[(unit, fn.name)])
+                    for unit, isa, fn, prof, jcc, group in functions]
     clean_tails = {fn.name for _, _, fn, _, _, _, mf in prepared if always_cleans_ymm(mf)}
     compiled = [(unit, isa, fn, group, jcc, *finish_function(mf, jcc_align=jcc, clean_tails=clean_tails, profile=prof))
                 for unit, isa, fn, prof, jcc, group, mf in prepared]
@@ -534,7 +860,7 @@ def build_object(modules, functions, api, abi='sysv', variants=None):
                 vname = '%s__v__%s' % (fn.name, v['name'])
                 vprof = resolve_phase(normalize_profile(v), fn.name.partition('.')[0])
                 vfn = copy_function(fn, vname, {})
-                vmf = prepare_function(vfn, isa, profile=vprof)
+                vmf = prepare_function(vfn, isa, profile=vprof, table_slots=table_slots)
                 vmf, vcode, vrelocs = finish_function(vmf, jcc_align=jcc, clean_tails=clean_tails, profile=vprof)
                 key = (vcode, tuple(vrelocs))
                 if key in seen:
@@ -562,7 +888,7 @@ def build_object(modules, functions, api, abi='sysv', variants=None):
             g[1] = len(text) - g[0]
             g[2] = (len(text) - 1) // 4096 - g[0] // 4096 + 1
         entry = start + mf.entry_offset
-        compiled_placed.append((unit, isa, fn, jcc, start, code))
+        compiled_placed.append((unit, isa, fn, jcc, start, code, mf, relocs))
         if (unit, fn.name) in placed:
             raise ValueError('%s: %s twice' % (unit, fn.name))
         placed[(unit, fn.name)] = entry
@@ -626,7 +952,7 @@ def build_object(modules, functions, api, abi='sysv', variants=None):
                    + [x for x in func_symbols if x.bind == 'STB_LOCAL'] + data_globals + [x for x in func_symbols if x.bind != 'STB_LOCAL'])
     if abi == 'wasm2o':
         for_wasm2o(obj, regions)
-    lint = verify_codegen(compiled_placed)
+    lint = verify_codegen(compiled_placed, table_slots=table_slots, slot_targets=slot_targets)
     return (*write_object(obj), {g: tuple(v) for g, v in groups.items()}, lint)
 
 

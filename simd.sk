@@ -572,6 +572,7 @@ pub fn strnlen(s: *const u8, n: usize) -> usize {
 
 @isa(avx2, evex)
 @requires(from >= s)
+@cold
 pub fn strnlen_large(s: *const u8, from: *const u8, n_in: usize) -> usize {
     var n = n_in
 

@@ -120,13 +120,13 @@ class Slot:
 
 
 class Ins:
-    __slots__ = ('op', 'ops', 'acc', 'cc', 'imp_def', 'imp_use', 'mask', 'zero', 'kind', 'rep')
+    __slots__ = ('op', 'ops', 'acc', 'cc', 'imp_def', 'imp_use', 'mask', 'zero', 'kind', 'rep', 'call_key')
 
-    def __init__(self, op, ops=(), acc='', cc=None, imp_def=(), imp_use=(), mask=None, zero=False, kind=None, rep=None):
+    def __init__(self, op, ops=(), acc='', cc=None, imp_def=(), imp_use=(), mask=None, zero=False, kind=None, rep=None, call_key=None):
         self.op, self.ops, self.cc = op, list(ops), cc
         self.acc = acc.split() if isinstance(acc, str) else list(acc)
         self.imp_def, self.imp_use = set(imp_def), set(imp_use)
-        self.mask, self.zero, self.kind, self.rep = mask, zero, kind, rep
+        self.mask, self.zero, self.kind, self.rep, self.call_key = mask, zero, kind, rep, call_key
 
     def uses(self):
         out = []

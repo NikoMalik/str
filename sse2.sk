@@ -639,6 +639,7 @@ pub fn strnlen_sse2(s: *const u8, n: usize) -> usize {
     return str_table.strnlen_large(s, s, n)
 }
 
+@cold
 pub fn strnlen_large_sse2(s: *const u8, from: *const u8, n_in: usize) -> usize {
     var n = n_in
 

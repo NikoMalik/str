@@ -77,9 +77,11 @@ def permute_ternary(imm, perm):
 
 
 class ISel:
-    def __init__(self, fn, isa, profile=None):
+    def __init__(self, fn, isa, profile=None, call_clobbers=None, table_slots=None):
         self.fn, self.isa = fn, isa
         self.profile = normalize_profile(profile)
+        self.call_clobbers = call_clobbers
+        self.table_slots = table_slots or {}
         self.vex = isa in ('avx2', 'evex', 'evex512')
         self.evex = isa in ('evex', 'evex512')
         self.bmi = isa in ('avx2', 'evex', 'evex512')
@@ -1569,6 +1571,29 @@ class ISel:
         if bits == 32:
             self.clean32.add(dst.r)
 
+    def call_key_of(self, callee):
+        op = callee.op
+        if op.kind == 'sym':
+            return op.attrs['name']
+        if op.kind == 'load' and self.table_slots:
+            addr = op.args[0].op
+            off = None
+            if addr.kind == 'sym' and addr.attrs['name'] == 'str_table':
+                off = 0
+            elif addr.kind == 'ptradd':
+                p, delta = addr.args
+                if p.op.kind == 'sym' and p.op.attrs['name'] == 'str_table':
+                    if delta.const is not None:
+                        off = delta.const
+                    elif delta.op.kind == 'add' and delta.op.args[1].const is not None:
+                        off = delta.op.args[1].const
+                elif p.op.kind == 'ptradd' and p.op.args[0].op.kind == 'sym' \
+                        and p.op.args[0].op.attrs['name'] == 'str_table' and p.op.args[1].const is not None:
+                    off = p.op.args[1].const
+            if off is not None and off in self.table_slots:
+                return 'str_table.' + self.table_slots[off]
+        return None
+
     def sel_call(self, op):
         callee = op.args[0]
         args = op.args[1:]
@@ -1619,13 +1644,20 @@ class ISel:
             target = self.mem_operand(callee.op.args[0], 8)
         else:
             target = Reg(self.vreg(callee), 64)
-        ins = self.emit('jmp' if tail else 'call', target, acc='r', kind='tail' if tail else 'call')
+        ckey = self.call_key_of(callee)
+        ins = self.emit('jmp' if tail else 'call', target, acc='r', kind='tail' if tail else 'call', call_key=ckey)
         ins.imp_use = {preg for preg, _ in moves}
         if tail:
             self.tail_done = True
             self.block.tail = True
             return
-        ins.imp_def = set(mir.abi.caller_saved) | set(VEC) | set(MASK) | {FLAGS}
+        if self.call_clobbers is not None and ckey is not None and ckey in self.call_clobbers:
+            gpr_clob = set(self.call_clobbers[ckey])
+            if op.result is not None and not op.result.ty.is_vec:
+                gpr_clob.add('rax')
+        else:
+            gpr_clob = set(mir.abi.caller_saved)
+        ins.imp_def = gpr_clob | set(VEC) | set(MASK) | {FLAGS}
         if op.result is not None:
             v = op.result
             if v.ty.is_vec:
@@ -1989,5 +2021,5 @@ class ISel:
 INVERT_CC = {'e': 'ne', 'ne': 'e', 'b': 'ae', 'ae': 'b', 'a': 'be', 'be': 'a', 'l': 'ge', 'ge': 'l', 'g': 'le', 'le': 'g'}
 
 
-def select(fn, isa, profile=None):
-    return ISel(fn, isa, profile=profile).run()
+def select(fn, isa, profile=None, call_clobbers=None, table_slots=None):
+    return ISel(fn, isa, profile=profile, call_clobbers=call_clobbers, table_slots=table_slots).run()

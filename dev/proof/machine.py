@@ -307,10 +307,11 @@ def write_byte(st, addr, v):
         st.mem = S.store(st.mem, addr, v)
 
 
-def call_return(st, rax, prefix):
+def call_return(st, rax, prefix, preserved=()):
     st.fresh = prefix
     for r in ('rcx', 'rdx', 'rsi', 'rdi', 'r8', 'r9', 'r10', 'r11'):
-        st.gpr[r] = var(prefix + r, 64)
+        if r not in preserved:
+            st.gpr[r] = var(prefix + r, 64)
     st.gpr['rax'] = rax
     st.vec, st.k, st.flags = {}, {}, {}
     target = pop64(st)

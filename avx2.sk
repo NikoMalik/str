@@ -76,12 +76,14 @@ fn truffle_scan(from: *const u8, s: *const u8, low16: v16, high16: v16, members:
 }
 
 @noinline
+@cold
 fn truffle_scan32(from: *const u8, s: *const u8, set1: v16, set2: v16, count: usize, members: bool) -> usize {
     let (low, high) = truffle_tables32(set1, set2, count, members)
     return truffle_scan(from, s, low, high, members)
 }
 
 @noinline
+@cold
 fn truffle_scan_long(from: *const u8, s: *const u8, set: *const u8, members: bool) -> usize {
     let (low, high) = truffle_tables(set, members)
     return truffle_scan(from, s, low, high, members)
@@ -421,6 +423,7 @@ fn copy_by(way: i32, p0: *u8, stop: *u8, s0: *const u8) {
 
 @kernel(copy_no, 8..63)
 @returns(d)
+@cold
 pub fn copy_no_probe_avx2(d: *u8, s: *const u8, n: usize) -> *void {
     let h0 = v32.load(s)
     let h1 = v32.load(s + 32)

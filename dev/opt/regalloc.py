@@ -37,7 +37,13 @@ class Allocator:
     def __init__(self, mf, cls, prefer, aggressive=True):
         self.mf, self.cls, self.aggressive = mf, cls, aggressive
         if cls == 'gpr':
-            self.pool = mir.abi.caller_saved + mir.abi.callee_saved
+            if mf.attrs.get('cold'):
+                # Cold slow-path helpers preserve r9..r11 (using callee-saved GPRs
+                # instead) so they never pollute IPA clobber masks of hot callers.
+                preserve = frozenset({'r9', 'r10', 'r11'})
+                self.pool = [r for r in mir.abi.caller_saved if r not in preserve] + mir.abi.callee_saved
+            else:
+                self.pool = mir.abi.caller_saved + mir.abi.callee_saved
         elif cls == 'vec':
             self.pool = [v for v in (VEC if mf.isa in ('evex', 'evex512') else VEC[:16]) if v not in mir.abi.reserved]
         else:

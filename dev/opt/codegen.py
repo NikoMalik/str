@@ -301,11 +301,11 @@ def strip_assumes(fn):
         ir_dead_code(fn)
 
 
-def prepare_function(fn, isa, profile=None):
+def prepare_function(fn, isa, profile=None, call_clobbers=None, table_slots=None):
     p = normalize_profile(profile)
     target_fn = fn.attrs['pre_merge_ivs'] if not p.get('merge_ivs', True) and 'pre_merge_ivs' in fn.attrs else fn
     strip_assumes(target_fn)
-    mf = select(target_fn, isa, profile=p)
+    mf = select(target_fn, isa, profile=p, call_clobbers=call_clobbers, table_slots=table_slots)
     allocate(mf)
     dead_code(mf)
     hoist_latch_copies(mf)
@@ -331,6 +331,6 @@ def finish_function(mf, phase=None, jcc_align=False, clean_tails=(), profile=Non
     return mf, code, relocs
 
 
-def compile_function(fn, isa, phase=None, jcc_align=False, clean_tails=(), profile=None):
-    mf = prepare_function(fn, isa, profile=profile)
+def compile_function(fn, isa, phase=None, jcc_align=False, clean_tails=(), profile=None, call_clobbers=None, table_slots=None):
+    mf = prepare_function(fn, isa, profile=profile, call_clobbers=call_clobbers, table_slots=table_slots)
     return finish_function(mf, phase=phase, jcc_align=jcc_align, clean_tails=clean_tails, profile=profile)

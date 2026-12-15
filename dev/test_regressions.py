@@ -58,6 +58,27 @@ class CodegenTest(unittest.TestCase):
         for bundle in ('base', 'avx2_jcc', 'evex', 'evex_jcc'):
             self.assertEqual(resolve_phase(normalize(None), bundle)['phase'], 'auto32')
 
+    def test_ipa_clobber_verification(self):
+        from opt.mir import Ins
+
+        # Callee writes %r10 (41 ba 01 00 00 00 = movl $1, %r10d; c3 = ret).
+        callee_code = bytes.fromhex('41 ba 01 00 00 00 c3')
+        caller_code = bytes.fromhex('e8 00 00 00 00 c3')
+        good_call = Ins('call', kind='call', imp_def={'rax', 'r10'}, call_key='callee')
+        bad_call = Ins('call', kind='call', imp_def={'rax'}, call_key='callee')
+        good_mf = SimpleNamespace(blocks=[SimpleNamespace(ins=[good_call])])
+        bad_mf = SimpleNamespace(blocks=[SimpleNamespace(ins=[bad_call])])
+        callee_entry = ('u', 'sse2', SimpleNamespace(name='callee'), False, 0x100, callee_code, None, ())
+        verify_codegen([
+            callee_entry,
+            ('u', 'sse2', SimpleNamespace(name='caller'), False, 0x200, caller_code, good_mf, [(1, 'R_X86_64_PC32', 'callee', -4)]),
+        ])
+        with self.assertRaisesRegex(ValueError, 'clobber|writes'):
+            verify_codegen([
+                callee_entry,
+                ('u', 'sse2', SimpleNamespace(name='caller'), False, 0x200, caller_code, bad_mf, [(1, 'R_X86_64_PC32', 'callee', -4)]),
+            ])
+
 
 class BuildTest(unittest.TestCase):
     def test_share_only_equal_tables(self):

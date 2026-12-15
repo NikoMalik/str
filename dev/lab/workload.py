@@ -54,7 +54,7 @@ PAGE = 4096
 # are inside TRACE_SRC, as they were in the generator this one comes from: how
 # far a trace reaches over memory is part of what it measures, and the objects
 # the blocks need are placed past it so that adding them moves nothing.
-SRC_SIZE = 36 << 20
+SRC_SIZE = 40 << 20
 TRACE_SRC = 8 << 20
 DST_SIZE = 2 << 20
 BIG_POOL = 16 << 20
@@ -799,7 +799,7 @@ def span_of(pool, off, set_off, inside):
     return i
 
 
-def generate(seed=1, records=RECORDS):
+def generate(seed=1, records=RECORDS, include_real=True):
     rng = random.Random(seed)
     src, dst = Pool(SRC_SIZE), Pool(DST_SIZE)
 
@@ -882,7 +882,7 @@ def generate(seed=1, records=RECORDS):
     full_trace = [with_tail(op) for op in rng.choices(ops, weights, k=records)]
     trace += add('full', full_trace, passes=1, flags=SEG_BIG)
 
-    real_calls = real_trace_block(rng, src, dst)
+    real_calls = real_trace_block(rng, src, dst) if include_real else []
     if real_calls:
         trace += add('real', real_calls, passes=4, flags=SEG_BIG)
 
@@ -908,19 +908,25 @@ def generate(seed=1, records=RECORDS):
                 bg_i += 1
         trace += add('boost.' + op, bblock[:BOOST_RECORDS], passes=4)
 
-    # Per-function acceptance traces for derived.sk wrappers (appended last so
-    # all existing segments stay bit-identical).
+    # Per-function acceptance traces for derived.sk wrappers (appended after
+    # existing segments so full, real, and prim.* RNG streams stay bit-identical).
     for op in DERIVED_PRIMS:
         dblock = [body(op) for _ in range(DERIVED_RECORDS)]
         dpasses = 8 if op in ('strstr', 'memmem') else 16
         trace += add('derived.' + op, dblock, passes=dpasses, flags=0)
 
+    # Trace-free procedural workload emulator (appended last so all prior
+    # segments keep bit-identical RNG streams).
+    import emu
+    emu_calls = emu.generate_emu(src, dst, SRC_SIZE, DST_SIZE, BIG_POOL, seed=seed + 2025)
+    trace += add('emu', emu_calls, passes=4, flags=SEG_BIG)
+
     verify(src.data, dst.data, trace, full_from=full_from)
     return bytes(src.data), bytes(dst.data), trace, calls, blocks, cut
 
 
-def write(path, seed=1):
-    src, dst, trace, calls, blocks, cut = generate(seed)
+def write(path, seed=1, include_real=True):
+    src, dst, trace, calls, blocks, cut = generate(seed, include_real=include_real)
     with open(path, 'wb') as f:
         head = PAGE
         src_off, dst_off = head, head + align(len(src))
@@ -937,9 +943,14 @@ def write(path, seed=1):
 
 
 def main():
-    out = Path(sys.argv[1])
+    args = sys.argv[1:]
+    include_real = True
+    if '--no-traces' in args:
+        include_real = False
+        args = [a for a in args if a != '--no-traces']
+    out = Path(args[0])
     out.parent.mkdir(parents=True, exist_ok=True)
-    trace, calls, blocks, cut = write(out)
+    trace, calls, blocks, cut = write(out, include_real=include_real)
     sizes = sorted(size_of(r) for r in trace[:calls])
     counts = {}
     for record in trace[:calls]:

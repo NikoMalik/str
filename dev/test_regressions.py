@@ -553,6 +553,48 @@ class LabTest(unittest.TestCase):
             slower = {'memcpy': {'base': 'a', 'stage1': {'b': 100}}}
             self.assertIsNone(tune.choose_winners([run, run, slower], variants)['memcpy']['chosen'])
 
+    def test_emu_determinism_validity_and_microarch_properties(self):
+        import emu
+        import workload as wm
+
+        src1, dst1 = wm.Pool(8 << 20), wm.Pool(wm.DST_SIZE)
+        recs1 = emu.generate_emu(src1, dst1, wm.SRC_SIZE, wm.DST_SIZE, wm.BIG_POOL, seed=42, total_calls=32768, phase_len=4096)
+        src2, dst2 = wm.Pool(8 << 20), wm.Pool(wm.DST_SIZE)
+        recs2 = emu.generate_emu(src2, dst2, wm.SRC_SIZE, wm.DST_SIZE, wm.BIG_POOL, seed=42, total_calls=32768, phase_len=4096)
+        self.assertEqual(recs1, recs2)
+        self.assertEqual(bytes(src1.data[:src1.pos]), bytes(src2.data[:src2.pos]))
+
+        # Every record must pass bench.c's exact contract check in workload.verify()
+        wm.verify(src1.data, dst1.data, recs1, full_from=0)
+
+        sig = emu.extract_signature(recs1, bytes(src1.data))
+        self.assertGreater(sig['self_trans'], 0.60)
+        self.assertGreater(sig['sz_ac'][1], 0.65)
+        self.assertGreater(sig['locality'][0], 0.70)
+        self.assertGreater(sig['cl_locality'][0], 0.35)
+        # Broad diagnostic coverage: core + derived ops present
+        ops_present = {r[0] for r in recs1}
+        for req in ('memcpy', 'memmove', 'memmove_overlap', 'memset', 'memcmp', 'strlen', 'strcmp', 'memchr', 'strcpy', 'strcspn', 'strstr'):
+            self.assertIn(req, ops_present)
+
+    def test_emu_structural_fidelity_beats_iid(self):
+        import emu
+        import workload as wm
+
+        if not wm.REAL_PACK.exists():
+            self.skipTest('real_calls.bin.xz not present')
+        src, dst, trace, calls, blocks, _ = wm.generate(seed=1, records=32768)
+        seg_map = {name: (first, count) for name, first, count, _, _ in blocks}
+        sig_full = emu.extract_signature(trace[seg_map['full'][0]:seg_map['full'][0] + seg_map['full'][1]], src)
+        sig_real = emu.extract_signature(trace[seg_map['real'][0]:seg_map['real'][0] + seg_map['real'][1]], src)
+        sig_emu = emu.extract_signature(trace[seg_map['emu'][0]:seg_map['emu'][0] + seg_map['emu'][1]], src)
+        d_emu = emu.structural_distance(sig_emu, sig_real)
+        d_full = emu.structural_distance(sig_full, sig_real)
+        self.assertLess(d_emu['total'], 0.25)
+        self.assertLess(d_emu['total'] * 1.8, d_full['total'])
+        self.assertLess(d_emu['locality'] * 2.5, d_full['locality'])
+        self.assertLess(d_emu['markov'] * 2.0, d_full['markov'])
+
 
 if __name__ == '__main__':
     unittest.main()

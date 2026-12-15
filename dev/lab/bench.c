@@ -195,6 +195,17 @@ static int use_smt = 1;
 static int use_parallel = 1;
 static int verbose;
 static int self_test;
+static const char *preset_name;
+static struct str_table preset_table;
+static int has_preset;
+
+static void dispatch_table(void) {
+    str_dispatch();
+
+    if (has_preset) {
+        str_table = preset_table;
+    }
+}
 
 static void die(const char *what) {
     fprintf(stderr, "%s: %s\n", what, strerror(errno));
@@ -1043,7 +1054,7 @@ static uint64_t trace_run_arm(struct trace_mem *m, const struct spec *s, unsigne
     const struct lib *lib = s->work == WORK_STAND ? &lib_noop : (s->lib ? s->lib : ours);
     unsigned passes = passes_override ? passes_override : (s->passes ? s->passes : TRACE_ITERS);
     size_t count = s->count ? s->count : wl.calls;
-    str_dispatch();
+    dispatch_table();
     apply(s);
     memcpy(m->dst, wl.dst_image, wl.dst_len);
     uint64_t acc = 0;
@@ -1313,7 +1324,7 @@ static uint64_t grid_run_arm(struct grid *g, const struct spec *s, uint64_t seed
     memset(&dr, 0, sizeof dr);
     size_t cur1 = 0, cur2 = 0;
     uint64_t call_idx = 0;
-    str_dispatch();
+    dispatch_table();
     apply(s);
     uint64_t started = now_ns();
 
@@ -1513,7 +1524,7 @@ static int child_value(uint64_t (*body)(const struct spec *), const struct spec 
 
 static void bg_run(int kind, const struct spec *a, const struct spec *b, _Atomic int *ready, _Atomic int *stop, uint64_t seed) {
     uint64_t rng = seed;
-    str_dispatch();
+    dispatch_table();
 
     if (kind == BG_GRID) {
         struct grid g;
@@ -2522,7 +2533,7 @@ static uint64_t trace_digest(const struct spec *s) {
     struct trace_mem tm;
     memset(&tm, 0, sizeof tm);
     trace_mem_reset(&tm, s->big);
-    str_dispatch();
+    dispatch_table();
     apply(s);
     uint64_t h = replay(s->lib ? s->lib : ours, tm.src, tm.dst, s->first, s->count ? s->count : wl.records, 0, 0);
 
@@ -3326,6 +3337,12 @@ static void phase_accept_cold(void) {
     if (real) {
         accept_segment_mode("real.cold", real, 0, 1, 1);
     }
+
+    const struct segment *emu = segment_of("emu");
+
+    if (emu) {
+        accept_segment_mode("emu.cold", emu, 0, 1, 1);
+    }
 }
 
 static void phase_accept(void) {
@@ -3340,6 +3357,12 @@ static void phase_accept(void) {
 
     if (real) {
         accept_segment("real", real, 0);
+    }
+
+    const struct segment *emu = segment_of("emu");
+
+    if (emu) {
+        accept_segment("emu", emu, 0);
     }
 }
 
@@ -3596,7 +3619,7 @@ static void run_diag_one(void *ctx, int idx) {
     for (int rep = 0; rep < 3; rep++) {
         trace_mem_reset_colored(&tm, t->a.big, &rng);
         trace_run_arm(&tm, &t->b, 1);
-        str_dispatch();
+        dispatch_table();
 
         if (rep & 1) {
             memcpy(tm.dst, wl.dst_image, wl.dst_len);
@@ -3650,10 +3673,15 @@ static void diagnose_segment(const char *name, const struct segment *seg) {
 
 static void phase_diagnose(void) {
     const struct segment *real = segment_of("real");
+    const struct segment *emu = segment_of("emu");
     const struct segment *full = segment_of("full");
 
     if (real) {
         diagnose_segment("real", real);
+    }
+
+    if (emu) {
+        diagnose_segment("emu", emu);
     }
 
     if (full) {
@@ -3881,6 +3909,209 @@ static void report_host(void) {
         (void *)lib_glibc.memchr);
 }
 
+static void *kernel_by_name(const char *name, unsigned host) {
+    for (unsigned i = 0; i < str_nkernels; i++) {
+        const struct str_kernel *k = &str_kernels[i];
+
+        if ((k->needs & ~host) || strcmp(k->name, name)) {
+            continue;
+        }
+
+        return k->copy ? (void *)k->copy : k->fill ? (void *)k->fill : k->cmp ? (void *)k->cmp : (void *)k->chr;
+    }
+
+    return 0;
+}
+
+static void overlay_cand_scalars(struct str_table *dst, const char *cand_name, unsigned host) {
+    for (unsigned i = 0; i < str_ncandidates; i++) {
+        const struct str_config *c = &str_candidates[i];
+
+        if ((c->needs & ~host) || strcmp(c->name, cand_name)) {
+            continue;
+        }
+
+        for (unsigned s = 0; s < sizeof scalars / sizeof scalars[0]; s++) {
+            void *fn = *(void *const *)((const char *)&c->table + scalars[s].off);
+
+            if (fn && !is_jcc(name_of(fn))) {
+                *(void **)((char *)dst + scalars[s].off) = fn;
+            }
+        }
+
+        break;
+    }
+}
+
+static void set_family_range(struct str_table *dst, int family, unsigned from, unsigned to, void *fn) {
+    if (!fn) {
+        return;
+    }
+
+    void **arr = (void **)((char *)dst + class_offsets[family]);
+
+    for (unsigned c = from; c <= to && c < STR_CLASSES; c++) {
+        arr[c] = fn;
+    }
+}
+
+static void init_preset(unsigned host) {
+    if (!preset_name || !strcmp(preset_name, "auto")) {
+        return;
+    }
+
+    str_dispatch();
+    struct str_table t = str_table;
+    int tier = -1;
+
+    if (!strcmp(preset_name, "base")) {
+        tier = 0;
+    } else if (!strcmp(preset_name, "sse42")) {
+        tier = 1;
+    } else if (!strcmp(preset_name, "avx2")) {
+        tier = 2;
+    } else if (!strcmp(preset_name, "evex")) {
+        tier = 3;
+    } else if (!strcmp(preset_name, "evex512")) {
+        tier = 4;
+    }
+
+    if (tier >= 0) {
+        overlay_cand_scalars(&t, "sse2", host);
+        set_family_range(&t, 0, 6, 6, kernel_by_name("copy_no_128_sse2", host));
+        set_family_range(&t, 0, 7, 21, kernel_by_name("copy_no_loop_sse2", host));
+        set_family_range(&t, 0, 22, 63, kernel_by_name("copy_no_nt_sse2", host));
+        set_family_range(&t, 1, 6, 6, kernel_by_name("copy_of_128_sse2", host));
+        set_family_range(&t, 1, 7, 63, kernel_by_name("copy_of_loop_sse2", host));
+        set_family_range(&t, 2, 6, 6, kernel_by_name("copy_ob_128_sse2", host));
+        set_family_range(&t, 2, 7, 63, kernel_by_name("copy_ob_loop_sse2", host));
+        set_family_range(&t, 3, 7, 22, kernel_by_name("fill_loop_sse2", host));
+        set_family_range(&t, 3, 23, 63, kernel_by_name("fill_nt_sse2", host));
+        set_family_range(&t, 4, 7, 63, kernel_by_name("cmp_loop_sse2", host));
+        set_family_range(&t, 5, 4, 63, kernel_by_name("chr_loop_sse2", host));
+
+        if (tier >= 1) {
+            overlay_cand_scalars(&t, "sse42", host);
+        }
+
+        if (tier >= 2) {
+            overlay_cand_scalars(&t, "avx2", host);
+            set_family_range(&t, 0, 6, 6, kernel_by_name("copy_no_128_avx2", host));
+            set_family_range(&t, 0, 7, 7, kernel_by_name("copy_no_256_avx2", host));
+            set_family_range(&t, 0, 8, 8, kernel_by_name("copy_no_512_avx2", host));
+            set_family_range(&t, 0, 9, 21, kernel_by_name("copy_no_loop_avx2", host));
+            set_family_range(&t, 0, 22, 63, kernel_by_name("copy_no_nt_avx2", host));
+            set_family_range(&t, 1, 6, 6, kernel_by_name("copy_of_128_avx2", host));
+            set_family_range(&t, 1, 7, 7, kernel_by_name("copy_of_256_avx2", host));
+            set_family_range(&t, 1, 8, 8, kernel_by_name("copy_of_512_avx2", host));
+            set_family_range(&t, 1, 9, 63, kernel_by_name("copy_of_loop_avx2", host));
+            set_family_range(&t, 2, 6, 6, kernel_by_name("copy_ob_128_avx2", host));
+            set_family_range(&t, 2, 7, 7, kernel_by_name("copy_ob_256_avx2", host));
+            set_family_range(&t, 2, 8, 8, kernel_by_name("copy_ob_512_avx2", host));
+            set_family_range(&t, 2, 9, 63, kernel_by_name("copy_ob_loop_avx2", host));
+            set_family_range(&t, 3, 7, 7, kernel_by_name("fill_256_avx2", host));
+            set_family_range(&t, 3, 8, 22, kernel_by_name("fill_loop_avx2", host));
+            set_family_range(&t, 3, 23, 63, kernel_by_name("fill_nt_avx2", host));
+            set_family_range(&t, 4, 7, 63, kernel_by_name("cmp_loop_avx2", host));
+            set_family_range(&t, 5, 4, 63, kernel_by_name("chr_loop_avx2", host));
+        }
+
+        if (tier >= 3) {
+            overlay_cand_scalars(&t, "evex", host);
+            set_family_range(&t, 0, 9, 21, kernel_by_name("copy_no_loop_evex", host));
+            set_family_range(&t, 0, 22, 63, kernel_by_name("copy_no_nt_evex", host));
+            set_family_range(&t, 1, 9, 63, kernel_by_name("copy_of_loop_evex", host));
+            set_family_range(&t, 2, 9, 63, kernel_by_name("copy_ob_loop_evex", host));
+            set_family_range(&t, 3, 8, 22, kernel_by_name("fill_loop_evex", host));
+            set_family_range(&t, 3, 23, 63, kernel_by_name("fill_nt_evex", host));
+            set_family_range(&t, 4, 7, 63, kernel_by_name("cmp_loop_evex", host));
+            set_family_range(&t, 5, 4, 63, kernel_by_name("chr_loop_evex", host));
+        }
+
+        if (tier >= 4) {
+            overlay_cand_scalars(&t, "evex512", host);
+            set_family_range(&t, 0, 6, 6, kernel_by_name("copy_no_128_evex512", host));
+            set_family_range(&t, 0, 7, 7, kernel_by_name("copy_no_256_evex512", host));
+            set_family_range(&t, 0, 8, 8, kernel_by_name("copy_no_512_evex512", host));
+            set_family_range(&t, 0, 9, 21, kernel_by_name("copy_no_loop_evex512", host));
+            set_family_range(&t, 0, 22, 63, kernel_by_name("copy_no_nt_evex512", host));
+            set_family_range(&t, 1, 6, 6, kernel_by_name("copy_of_128_evex512", host));
+            set_family_range(&t, 1, 7, 7, kernel_by_name("copy_of_256_evex512", host));
+            set_family_range(&t, 1, 8, 8, kernel_by_name("copy_of_512_evex512", host));
+            set_family_range(&t, 1, 9, 63, kernel_by_name("copy_of_loop_evex512", host));
+            set_family_range(&t, 2, 6, 6, kernel_by_name("copy_ob_128_evex512", host));
+            set_family_range(&t, 2, 7, 7, kernel_by_name("copy_ob_256_evex512", host));
+            set_family_range(&t, 2, 8, 8, kernel_by_name("copy_ob_512_evex512", host));
+            set_family_range(&t, 2, 9, 63, kernel_by_name("copy_ob_loop_evex512", host));
+            set_family_range(&t, 3, 7, 7, kernel_by_name("fill_256_evex512", host));
+            set_family_range(&t, 3, 8, 22, kernel_by_name("fill_loop_evex512", host));
+            set_family_range(&t, 3, 23, 63, kernel_by_name("fill_nt_evex512", host));
+            set_family_range(&t, 4, 7, 63, kernel_by_name("cmp_loop_evex512", host));
+            set_family_range(&t, 5, 4, 63, kernel_by_name("chr_loop_evex512", host));
+        }
+    } else if (!strcmp(preset_name, "no_nt")) {
+        void *cl = kernel_by_name("copy_no_loop_evex512", host);
+
+        if (!cl) {
+            cl = kernel_by_name("copy_no_loop_avx2", host);
+        }
+
+        if (!cl) {
+            cl = kernel_by_name("copy_no_loop_sse2", host);
+        }
+
+        void *fl = kernel_by_name("fill_loop_evex512", host);
+
+        if (!fl) {
+            fl = kernel_by_name("fill_loop_avx2", host);
+        }
+
+        if (!fl) {
+            fl = kernel_by_name("fill_loop_sse2", host);
+        }
+
+        set_family_range(&t, 0, 12, 63, cl);
+        set_family_range(&t, 3, 12, 63, fl);
+    } else if (!strcmp(preset_name, "rep_copy")) {
+        set_family_range(&t, 0, 8, 63, kernel_by_name("copy_no_rep", host));
+    } else if (!strcmp(preset_name, "sse2_cmp")) {
+        const struct str_table *s2 = &str_candidates[0].table;
+        t.memcmp = s2->memcmp;
+        t.strcmp = s2->strcmp;
+        t.strcmp_tail = s2->strcmp_tail;
+        set_family_range(&t, 4, 7, 63, kernel_by_name("cmp_loop_sse2", host));
+    } else if (!strcmp(preset_name, "sse2_str")) {
+        const struct str_table *s2 = &str_candidates[0].table;
+        t.strlen = s2->strlen;
+        t.strlen_tail = s2->strlen_tail;
+        t.strnlen = s2->strnlen;
+        t.strnlen_large = s2->strnlen_large;
+        t.memchr = s2->memchr;
+        set_family_range(&t, 5, 4, 63, kernel_by_name("chr_loop_sse2", host));
+    } else if (!strcmp(preset_name, "sse2_copy")) {
+        const struct str_table *s2 = &str_candidates[0].table;
+        t.memcpy = s2->memcpy;
+        t.memmove = s2->memmove;
+        t.memset = s2->memset;
+        set_family_range(&t, 0, 6, 6, kernel_by_name("copy_no_128_sse2", host));
+        set_family_range(&t, 0, 7, 21, kernel_by_name("copy_no_loop_sse2", host));
+        set_family_range(&t, 0, 22, 63, kernel_by_name("copy_no_nt_sse2", host));
+        set_family_range(&t, 1, 6, 6, kernel_by_name("copy_of_128_sse2", host));
+        set_family_range(&t, 1, 7, 63, kernel_by_name("copy_of_loop_sse2", host));
+        set_family_range(&t, 2, 6, 6, kernel_by_name("copy_ob_128_sse2", host));
+        set_family_range(&t, 2, 7, 63, kernel_by_name("copy_ob_loop_sse2", host));
+        set_family_range(&t, 3, 7, 22, kernel_by_name("fill_loop_sse2", host));
+        set_family_range(&t, 3, 23, 63, kernel_by_name("fill_nt_sse2", host));
+    } else {
+        fprintf(stderr, "unknown preset: %s\n", preset_name);
+        exit(2);
+    }
+
+    preset_table = t;
+    has_preset = 1;
+    str_table = preset_table;
+}
+
 int main(int argc, char **argv) {
     const char *path = "workload.bin";
     char *only[64];
@@ -3947,6 +4178,8 @@ int main(int argc, char **argv) {
             do_aa = 1;
         } else if (!strcmp(arg, "--probe") && i + 1 < argc) {
             probe = atoi(argv[++i]);
+        } else if (!strcmp(arg, "--preset") && i + 1 < argc) {
+            preset_name = argv[++i];
         } else if (!strcmp(arg, "--verbose")) {
             verbose = 1;
         } else {
@@ -3961,6 +4194,7 @@ int main(int argc, char **argv) {
     load_workload(path);
     str_dispatch();
     unsigned host = host_facts();
+    init_preset(host);
 
     if (!do_list && !do_validate && !do_trace && !do_grid && !do_accept && !do_accept_prims && !do_accept_derived && !do_accept_cold &&
         !do_diagnose && !do_aa && !do_tune && !probe) {

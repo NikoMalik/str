@@ -2050,6 +2050,8 @@ def _build_isa_resolver(opt_modules, table_fields, isa):
                 return f.name if f is not None else None
             for lo, hi, aname in array_slots:
                 if lo <= off < hi:
+                    if aname.endswith('_cut'):
+                        return (1 << 64) - 1
                     f = pick_isa_fn(aname + '_loop')
                     return f.name if f is not None else None
             return None
@@ -2272,11 +2274,11 @@ def _prove_translation_validation(solver, unopt_fns, unopt_modules, opt_modules,
     # 2. Validate memory-transforming & control-flow SIMD kernels (pre-opt SSA vs post-opt SSA)
     #    including promoted alignment validity (`load` -> `loada` via known-bits CVP)!
     mem_targets = [
-        ('sse2', 'copy_no_128_sse2', 'copy', 96),
-        ('avx2', 'copy_no_128_avx2', 'copy', 96),
-        ('evex512', 'copy_no_128_evex512', 'copy', 128),
-        ('avx2', 'fill_256_avx2', 'fill', 192),
-        ('evex512', 'fill_256_evex512', 'fill', 192),
+        ('sse2', 'copy_no_loop_sse2', 'copy', 576),
+        ('avx2', 'copy_no_loop_avx2', 'copy', 576),
+        ('evex512', 'copy_no_loop_evex512', 'copy', 576),
+        ('avx2', 'fill_loop_avx2', 'fill', 576),
+        ('evex512', 'fill_loop_evex512', 'fill', 576),
         ('sse2', 'strlen_sse2', 'strlen', 80),
         ('avx2', 'strlen_avx2', 'strlen', 80),
         ('evex', 'strlen_evex', 'strlen', 80),

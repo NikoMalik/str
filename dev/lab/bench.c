@@ -1379,34 +1379,70 @@ static const unsigned class_offsets[6] = {
     offsetof(struct str_table, chr),
 };
 
+static const unsigned cut_offsets[6] = {
+    offsetof(struct str_table, copy_no_cut),
+    offsetof(struct str_table, copy_of_cut),
+    offsetof(struct str_table, copy_ob_cut),
+    offsetof(struct str_table, fill_cut),
+    offsetof(struct str_table, cmp_cut),
+    offsetof(struct str_table, chr_cut),
+};
+
 static const char *const family_names[6] = {"copy_no", "copy_of", "copy_ob", "fill", "cmp", "chr"};
 
 static uint64_t reach_count;
 static uint64_t class_reach[6][CLASS_TO + 1];
 static uint64_t scalar_reach[24];
-static void *(*reach_copy)(u8 *, const u8 *, size_t);
-static void *(*reach_fill)(u8 *, int, size_t);
-static int (*reach_cmp)(const u8 *, const u8 *, size_t);
-static void *(*reach_chr)(const u8 *, u8, size_t);
+static unsigned reach_cls;
+static void *reach_fns[STR_REGIMES];
+static size_t reach_cuts[STR_CUTS];
+
+static unsigned size_class_c(size_t n) {
+    return n > 1 ? 63u ^ (unsigned)__builtin_clzll(n - 1) : 0u;
+}
+
+static void *pick_reach_fn(size_t n) {
+    if (n <= reach_cuts[0]) {
+        return reach_fns[0];
+    }
+
+    if (n <= reach_cuts[1]) {
+        return reach_fns[1];
+    }
+
+    return reach_fns[2];
+}
 
 static void *count_copy(u8 *d, const u8 *s, size_t n) {
-    reach_count++;
-    return reach_copy(d, s, n);
+    if (size_class_c(n) == reach_cls) {
+        reach_count++;
+    }
+
+    return ((void *(*)(u8 *, const u8 *, size_t))pick_reach_fn(n))(d, s, n);
 }
 
 static void *count_fill(u8 *d, int c, size_t n) {
-    reach_count++;
-    return reach_fill(d, c, n);
+    if (size_class_c(n) == reach_cls) {
+        reach_count++;
+    }
+
+    return ((void *(*)(u8 *, int, size_t))pick_reach_fn(n))(d, c, n);
 }
 
 static int count_cmp(const u8 *a, const u8 *b, size_t n) {
-    reach_count++;
-    return reach_cmp(a, b, n);
+    if (size_class_c(n) == reach_cls) {
+        reach_count++;
+    }
+
+    return ((int (*)(const u8 *, const u8 *, size_t))pick_reach_fn(n))(a, b, n);
 }
 
 static void *count_chr(const u8 *s, u8 c, size_t n) {
-    reach_count++;
-    return reach_chr(s, c, n);
+    if (size_class_c(n) == reach_cls) {
+        reach_count++;
+    }
+
+    return ((void *(*)(const u8 *, u8, size_t))pick_reach_fn(n))(s, c, n);
 }
 
 #define SHIM(slot, ret, params, args)   \
@@ -1459,9 +1495,20 @@ static void apply(const struct spec *s) {
             *(void **)(t + s->slot_off) = s->fn;
             break;
 
-        case SLOT_CLASS:
-            ((void **)(t + s->slot_off))[s->slot_index] = s->fn;
+        case SLOT_CLASS: {
+            void **fns = (void **)(t + class_offsets[s->family]);
+            size_t *cuts = (size_t *)(t + cut_offsets[s->family]);
+
+            for (unsigned i = 0; i < STR_REGIMES; i++) {
+                fns[i] = s->fn;
+            }
+
+            for (unsigned i = 0; i < STR_CUTS; i++) {
+                cuts[i] = SIZE_MAX;
+            }
+
             break;
+        }
 
         case SLOT_VALUE:
             *(size_t *)(t + s->slot_off) = s->value;
@@ -1474,12 +1521,12 @@ static void apply(const struct spec *s) {
 
 static uint64_t reach(const struct spec *s) {
     char *t = (char *)&str_table;
-    void **slot;
     str_dispatch();
-    slot = (void **)(t + s->slot_off) + s->slot_index;
     reach_count = 0;
 
     if (s->slot_kind == SLOT_SCALAR) {
+        void **slot = (void **)(t + s->slot_off);
+
         for (unsigned i = 0; i < sizeof shims / sizeof shims[0]; i++) {
             if (shims[i].off == s->slot_off) {
                 *shims[i].saved = *slot;
@@ -1487,18 +1534,24 @@ static uint64_t reach(const struct spec *s) {
                 break;
             }
         }
-    } else if (s->slot_off == class_offsets[3]) {
-        reach_fill = (void *(*)(u8 *, int, size_t))*slot;
-        *slot = (void *)count_fill;
-    } else if (s->slot_off == class_offsets[4]) {
-        reach_cmp = (int (*)(const u8 *, const u8 *, size_t))*slot;
-        *slot = (void *)count_cmp;
-    } else if (s->slot_off == class_offsets[5]) {
-        reach_chr = (void *(*)(const u8 *, u8, size_t))*slot;
-        *slot = (void *)count_chr;
     } else {
-        reach_copy = (void *(*)(u8 *, const u8 *, size_t))*slot;
-        *slot = (void *)count_copy;
+        void **fns = (void **)(t + class_offsets[s->family]);
+        size_t *cuts = (size_t *)(t + cut_offsets[s->family]);
+        void *shim = s->family == 3 ? (void *)count_fill
+                   : s->family == 4 ? (void *)count_cmp
+                   : s->family == 5 ? (void *)count_chr
+                                    : (void *)count_copy;
+        reach_cls = s->slot_index;
+
+        for (unsigned i = 0; i < STR_REGIMES; i++) {
+            reach_fns[i] = fns[i];
+            fns[i] = shim;
+        }
+
+        for (unsigned i = 0; i < STR_CUTS; i++) {
+            reach_cuts[i] = cuts[i];
+            cuts[i] = SIZE_MAX;
+        }
     }
 
     if (s->work == WORK_CLASS) {
@@ -4622,16 +4675,18 @@ static void overlay_cand_scalars(struct str_table *dst, const char *cand_name, u
     }
 }
 
-static void set_family_range(struct str_table *dst, int family, unsigned from, unsigned to, void *fn) {
-    if (!fn) {
+static void set_family_regimes(struct str_table *dst, int family, void *f0, size_t c0, void *f1, size_t c1, void *f2) {
+    if (!f0) {
         return;
     }
 
-    void **arr = (void **)((char *)dst + class_offsets[family]);
-
-    for (unsigned c = from; c <= to && c < STR_CLASSES; c++) {
-        arr[c] = fn;
-    }
+    void **fns = (void **)((char *)dst + class_offsets[family]);
+    size_t *cuts = (size_t *)((char *)dst + cut_offsets[family]);
+    fns[0] = f0;
+    fns[1] = f1 ? f1 : f0;
+    fns[2] = f2 ? f2 : fns[1];
+    cuts[0] = f1 ? c0 : SIZE_MAX;
+    cuts[1] = f2 ? c1 : SIZE_MAX;
 }
 
 static void init_preset(unsigned host) {
@@ -4657,17 +4712,14 @@ static void init_preset(unsigned host) {
 
     if (tier >= 0) {
         overlay_cand_scalars(&t, "sse2", host);
-        set_family_range(&t, 0, 6, 6, kernel_by_name("copy_no_128_sse2", host));
-        set_family_range(&t, 0, 7, 21, kernel_by_name("copy_no_loop_sse2", host));
-        set_family_range(&t, 0, 22, 63, kernel_by_name("copy_no_nt_sse2", host));
-        set_family_range(&t, 1, 6, 6, kernel_by_name("copy_of_128_sse2", host));
-        set_family_range(&t, 1, 7, 63, kernel_by_name("copy_of_loop_sse2", host));
-        set_family_range(&t, 2, 6, 6, kernel_by_name("copy_ob_128_sse2", host));
-        set_family_range(&t, 2, 7, 63, kernel_by_name("copy_ob_loop_sse2", host));
-        set_family_range(&t, 3, 7, 22, kernel_by_name("fill_loop_sse2", host));
-        set_family_range(&t, 3, 23, 63, kernel_by_name("fill_nt_sse2", host));
-        set_family_range(&t, 4, 7, 63, kernel_by_name("cmp_loop_sse2", host));
-        set_family_range(&t, 5, 4, 63, kernel_by_name("chr_loop_sse2", host));
+        set_family_regimes(&t, 0, kernel_by_name("copy_no_loop_sse2", host), 1ull << 22,
+                           kernel_by_name("copy_no_nt_sse2", host), SIZE_MAX, NULL);
+        set_family_regimes(&t, 1, kernel_by_name("copy_of_loop_sse2", host), SIZE_MAX, NULL, SIZE_MAX, NULL);
+        set_family_regimes(&t, 2, kernel_by_name("copy_ob_loop_sse2", host), SIZE_MAX, NULL, SIZE_MAX, NULL);
+        set_family_regimes(&t, 3, kernel_by_name("fill_loop_sse2", host), 1ull << 23,
+                           kernel_by_name("fill_nt_sse2", host), SIZE_MAX, NULL);
+        set_family_regimes(&t, 4, kernel_by_name("cmp_loop_sse2", host), SIZE_MAX, NULL, SIZE_MAX, NULL);
+        set_family_regimes(&t, 5, kernel_by_name("chr_loop_sse2", host), SIZE_MAX, NULL, SIZE_MAX, NULL);
 
         if (tier >= 1) {
             overlay_cand_scalars(&t, "sse42", host);
@@ -4675,38 +4727,38 @@ static void init_preset(unsigned host) {
 
         if (tier >= 2) {
             overlay_cand_scalars(&t, "avx2", host);
-            set_family_range(&t, 0, 9, 21, kernel_by_name("copy_no_loop_avx2", host));
-            set_family_range(&t, 0, 22, 63, kernel_by_name("copy_no_nt_avx2", host));
-            set_family_range(&t, 1, 9, 63, kernel_by_name("copy_of_loop_avx2", host));
-            set_family_range(&t, 2, 9, 63, kernel_by_name("copy_ob_loop_avx2", host));
-            set_family_range(&t, 3, 9, 22, kernel_by_name("fill_loop_avx2", host));
-            set_family_range(&t, 3, 23, 63, kernel_by_name("fill_nt_avx2", host));
-            set_family_range(&t, 4, 7, 63, kernel_by_name("cmp_loop_avx2", host));
-            set_family_range(&t, 5, 4, 63, kernel_by_name("chr_loop_avx2", host));
+            set_family_regimes(&t, 0, kernel_by_name("copy_no_loop_avx2", host), 1ull << 22,
+                               kernel_by_name("copy_no_nt_avx2", host), SIZE_MAX, NULL);
+            set_family_regimes(&t, 1, kernel_by_name("copy_of_loop_avx2", host), SIZE_MAX, NULL, SIZE_MAX, NULL);
+            set_family_regimes(&t, 2, kernel_by_name("copy_ob_loop_avx2", host), SIZE_MAX, NULL, SIZE_MAX, NULL);
+            set_family_regimes(&t, 3, kernel_by_name("fill_loop_avx2", host), 1ull << 23,
+                               kernel_by_name("fill_nt_avx2", host), SIZE_MAX, NULL);
+            set_family_regimes(&t, 4, kernel_by_name("cmp_loop_avx2", host), SIZE_MAX, NULL, SIZE_MAX, NULL);
+            set_family_regimes(&t, 5, kernel_by_name("chr_loop_avx2", host), SIZE_MAX, NULL, SIZE_MAX, NULL);
         }
 
         if (tier >= 3) {
             overlay_cand_scalars(&t, "evex", host);
-            set_family_range(&t, 0, 9, 21, kernel_by_name("copy_no_loop_evex", host));
-            set_family_range(&t, 0, 22, 63, kernel_by_name("copy_no_nt_evex", host));
-            set_family_range(&t, 1, 9, 63, kernel_by_name("copy_of_loop_evex", host));
-            set_family_range(&t, 2, 9, 63, kernel_by_name("copy_ob_loop_evex", host));
-            set_family_range(&t, 3, 9, 22, kernel_by_name("fill_loop_evex", host));
-            set_family_range(&t, 3, 23, 63, kernel_by_name("fill_nt_evex", host));
-            set_family_range(&t, 4, 7, 63, kernel_by_name("cmp_loop_evex", host));
-            set_family_range(&t, 5, 4, 63, kernel_by_name("chr_loop_evex", host));
+            set_family_regimes(&t, 0, kernel_by_name("copy_no_loop_evex", host), 1ull << 22,
+                               kernel_by_name("copy_no_nt_evex", host), SIZE_MAX, NULL);
+            set_family_regimes(&t, 1, kernel_by_name("copy_of_loop_evex", host), SIZE_MAX, NULL, SIZE_MAX, NULL);
+            set_family_regimes(&t, 2, kernel_by_name("copy_ob_loop_evex", host), SIZE_MAX, NULL, SIZE_MAX, NULL);
+            set_family_regimes(&t, 3, kernel_by_name("fill_loop_evex", host), 1ull << 23,
+                               kernel_by_name("fill_nt_evex", host), SIZE_MAX, NULL);
+            set_family_regimes(&t, 4, kernel_by_name("cmp_loop_evex", host), SIZE_MAX, NULL, SIZE_MAX, NULL);
+            set_family_regimes(&t, 5, kernel_by_name("chr_loop_evex", host), SIZE_MAX, NULL, SIZE_MAX, NULL);
         }
 
         if (tier >= 4) {
             overlay_cand_scalars(&t, "evex512", host);
-            set_family_range(&t, 0, 9, 21, kernel_by_name("copy_no_loop_evex512", host));
-            set_family_range(&t, 0, 22, 63, kernel_by_name("copy_no_nt_evex512", host));
-            set_family_range(&t, 1, 9, 63, kernel_by_name("copy_of_loop_evex512", host));
-            set_family_range(&t, 2, 9, 63, kernel_by_name("copy_ob_loop_evex512", host));
-            set_family_range(&t, 3, 9, 22, kernel_by_name("fill_loop_evex512", host));
-            set_family_range(&t, 3, 23, 63, kernel_by_name("fill_nt_evex512", host));
-            set_family_range(&t, 4, 7, 63, kernel_by_name("cmp_loop_evex512", host));
-            set_family_range(&t, 5, 4, 63, kernel_by_name("chr_loop_evex512", host));
+            set_family_regimes(&t, 0, kernel_by_name("copy_no_loop_evex512", host), 1ull << 22,
+                               kernel_by_name("copy_no_nt_evex512", host), SIZE_MAX, NULL);
+            set_family_regimes(&t, 1, kernel_by_name("copy_of_loop_evex512", host), SIZE_MAX, NULL, SIZE_MAX, NULL);
+            set_family_regimes(&t, 2, kernel_by_name("copy_ob_loop_evex512", host), SIZE_MAX, NULL, SIZE_MAX, NULL);
+            set_family_regimes(&t, 3, kernel_by_name("fill_loop_evex512", host), 1ull << 23,
+                               kernel_by_name("fill_nt_evex512", host), SIZE_MAX, NULL);
+            set_family_regimes(&t, 4, kernel_by_name("cmp_loop_evex512", host), SIZE_MAX, NULL, SIZE_MAX, NULL);
+            set_family_regimes(&t, 5, kernel_by_name("chr_loop_evex512", host), SIZE_MAX, NULL, SIZE_MAX, NULL);
         }
     } else if (!strcmp(preset_name, "no_nt")) {
         void *cl = kernel_by_name("copy_no_loop_evex512", host);
@@ -4729,16 +4781,16 @@ static void init_preset(unsigned host) {
             fl = kernel_by_name("fill_loop_sse2", host);
         }
 
-        set_family_range(&t, 0, 12, 63, cl);
-        set_family_range(&t, 3, 12, 63, fl);
+        set_family_regimes(&t, 0, cl, SIZE_MAX, NULL, SIZE_MAX, NULL);
+        set_family_regimes(&t, 3, fl, SIZE_MAX, NULL, SIZE_MAX, NULL);
     } else if (!strcmp(preset_name, "rep_copy")) {
-        set_family_range(&t, 0, 8, 63, kernel_by_name("copy_no_rep", host));
+        set_family_regimes(&t, 0, kernel_by_name("copy_no_rep", host), SIZE_MAX, NULL, SIZE_MAX, NULL);
     } else if (!strcmp(preset_name, "sse2_cmp")) {
         const struct str_table *s2 = &str_candidates[0].table;
         t.memcmp = s2->memcmp;
         t.strcmp = s2->strcmp;
         t.strcmp_tail = s2->strcmp_tail;
-        set_family_range(&t, 4, 7, 63, kernel_by_name("cmp_loop_sse2", host));
+        set_family_regimes(&t, 4, kernel_by_name("cmp_loop_sse2", host), SIZE_MAX, NULL, SIZE_MAX, NULL);
     } else if (!strcmp(preset_name, "sse2_str")) {
         const struct str_table *s2 = &str_candidates[0].table;
         t.strlen = s2->strlen;
@@ -4746,21 +4798,18 @@ static void init_preset(unsigned host) {
         t.strnlen = s2->strnlen;
         t.strnlen_large = s2->strnlen_large;
         t.memchr = s2->memchr;
-        set_family_range(&t, 5, 4, 63, kernel_by_name("chr_loop_sse2", host));
+        set_family_regimes(&t, 5, kernel_by_name("chr_loop_sse2", host), SIZE_MAX, NULL, SIZE_MAX, NULL);
     } else if (!strcmp(preset_name, "sse2_copy")) {
         const struct str_table *s2 = &str_candidates[0].table;
         t.memcpy = s2->memcpy;
         t.memmove = s2->memmove;
         t.memset = s2->memset;
-        set_family_range(&t, 0, 6, 6, kernel_by_name("copy_no_128_sse2", host));
-        set_family_range(&t, 0, 7, 21, kernel_by_name("copy_no_loop_sse2", host));
-        set_family_range(&t, 0, 22, 63, kernel_by_name("copy_no_nt_sse2", host));
-        set_family_range(&t, 1, 6, 6, kernel_by_name("copy_of_128_sse2", host));
-        set_family_range(&t, 1, 7, 63, kernel_by_name("copy_of_loop_sse2", host));
-        set_family_range(&t, 2, 6, 6, kernel_by_name("copy_ob_128_sse2", host));
-        set_family_range(&t, 2, 7, 63, kernel_by_name("copy_ob_loop_sse2", host));
-        set_family_range(&t, 3, 7, 22, kernel_by_name("fill_loop_sse2", host));
-        set_family_range(&t, 3, 23, 63, kernel_by_name("fill_nt_sse2", host));
+        set_family_regimes(&t, 0, kernel_by_name("copy_no_loop_sse2", host), 1ull << 22,
+                           kernel_by_name("copy_no_nt_sse2", host), SIZE_MAX, NULL);
+        set_family_regimes(&t, 1, kernel_by_name("copy_of_loop_sse2", host), SIZE_MAX, NULL, SIZE_MAX, NULL);
+        set_family_regimes(&t, 2, kernel_by_name("copy_ob_loop_sse2", host), SIZE_MAX, NULL, SIZE_MAX, NULL);
+        set_family_regimes(&t, 3, kernel_by_name("fill_loop_sse2", host), 1ull << 23,
+                           kernel_by_name("fill_nt_sse2", host), SIZE_MAX, NULL);
     } else {
         fprintf(stderr, "unknown preset: %s\n", preset_name);
         exit(2);

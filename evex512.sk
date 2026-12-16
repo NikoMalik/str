@@ -107,7 +107,7 @@ pub fn memcpy_evex512(dst: *void, src: *const void, n: usize) -> *void {
     } else if n <= 512 {
         simd_copy_512(d, s, n)
     } else {
-        return str_table.copy_no[size_class(n)](d, s, n)
+        return call_copy_no(d, s, n)
     }
 
     return dst
@@ -132,11 +132,11 @@ pub fn memmove_evex512(dst: *void, src: *const void, n: usize) -> *void {
     } else if n <= 512 {
         simd_copy_512(d, s, n)
     } else if overlap_back(d, s, n) {
-        return str_table.copy_ob[size_class(n)](d, s, n)
+        return call_copy_ob(d, s, n)
     } else if overlap_forth(d, s, n) {
-        return str_table.copy_of[size_class(n)](d, s, n)
+        return call_copy_of(d, s, n)
     } else {
-        return str_table.copy_no[size_class(n)](d, s, n)
+        return call_copy_no(d, s, n)
     }
 
     return dst
@@ -207,7 +207,7 @@ pub fn memset_evex512(dst: *void, c: i32, n: usize) -> *void {
         return dst
     }
 
-    return str_table.fill[size_class(n)](d, c, n)
+    return call_fill(d, c, n)
 }
 
 @kernel(cmp, 7..63)
@@ -275,7 +275,7 @@ pub fn memcmp_evex512(pa: *const void, pb: *const void, n: usize) -> i32 {
         return byte_diff(a, b, usize(ctz(m)))
     }
 
-    return str_table.cmp[size_class(n)](a, b, n)
+    return call_cmp(a, b, n)
 }
 
 @inline

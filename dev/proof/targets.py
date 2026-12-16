@@ -52,7 +52,7 @@ SPLIT = {
 }
 
 KERNEL_LO = {
-    'copy_no_loop_sse2': 7,
+    'copy_no_loop_sse2': 9,
     'copy_no_loop_avx2': 9,
 }
 
@@ -138,7 +138,7 @@ SMOKE = (
     # The alignment loop can test a pointer beyond the end before exiting.
     ('chr_loop_evex512', 'chr_loop_evex512', 'memchr_large', ('--induct', '--classes', '256', '--align', '1')),
     ('truffle_scan32_avx2_jcc', 'avx2_jcc.truffle_scan32_jcc', 'truffle_scan32', ('--induct', '--classes', '1')),
-    ('copy_no_128_sse2', 'copy_no_128_sse2', 'copy_no', ('--class-lo', '6', '--class-hi', '6', '--align', '0')),
+    ('copy_no_loop_sse2', 'copy_no_loop_sse2', 'copy_no', ('--induct', '--class-lo', '9', '--align', '0')),
     ('copy_no_loop_avx2', 'copy_no_loop_avx2', 'copy_no', ('--induct', '--class-lo', '9', '--align', '0')),
     ('copy_ob_loop_evex', 'copy_ob_loop_evex', 'copy_ob', ('--max', '384', '--class-lo', '9', '--align', '0')),
     ('fill_loop_evex', 'fill_loop_evex', 'fill_large', ('--induct', '--class-lo', '9', '--align', '0')),

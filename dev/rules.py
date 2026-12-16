@@ -54,6 +54,9 @@ UNITS = {
 }
 UNIT_ORDER = ('sse2', 'sse42', 'avx2', 'evex', 'evex512')
 FAMILIES = ('copy_no', 'copy_of', 'copy_ob', 'fill', 'cmp', 'chr')
+STR_REGIMES = 3
+STR_CUTS = 2
+BUNDLE_FIXED_FAMILIES = ('cmp', 'chr')
 FAMILY_TYPE = {
     'copy_no': 'copy_fn',
     'copy_of': 'copy_fn',
@@ -505,8 +508,15 @@ def _pick_within_tier(sub, legal, known_isa, known_bits, is_param=False, param_n
     if not scored:
         return canon, 0.0, 'prior'
     if is_param:
-        best = min(scored, key=lambda x: (round(x[1], 4), canonical_rank(x[0], known_bits | known_isa, is_param=True, param_name=param_name), round(x[2], 6)))
-        return best[0], best[1], 'lcb=%.4f n=%d' % (best[1], len(sub))
+        def param_key(item):
+            c, lcb_sum, raw_sum, w_sum, _ = item
+            se_sq = sum(max(tbl[c][1], 0.005) ** 2 for _, _, _, tbl in sub)
+            n_sub = max(1, len(sub))
+            pool_se = math.sqrt(se_sq) / n_sub
+            pool_lcb = max(0.0, (raw_sum / max(w_sum, 1e-9)) - 2.0 * pool_se)
+            return (round(lcb_sum, 4), round(pool_lcb, 4), round(raw_sum, 4), canonical_rank(c, known_bits | known_isa, is_param=True, param_name=param_name))
+        best = min(scored, key=param_key)
+        return best[0], best[1], 'lcb=%.4f raw=%.4f n=%d' % (best[1], best[2], len(sub))
 
     # Canonical ISA baseline
     if canon_lcb is None:
@@ -1396,6 +1406,58 @@ def bundle_name_of(bits):
     return base
 
 
+def const_for_bits(node, bits):
+    """If a decision tree depends only on CPU feature bits under bits (independent of k/caches), return its leaf."""
+    if node.choice is not None:
+        return node.choice
+    if node.pred[0] == 'bit':
+        return const_for_bits(node.yes if node.pred[1] in bits else node.no, bits)
+    y = const_for_bits(node.yes, bits)
+    n = const_for_bits(node.no, bits)
+    return y if y is not None and y == n else None
+
+
+def depends_on_k(node):
+    if node.choice is not None:
+        return False
+    if node.pred[0] in ('k_ge', 'cache_ge'):
+        return True
+    return depends_on_k(node.yes) or depends_on_k(node.no)
+
+
+def compress_regimes(tree, host, gen_lo, jcc=False):
+    """Compress k in [gen_lo..63] into (fns[STR_REGIMES], cuts[STR_CUTS]) where size_class(n) < k iff n <= (1 << k)."""
+    suf = '_jcc' if jcc else ''
+    cur = tree.predict(host, gen_lo) + suf
+    fns = [cur]
+    cuts = []
+    for k in range(gen_lo + 1, 64):
+        nxt = tree.predict(host, k) + suf
+        if nxt != cur:
+            cuts.append(1 << k)
+            fns.append(nxt)
+            cur = nxt
+    if len(fns) > STR_REGIMES:
+        raise ValueError('exceeded STR_REGIMES=%d (%d regimes: %s, cuts=%s) for %s' % (
+            STR_REGIMES, len(fns), fns, cuts, host,
+        ))
+    while len(fns) < STR_REGIMES:
+        fns.append(fns[-1])
+    while len(cuts) < STR_CUTS:
+        cuts.append((1 << 64) - 1)
+    return fns, cuts
+
+
+def predict_regimes(src, model, host):
+    """Return {fam: (fns[STR_REGIMES], cuts[STR_CUTS])} for every size-class family on host."""
+    jcc = 'JCC' in host['bits']
+    out = {}
+    for fam in FAMILIES:
+        _, gen_lo, _ = model['family_meta'][fam]
+        out[fam] = compress_regimes(model['class'][fam], host, gen_lo, jcc=jcc)
+    return out
+
+
 def extract_bundles(src, model):
     """Enumerate all reachable scalar entry bundles and build an exact minimal selector tree."""
     bundles = []
@@ -1408,6 +1470,7 @@ def extract_bundles(src, model):
             'JCC' in b, 'AMD' in b, 'ERMS' in b, 'FSRM' in b, 'FSRS' in b, 'FZRM' in b, 'L3_INCL' in b,
         ),
     )
+    class_trees = model.get('class', {})
     for bits in all_bitsets:
         host = {'bits': bits, 'l1_log2': 15, 'l2_log2': 18, 'l3_log2': 24, 'l3_share_log2': 20}
         jcc = 'JCC' in bits
@@ -1416,7 +1479,13 @@ def extract_bundles(src, model):
             for s in src.slots
         )
         params = tuple(model['param'][p].predict(host) for p in src.params)
-        key = (fns, params, jcc)
+        fixed = {}
+        for fam in BUNDLE_FIXED_FAMILIES:
+            if fam in class_trees:
+                c = const_for_bits(class_trees[fam], bits)
+                fixed[fam + '_fixed'] = (c + ('_jcc' if jcc else '')) if c is not None else None
+        fixed_key = tuple(fixed.get(fam + '_fixed') for fam in BUNDLE_FIXED_FAMILIES)
+        key = (fns, params, fixed_key, jcc)
         if key not in by_key:
             bname = bundle_name_of(bits)
             if any(b['name'] == bname for b in bundles):
@@ -1425,6 +1494,9 @@ def extract_bundles(src, model):
             needs = set()
             for fn in fns:
                 needs |= set(UNITS[src.unit[fn]])
+            for fn in fixed.values():
+                if fn is not None:
+                    needs |= set(UNITS[src.unit[fn]])
             idx = len(bundles)
             by_key[key] = idx
             bundles.append({
@@ -1432,6 +1504,7 @@ def extract_bundles(src, model):
                 'needs': sorted(needs, key=src.bits.get),
                 'table': dict(zip(src.slots, fns)),
                 'params': dict(zip(src.params, params)),
+                'fixed': fixed,
                 'jcc': jcc,
             })
         bit_to_bundle[bits] = by_key[key]
@@ -1712,8 +1785,24 @@ def make(root=ROOT, fleet_dir=None, exclude=(), bootstrap=False):
     src, hosts, wls, model, bundles, picker = decide(root, fleet_dir, exclude=exclude, bootstrap=bootstrap)
     mask = lambda needs: ' | '.join('STR_' + f for f in needs) if needs else '0'
 
+    # Verify every reachable CPU x cache configuration compresses into <= STR_REGIMES regimes.
+    verify_caches = (
+        (14, 17, 21, 19),
+        (15, 18, 24, 20),
+        (15, 19, 23, 20),
+        (16, 20, 24, 21),
+        (16, 21, 26, 22),
+        (15, 22, 27, 23),
+    )
+    for bset in valid_cpu_bitsets():
+        for l1, l2, l3, l3s in verify_caches:
+            predict_regimes(src, model, {'bits': bset, 'l1_log2': l1, 'l2_log2': l2, 'l3_log2': l3, 'l3_share_log2': l3s})
+
     def fmt_param(v):
         return 'SIZE_MAX' if str(v) in (str(objective.NEVER), 'SIZE_MAX', 'never') else str(int(v))
+
+    def fmt_cut(v):
+        return 'SIZE_MAX' if v == (1 << 64) - 1 else '%dusize' % v
 
     def fmt_bundle_fields(bundle, indent):
         fns = ['.%s = %s,' % (slot, bundle['table'][slot]) for slot in src.slots]
@@ -1723,10 +1812,15 @@ def make(root=ROOT, fleet_dir=None, exclude=(), bootstrap=False):
             at += n
         for s in src.params:
             out.append(indent + '.%s = %s,' % (s, fmt_param(bundle['params'][s])))
+        for fam in BUNDLE_FIXED_FAMILIES:
+            fname = fam + '_fixed'
+            val = bundle.get('fixed', {}).get(fname)
+            out.append(indent + '.%s = %s,' % (fname, val if val is not None else 'null'))
         return '\n'.join(out)
 
     base_host = {'bits': frozenset(), 'l1_log2': 15, 'l2_log2': 18, 'l3_log2': 24, 'l3_share_log2': 20}
     base_pred = predict_host(src, model, base_host)
+    base_regimes = predict_regimes(src, model, base_host)
 
     def fmt_initial_table(indent):
         fns = ['.%s = %s,' % (slot, base_pred[slot]) for slot in src.slots]
@@ -1735,10 +1829,11 @@ def make(root=ROOT, fleet_dir=None, exclude=(), bootstrap=False):
             out.append(indent + ' '.join(fns[at:at + n]))
             at += n
         for fam in FAMILIES:
-            row = [base_pred.get('%s.%d' % (fam, k), 'null') for k in range(64)]
-            out.append(indent + '.%s = {' % fam)
-            out += [indent + '    ' + ', '.join(row[i:i + 8]) + ',' for i in range(0, 64, 8)]
-            out.append(indent + '},')
+            rfns, _ = base_regimes[fam]
+            out.append(indent + '.%s = {%s},' % (fam, ', '.join(rfns)))
+        for fam in FAMILIES:
+            _, rcuts = base_regimes[fam]
+            out.append(indent + '.%s_cut = {%s},' % (fam, ', '.join(fmt_cut(c) for c in rcuts)))
         for s in src.params:
             out.append(indent + '.%s = %s,' % (s, fmt_param(base_pred[s])))
         return '\n'.join(out)
@@ -1767,17 +1862,15 @@ def make(root=ROOT, fleet_dir=None, exclude=(), bootstrap=False):
         '',
     ]
 
+    all_bundle_fixed = {
+        fam: (fam in BUNDLE_FIXED_FAMILIES and all(b.get('fixed', {}).get(fam + '_fixed') is not None for b in bundles))
+        for fam in FAMILIES
+    }
+
     for fam in FAMILIES:
+        if all_bundle_fixed[fam]:
+            continue
         fty = FAMILY_TYPE[fam]
-        fixed_ks, gen_lo, _ = model['family_meta'][fam]
-        for kf in fixed_ks:
-            text += [
-                '@noinline',
-                'fn pick_%s_%d(f: *const str_facts) -> %s {' % (fam, kf, fty),
-                model['fixed'][(fam, kf)].emit_sk('    ', jcc_mode=True),
-                '}',
-                '',
-            ]
         text += [
             '@noinline',
             'fn pick_%s(f: *const str_facts, k: u32) -> %s {' % (fam, fty),
@@ -1795,19 +1888,53 @@ def make(root=ROOT, fleet_dir=None, exclude=(), bootstrap=False):
     for s in src.params:
         text.append('    t.%s = b.%s' % (s, s))
     for fam in FAMILIES:
-        fixed_ks, _, _ = model['family_meta'][fam]
-        for kf in fixed_ks:
-            text.append('    t.%s[%d] = pick_%s_%d(f)' % (fam, kf, fam, kf))
-    by_lo = collections.defaultdict(list)
-    for fam in FAMILIES:
         _, gen_lo, _ = model['family_meta'][fam]
-        by_lo[gen_lo].append(fam)
-    for gen_lo in sorted(by_lo):
         text.append('')
-        text.append('    for var k: u32 = %du32; k < 64u32; k += 1 {' % gen_lo)
-        for fam in by_lo[gen_lo]:
-            text.append('        t.%s[k] = pick_%s(f, k)' % (fam, fam))
-        text.append('    }')
+        if all_bundle_fixed[fam]:
+            fname = fam + '_fixed'
+            for i in range(STR_REGIMES):
+                text.append('    t.%s[%d] = b.%s' % (fam, i, fname))
+            for i in range(STR_CUTS):
+                text.append('    t.%s_cut[%d] = SIZE_MAX' % (fam, i))
+        elif not depends_on_k(model['class'][fam]):
+            text += [
+                '    {',
+                '        let cur = pick_%s(f, %du32)' % (fam, gen_lo),
+            ]
+            for i in range(STR_REGIMES):
+                text.append('        t.%s[%d] = cur' % (fam, i))
+            for i in range(STR_CUTS):
+                text.append('        t.%s_cut[%d] = SIZE_MAX' % (fam, i))
+            text.append('    }')
+        else:
+            text += [
+                '    {',
+                '        var cur = pick_%s(f, %du32)' % (fam, gen_lo),
+            ]
+            for i in range(STR_REGIMES):
+                text.append('        t.%s[%d] = cur' % (fam, i))
+            for i in range(STR_CUTS):
+                text.append('        t.%s_cut[%d] = SIZE_MAX' % (fam, i))
+            text += [
+                '        var seg: u32 = 0u32',
+                '',
+                '        for var k: u32 = %du32; k < 64u32; k += 1 {' % (gen_lo + 1),
+                '            let nxt = pick_%s(f, k)' % fam,
+                '',
+                '            if nxt != cur {',
+                '                if seg < u32(STR_CUTS) {',
+                '                    t.%s_cut[seg] = 1usize << usize(k)' % fam,
+                '                    seg += 1',
+                '                    cur = nxt',
+                '',
+                '                    for var j: u32 = seg; j < u32(STR_REGIMES); j += 1 {',
+                '                        t.%s[j] = cur' % fam,
+                '                    }',
+                '                }',
+                '            }',
+                '        }',
+                '    }',
+            ]
     text += ['}', '']
 
     text += [

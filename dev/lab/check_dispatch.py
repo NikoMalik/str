@@ -40,18 +40,39 @@ def check(obj, probe, table, src, model, bundles, picker):
     for host, (idx, *words) in zip(hosts, rows, strict=True):
         if idx != int(picker.predict(host)):
             raise ValueError(f'{host}: unexpected bundle index {idx}')
-        config = Config(bundles[idx]['name'], (), rules.predict_host(src, model, host))
-        for slot, expected in config.slots.items():
-            field, _, k = slot.partition('.')
-            actual = words[offsets[field] // 8 + int(k or 0)]
-            if slot in src.params:
-                expected = (1 << 64) - 1 if expected == 'SIZE_MAX' else int(expected)
-            else:
-                actual = names.get(actual, hex(actual))
-                expected = slot_target(config, slot)
+        pred = rules.predict_host(src, model, host)
+        config = Config(bundles[idx]['name'], (), pred)
+        for slot in src.slots:
+            actual = words[offsets[slot] // 8]
+            actual = names.get(actual, hex(actual))
+            expected = slot_target(config, slot)
             if actual != expected:
                 raise ValueError(f'{host}: {slot} expected {expected}, found {actual}')
-    print(f'checked {len(hosts)} CPU and cache combinations, {len(config.slots)} decisions each')
+        for param in src.params:
+            actual = words[offsets[param] // 8]
+            exp = pred[param]
+            expected = (1 << 64) - 1 if exp == 'SIZE_MAX' else int(exp)
+            if actual != expected:
+                raise ValueError(f'{host}: {param} expected {expected}, found {actual}')
+        regimes = rules.predict_regimes(src, model, host)
+        for fam in rules.FAMILIES:
+            exp_fns, exp_cuts = regimes[fam]
+            fn_base = offsets[fam] // 8
+            cut_base = offsets[fam + '_cut'] // 8
+            got_fns = [names.get(words[fn_base + i], hex(words[fn_base + i])) for i in range(rules.STR_REGIMES)]
+            got_cuts = [words[cut_base + i] for i in range(rules.STR_CUTS)]
+            exp_syms = ['jcc.' + rules.objective.strip_jcc(f) if f.endswith('_jcc') else f for f in exp_fns]
+            if got_fns != exp_syms or got_cuts != exp_cuts:
+                raise ValueError(f'{host}: {fam} expected fns={exp_syms} cuts={exp_cuts}, found fns={got_fns} cuts={got_cuts}')
+            _, gen_lo, _ = model['family_meta'][fam]
+            for k in range(gen_lo, 64):
+                exp_k = slot_target(config, f'{fam}.{k}')
+                hi_n = (1 << 64) - 1 if k == 63 else (1 << (k + 1))
+                for n in ((1 << k) + 1, hi_n):
+                    got = got_fns[0] if n <= got_cuts[0] else (got_fns[1] if n <= got_cuts[1] else got_fns[2])
+                    if got != exp_k:
+                        raise ValueError(f'{host}: {fam} at k={k} n={n} expected {exp_k}, got {got}')
+    print(f'checked {len(hosts)} CPU and cache combinations (table={table.size}B, exact boundary dispatch across all k)')
 
 
 def host_headers():

@@ -129,57 +129,36 @@ fn copy_128(d: *u8, s: *const u8, n: usize) {
     store(d + n - 16, y3)
 }
 
-@kernel(copy_no, 6..6)
-@returns(d)
-pub fn copy_no_128_sse2(d: *u8, s: *const u8, n: usize) -> *void {
-    copy_128(d, s, n)
-    return d
-}
-
-@kernel(copy_of, 6..6)
-@returns(d)
-pub fn copy_of_128_sse2(d: *u8, s: *const u8, n: usize) -> *void {
-    copy_128(d, s, n)
-    return d
-}
-
-@kernel(copy_ob, 6..6)
-@returns(d)
-pub fn copy_ob_128_sse2(d: *u8, s: *const u8, n: usize) -> *void {
-    copy_128(d, s, n)
-    return d
-}
-
-@kernel(copy_no, 7..63)
+@kernel(copy_no, 9..63)
 @returns(d)
 pub fn copy_no_loop_sse2(d: *u8, s: *const u8, n: usize) -> *void {
     return copy_forward(d, s, n)
 }
 
-@kernel(copy_of, 7..63)
+@kernel(copy_of, 9..63)
 @returns(d)
 pub fn copy_of_loop_sse2(d: *u8, s: *const u8, n: usize) -> *void {
     return copy_forward(d, s, n)
 }
 
-@kernel(copy_ob, 7..63)
+@kernel(copy_ob, 9..63)
 @returns(d)
 pub fn copy_ob_loop_sse2(d: *u8, s: *const u8, n: usize) -> *void {
     return copy_backward(d, s, n)
 }
 
-@kernel(copy_no, 7..63)
+@kernel(copy_no, 9..63)
 @returns(d)
 pub fn copy_no_rep(d: *u8, s: *const u8, n: usize) -> *void {
     unlikely if ((usize(d) - usize(s) - 1) & 4095) < 63 && n <= 131072 {
-        return str_table.copy_ob[size_class(n)](d, s, n)
+        return call_copy_ob(d, s, n)
     }
 
     rep_movsb(d, s, n)
     return d
 }
 
-@kernel(copy_of, 7..63)
+@kernel(copy_of, 9..63)
 @returns(d)
 pub fn copy_of_rep(d: *u8, s: *const u8, n: usize) -> *void {
     unlikely if usize(s - d) < 64 {
@@ -206,17 +185,17 @@ fn copy_rep_aligned(d: *u8, s: *const u8, n: usize) -> *void {
     return d
 }
 
-@kernel(copy_no, 8..63)
+@kernel(copy_no, 9..63)
 @returns(d)
 pub fn copy_no_rep_align(d: *u8, s: *const u8, n: usize) -> *void {
     unlikely if ((usize(d) - usize(s) - 1) & 4095) < 63 && n <= 131072 {
-        return str_table.copy_ob[size_class(n)](d, s, n)
+        return call_copy_ob(d, s, n)
     }
 
     return copy_rep_aligned(d, s, n)
 }
 
-@kernel(copy_of, 8..63)
+@kernel(copy_of, 9..63)
 @returns(d)
 pub fn copy_of_rep_align(d: *u8, s: *const u8, n: usize) -> *void {
     unlikely if usize(s - d) < 64 {
@@ -226,7 +205,7 @@ pub fn copy_of_rep_align(d: *u8, s: *const u8, n: usize) -> *void {
     return copy_rep_aligned(d, s, n)
 }
 
-@kernel(copy_no, 8..63)
+@kernel(copy_no, 9..63)
 @returns(d)
 pub fn copy_no_nt_sse2(d: *u8, s: *const u8, n: usize) -> *void {
     let h0 = v16.load(s)
@@ -277,8 +256,12 @@ pub fn memcpy_sse2(dst: *void, src: *const void, n: usize) -> *void {
         copy_small(d, s, n)
     } else if n <= 64 {
         copy_33_64(d, s, n)
+    } else if n <= 128 {
+        copy_128(d, s, n)
+    } else if n <= 512 {
+        return copy_forward(d, s, n)
     } else {
-        return str_table.copy_no[size_class(n)](d, s, n)
+        return call_copy_no(d, s, n)
     }
 
     return dst
@@ -293,12 +276,20 @@ pub fn memmove_sse2(dst: *void, src: *const void, n: usize) -> *void {
         copy_small(d, s, n)
     } else if n <= 64 {
         copy_33_64(d, s, n)
+    } else if n <= 128 {
+        copy_128(d, s, n)
     } else if overlap_back(d, s, n) {
-        return str_table.copy_ob[size_class(n)](d, s, n)
+        if n <= 512 {
+            return copy_backward(d, s, n)
+        }
+
+        return call_copy_ob(d, s, n)
+    } else if n <= 512 {
+        return copy_forward(d, s, n)
     } else if overlap_forth(d, s, n) {
-        return str_table.copy_of[size_class(n)](d, s, n)
+        return call_copy_of(d, s, n)
     } else {
-        return str_table.copy_no[size_class(n)](d, s, n)
+        return call_copy_no(d, s, n)
     }
 
     return dst
@@ -330,20 +321,20 @@ fn fill_loop(d: *u8, v: v16, n: usize) -> *void {
     return d
 }
 
-@kernel(fill, 7..63)
+@kernel(fill, 9..63)
 @returns(d)
 pub fn fill_loop_sse2(d: *u8, c: i32, n: usize) -> *void {
     return fill_loop(d, v16.splat(i8(c)), n)
 }
 
-@kernel(fill, 7..63)
+@kernel(fill, 9..63)
 @returns(d)
 pub fn fill_rep(d: *u8, c: i32, n: usize) -> *void {
     rep_stosb(d, c, n)
     return d
 }
 
-@kernel(fill, 8..63)
+@kernel(fill, 9..63)
 @returns(d)
 pub fn fill_nt_sse2(d: *u8, c: i32, n: usize) -> *void {
     let v = v16.splat(i8(c))
@@ -389,8 +380,10 @@ pub fn memset_sse2(dst: *void, c: i32, n: usize) -> *void {
         store(d + n - 48, v)
         store(d + n - 32, v)
         store(d + n - 16, v)
+    } else if n <= 512 {
+        return fill_loop(d, v16.splat(i8(c)), n)
     } else {
-        return str_table.fill[size_class(n)](d, c, n)
+        return call_fill(d, c, n)
     }
 
     return dst
@@ -464,7 +457,7 @@ pub fn memcmp_sse2(pa: *const void, pb: *const void, n: usize) -> i32 {
         return byte_diff(a, b, usize(ctz(lo)))
     }
 
-    return str_table.cmp[size_class(n)](a, b, n)
+    return call_cmp(a, b, n)
 }
 
 pub fn strcmp_tail_sse2(a_in: *const u8, b_in: *const u8) -> i32 {
@@ -630,7 +623,7 @@ pub fn memchr_sse2(p: *const void, c: i32, n: usize) -> *void {
         return null
     }
 
-    return str_table.chr[size_class(n)](s, u8(c), n)
+    return call_chr(s, u8(c), n)
 }
 
 pub fn strnlen_sse2(s: *const u8, n: usize) -> usize {

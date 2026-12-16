@@ -7,7 +7,7 @@
 typedef unsigned char u8;
 
 enum { PAGE_SIZE = 4096, PAGE_MASK = PAGE_SIZE - 1 };
-enum { STR_CLASSES = 64 };
+enum { STR_REGIMES = 3, STR_CUTS = 2 };
 enum {
     STR_SSE42 = 1,
     STR_AVX2 = 2,
@@ -43,12 +43,18 @@ struct str_table {
     size_t (*strspn_2)(const u8 *from, const u8 *s, u8 c0, u8 c1);
     size_t (*strcspn_1)(const u8 *from, const u8 *s, u8 c);
     size_t (*strcspn_2)(const u8 *from, const u8 *s, u8 c0, u8 c1);
-    void *(*copy_no[STR_CLASSES])(u8 *d, const u8 *s, size_t n);
-    void *(*copy_of[STR_CLASSES])(u8 *d, const u8 *s, size_t n);
-    void *(*copy_ob[STR_CLASSES])(u8 *d, const u8 *s, size_t n);
-    void *(*fill[STR_CLASSES])(u8 *d, int c, size_t n);
-    int (*cmp[STR_CLASSES])(const u8 *a, const u8 *b, size_t n);
-    void *(*chr[STR_CLASSES])(const u8 *s, u8 c, size_t n);
+    void *(*copy_no[STR_REGIMES])(u8 *d, const u8 *s, size_t n);
+    void *(*copy_of[STR_REGIMES])(u8 *d, const u8 *s, size_t n);
+    void *(*copy_ob[STR_REGIMES])(u8 *d, const u8 *s, size_t n);
+    void *(*fill[STR_REGIMES])(u8 *d, int c, size_t n);
+    int (*cmp[STR_REGIMES])(const u8 *a, const u8 *b, size_t n);
+    void *(*chr[STR_REGIMES])(const u8 *s, u8 c, size_t n);
+    size_t copy_no_cut[STR_CUTS];
+    size_t copy_of_cut[STR_CUTS];
+    size_t copy_ob_cut[STR_CUTS];
+    size_t fill_cut[STR_CUTS];
+    size_t cmp_cut[STR_CUTS];
+    size_t chr_cut[STR_CUTS];
     size_t scan_tables;
 };
 

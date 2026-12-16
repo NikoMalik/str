@@ -480,7 +480,7 @@ pub fn memchr(p: *const void, c: i32, n: usize) -> *void {
 
     let from = a - 32
     let rest = rem + 32
-    return str_table.chr[size_class(rest)](from, u8(c), rest)
+    return call_chr(from, u8(c), rest)
 }
 
 @isa(avx2, evex, evex512)

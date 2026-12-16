@@ -1,11 +1,7 @@
 const PAGE_SIZE: usize = 4096
 const PAGE_MASK: usize = PAGE_SIZE - 1
-const STR_CLASSES: usize = 64
-
-@inline
-pub fn size_class(n: usize) -> u32 {
-    return 63u32 ^ clz(n - 1)
-}
+const STR_REGIMES: usize = 3
+const STR_CUTS: usize = 2
 
 struct str_table {
     memcpy: fn(*void, *const void, usize) -> *void,
@@ -28,13 +24,97 @@ struct str_table {
     strspn_2: fn(from: *const u8, s: *const u8, c0: u8, c1: u8) -> usize,
     strcspn_1: fn(from: *const u8, s: *const u8, c: u8) -> usize,
     strcspn_2: fn(from: *const u8, s: *const u8, c0: u8, c1: u8) -> usize,
-    copy_no: [STR_CLASSES]fn(d: *u8, s: *const u8, n: usize) -> *void,
-    copy_of: [STR_CLASSES]fn(d: *u8, s: *const u8, n: usize) -> *void,
-    copy_ob: [STR_CLASSES]fn(d: *u8, s: *const u8, n: usize) -> *void,
-    fill: [STR_CLASSES]fn(d: *u8, c: i32, n: usize) -> *void,
-    cmp: [STR_CLASSES]fn(a: *const u8, b: *const u8, n: usize) -> i32,
-    chr: [STR_CLASSES]fn(s: *const u8, c: u8, n: usize) -> *void,
+    copy_no: [STR_REGIMES]fn(d: *u8, s: *const u8, n: usize) -> *void,
+    copy_of: [STR_REGIMES]fn(d: *u8, s: *const u8, n: usize) -> *void,
+    copy_ob: [STR_REGIMES]fn(d: *u8, s: *const u8, n: usize) -> *void,
+    fill: [STR_REGIMES]fn(d: *u8, c: i32, n: usize) -> *void,
+    cmp: [STR_REGIMES]fn(a: *const u8, b: *const u8, n: usize) -> i32,
+    chr: [STR_REGIMES]fn(s: *const u8, c: u8, n: usize) -> *void,
+    copy_no_cut: [STR_CUTS]usize,
+    copy_of_cut: [STR_CUTS]usize,
+    copy_ob_cut: [STR_CUTS]usize,
+    fill_cut: [STR_CUTS]usize,
+    cmp_cut: [STR_CUTS]usize,
+    chr_cut: [STR_CUTS]usize,
     scan_tables: usize,
+}
+
+@inline
+pub fn call_copy_no(d: *u8, s: *const u8, n: usize) -> *void {
+    likely if n <= str_table.copy_no_cut[0] {
+        return str_table.copy_no[0](d, s, n)
+    }
+
+    if n <= str_table.copy_no_cut[1] {
+        return str_table.copy_no[1](d, s, n)
+    }
+
+    return str_table.copy_no[2](d, s, n)
+}
+
+@inline
+pub fn call_copy_of(d: *u8, s: *const u8, n: usize) -> *void {
+    likely if n <= str_table.copy_of_cut[0] {
+        return str_table.copy_of[0](d, s, n)
+    }
+
+    if n <= str_table.copy_of_cut[1] {
+        return str_table.copy_of[1](d, s, n)
+    }
+
+    return str_table.copy_of[2](d, s, n)
+}
+
+@inline
+pub fn call_copy_ob(d: *u8, s: *const u8, n: usize) -> *void {
+    likely if n <= str_table.copy_ob_cut[0] {
+        return str_table.copy_ob[0](d, s, n)
+    }
+
+    if n <= str_table.copy_ob_cut[1] {
+        return str_table.copy_ob[1](d, s, n)
+    }
+
+    return str_table.copy_ob[2](d, s, n)
+}
+
+@inline
+pub fn call_fill(d: *u8, c: i32, n: usize) -> *void {
+    likely if n <= str_table.fill_cut[0] {
+        return str_table.fill[0](d, c, n)
+    }
+
+    if n <= str_table.fill_cut[1] {
+        return str_table.fill[1](d, c, n)
+    }
+
+    return str_table.fill[2](d, c, n)
+}
+
+@inline
+pub fn call_cmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+    likely if n <= str_table.cmp_cut[0] {
+        return str_table.cmp[0](a, b, n)
+    }
+
+    if n <= str_table.cmp_cut[1] {
+        return str_table.cmp[1](a, b, n)
+    }
+
+    return str_table.cmp[2](a, b, n)
+}
+
+@inline
+pub fn call_chr(s: *const u8, c: u8, n: usize) -> *void {
+    likely if n <= str_table.chr_cut[0] {
+        return str_table.chr[0](s, c, n)
+    }
+
+    if n <= str_table.chr_cut[1] {
+        return str_table.chr[1](s, c, n)
+    }
+
+    return str_table.chr[2](s, c, n)
 }
 
 // shared helpers

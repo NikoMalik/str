@@ -49,7 +49,7 @@ enum { CLASS_POOL = 64 << 20, CLASS_BYTES = 16 << 20 };
 enum { CLASS_FROM = 9, CLASS_TO = 23 };
 enum { BLOCKS_MAX = 60, LOOK_COUNT = 5 };
 enum { REACH_MIN = 1000 };
-enum { DELAY_Q = 16, DELAY_CALLS = 3 };
+enum { DELAY_Q = 16, DELAY_CALLS = 1 };
 enum { MAX_CPUS = 256, CANDS_MAX = 32, SLOTS_MAX = 256 };
 enum { CHECK_CLASS = 13, CHECK_LARGE = 20 };
 enum { CMP_KEPT = 64, CHR_KEPT = 192 };
@@ -1187,13 +1187,13 @@ static inline size_t draw_align(uint64_t *rng) {
     return (a & 7) ? a : a + 1;
 }
 
-/* Scale-invariant ring + sliding window (~16*n working set, clamped to [64 KiB, 64 MiB])
- * slowly drifting across CLASS_POOL so small classes stay naturally warm in L1/L2, medium
- * classes live in L2/L3, and >L3 classes naturally spill to DRAM without any step functions. */
+/* Scale-invariant ring + sliding window (~2*n per-buffer footprint, clamped to [64 KiB, 64 MiB])
+ * slowly drifting across CLASS_POOL so small classes stay warm in L2, medium classes live in
+ * L2/L3, and >L3/share classes naturally spill to DRAM without premature NT eviction. */
 static inline size_t class_pick_off(size_t want, int streaming, size_t *win_base, size_t *ring_cur, uint64_t *rng) {
     size_t lim = (size_t)CLASS_POOL - want - 64;
     size_t align = draw_align(rng);
-    size_t win = want * 16;
+    size_t win = want * 2;
 
     if (win < (64u << 10)) {
         win = 64u << 10;
@@ -1203,13 +1203,14 @@ static inline size_t class_pick_off(size_t want, int streaming, size_t *win_base
         win = lim;
     }
 
+    size_t span = win > want ? win - want : 1;
     size_t off;
 
     if (streaming) {
         size_t stride = (want + 127) & ~(size_t)63;
         size_t rel = *ring_cur;
 
-        if (rel >= win) {
+        if (rel >= span) {
             rel = 0;
             *win_base = (*win_base + (win >> 2)) % lim;
         }
@@ -1217,7 +1218,7 @@ static inline size_t class_pick_off(size_t want, int streaming, size_t *win_base
         off = (*win_base + rel) % lim;
         *ring_cur = rel + stride;
     } else {
-        off = (*win_base + (size_t)(next_random(rng) % win)) % lim;
+        off = (*win_base + (size_t)(next_random(rng) % span)) % lim;
     }
 
     off = (off & ~(size_t)63) | align;

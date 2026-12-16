@@ -246,17 +246,18 @@ pub fn chr_loop_avx2(s: *const u8, c: u8, n: usize) -> *void {
     let end = s + lim
     var a = align_down(s + 32, 32)
 
-    while (usize(a) & 127) && end - a >= 32 {
+    while (usize(a) & 127) && a < end {
         let m = v32.loada(a).eq(v).movemask()
 
         if m {
-            return a + ctz(m)
+            let r = a + usize(ctz(m))
+            return select(r < end, r, null)
         }
 
         a += 32
     }
 
-    while end - a >= 128 {
+    while a < end {
         let e0 = v32.loada(a).eq(v)
         let e1 = v32.loada(a + 32).eq(v)
         let e2 = v32.loada(a + 64).eq(v)
@@ -266,43 +267,29 @@ pub fn chr_loop_avx2(s: *const u8, c: u8, n: usize) -> *void {
             var m = e0.movemask()
 
             if m {
-                return a + ctz(m)
+                let r = a + usize(ctz(m))
+                return select(r < end, r, null)
             }
 
             m = e1.movemask()
 
             if m {
-                return a + 32 + ctz(m)
+                let r = a + (32 + usize(ctz(m)))
+                return select(r < end, r, null)
             }
 
             m = e2.movemask()
 
             if m {
-                return a + 64 + ctz(m)
+                let r = a + (64 + usize(ctz(m)))
+                return select(r < end, r, null)
             }
 
-            return a + 96 + ctz(e3.movemask())
+            let r = a + (96 + usize(ctz(e3.movemask())))
+            return select(r < end, r, null)
         }
 
         a += 128
-    }
-
-    while end - a >= 32 {
-        let m = v32.loada(a).eq(v).movemask()
-
-        if m {
-            return a + ctz(m)
-        }
-
-        a += 32
-    }
-
-    if a < end {
-        let m = v32.load(end - 32).eq(v).movemask() >> (32 - (end - a))
-
-        if m {
-            return a + ctz(m)
-        }
     }
 
     return null
@@ -392,69 +379,74 @@ pub fn memset_avx2(dst: *void, c: i32, n: usize) -> *void {
     return dst
 }
 
-@inline
-fn pair_differs(a: *const u8, b: *const u8, o1: usize, o2: usize, result: *i32) -> bool {
-    let e0 = v32.load(a + o1).eq(v32.load(b + o1))
-    let e1 = v32.load(a + o2).eq(v32.load(b + o2))
-
-    if (e0 & e1).movemask() == 0xffffffffu32 {
-        return false
-    }
-
-    let m = e0.movemask() ^ 0xffffffffu32
-
-    if m {
-        *result = byte_diff(a, b, o1 + usize(ctz(m)))
-    } else {
-        *result = byte_diff(a, b, o2 + usize(ctz(e1.movemask() ^ 0xffffffffu32)))
-    }
-
-    return true
-}
-
 @kernel(cmp, 7..63)
 pub fn cmp_loop_avx2(a: *const u8, b: *const u8, n: usize) -> i32 {
-    var result: i32
-    var i: usize = 64 - (usize(a + 64) & 31)
+    let i: usize = 64 - (usize(a) & 31)
+    var pa = a + i
+    var pb = b + i
+    let stop = a + (n - 128)
 
-    while n - i > 128 {
-        let e0 = v32.loada(a + i).eq(v32.load(b + i))
-        let e1 = v32.loada(a + i + 32).eq(v32.load(b + i + 32))
-        let e2 = v32.loada(a + i + 64).eq(v32.load(b + i + 64))
-        let e3 = v32.loada(a + i + 96).eq(v32.load(b + i + 96))
+    while pa < stop {
+        let e0 = v32.loada(pa).eq(v32.load(pb))
+        let e1 = v32.loada(pa + 32).eq(v32.load(pb + 32))
+        let e2 = v32.loada(pa + 64).eq(v32.load(pb + 64))
+        let e3 = v32.loada(pa + 96).eq(v32.load(pb + 96))
         let m = ((e0 & e1) & (e2 & e3)).movemask() + 1
 
         if m {
             var m0 = e0.movemask() + 1
 
             if m0 {
-                return byte_diff(a, b, i + usize(ctz(m0)))
+                return byte_diff(pa, pb, usize(ctz(m0)))
             }
 
             m0 = e1.movemask() + 1
 
             if m0 {
-                return byte_diff(a, b, i + 32 + usize(ctz(m0)))
+                return byte_diff(pa, pb, 32 + usize(ctz(m0)))
             }
 
             m0 = e2.movemask() + 1
 
             if m0 {
-                return byte_diff(a, b, i + 64 + usize(ctz(m0)))
+                return byte_diff(pa, pb, 64 + usize(ctz(m0)))
             }
 
-            return byte_diff(a, b, i + 96 + usize(ctz(m)))
+            return byte_diff(pa, pb, 96 + usize(ctz(m)))
         }
 
-        i += 128
+        pa += 128
+        pb += 128
     }
 
-    if n - i > 64 && pair_differs(a, b, i, i + 32, &result) {
-        return result
-    }
+    let ta = stop
+    let tb = b + (n - 128)
+    let e0 = v32.load(ta).eq(v32.load(tb))
+    let e1 = v32.load(ta + 32).eq(v32.load(tb + 32))
+    let e2 = v32.load(ta + 64).eq(v32.load(tb + 64))
+    let e3 = v32.load(ta + 96).eq(v32.load(tb + 96))
+    let m = ((e0 & e1) & (e2 & e3)).movemask() + 1
 
-    if pair_differs(a, b, n - 64, n - 32, &result) {
-        return result
+    if m {
+        var m0 = e0.movemask() + 1
+
+        if m0 {
+            return byte_diff(ta, tb, usize(ctz(m0)))
+        }
+
+        m0 = e1.movemask() + 1
+
+        if m0 {
+            return byte_diff(ta, tb, 32 + usize(ctz(m0)))
+        }
+
+        m0 = e2.movemask() + 1
+
+        if m0 {
+            return byte_diff(ta, tb, 64 + usize(ctz(m0)))
+        }
+
+        return byte_diff(ta, tb, 96 + usize(ctz(m)))
     }
 
     return 0

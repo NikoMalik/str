@@ -92,7 +92,7 @@ MODE_FEAT_PENALTY = {
     'FSRS': 1.05,
     'FZRM': 1.05,
     'L3_INCL': 1.15,
-    'AMD': 1.60,
+    'AMD': 1.15,
 }
 # Cached 512-bit store prefixes guarded by STR_ZMM (read-only and _nt_ kernels are ZMM-free).
 ZMM_STORE_PREFIXES = ('memcpy_', 'memmove_', 'memset_', 'strcpy_', 'strcat_', 'copy_', 'fill_loop_')
@@ -756,18 +756,19 @@ def resolve_mode_isa_map(fam, gcands, cand_needs, hosts, wls, train_machines, ge
             if 'AVX512' in tbits:
                 evex_cands = [c for c in legal if isa_of_kernel(c) in ('evex', 'evex512')]
                 if len(evex_cands) >= 2:
-                    # Compare evex vs evex512 across training hosts of this exact tier (or all AVX512 for nt)
-                    # using exact pairwise log-differences (cancelling noisy best_k!).
+                    # Compare evex vs evex512 across training hosts of this exact tier
+                    # with equal weight per machine (never let a low-SE host drown out another!).
                     rel_machines = [
                         m for m in train_machines
-                        if (isa_tier_of(hosts[m]['bits']) == tname) or (mode == 'nt' and 'AVX512' in hosts[m]['bits'])
+                        if isa_tier_of(hosts[m]['bits']) == tname
                     ]
                     if rel_machines:
                         other = next(c for c in evex_cands if c != canon)
                         # Focus on buckets where this mode is relevant (all buckets for loop; k>=20 for nt).
                         k_lo = 20 if mode == 'nt' else gen_lo
-                        wsum, wd = 0.0, 0.0
+                        mach_means, mach_vars = [], []
                         for m in rel_machines:
+                            wsum, wd = 0.0, 0.0
                             for k in range(k_lo, 26):
                                 row = wls[m].get('%s.%d' % (fam, k), {})
                                 if canon in row and other in row:
@@ -776,9 +777,13 @@ def resolve_mode_isa_map(fam, gcands, cand_needs, hosts, wls, train_machines, ge
                                     w = 1.0 / (se * se)
                                     wsum += w
                                     wd += w * diff
-                        if wsum > 0:
-                            mean_adv = wd / wsum
-                            pool_se = 1.0 / math.sqrt(wsum)
+                            if wsum > 0:
+                                mach_means.append(wd / wsum)
+                                mach_vars.append(1.0 / wsum)
+                        if mach_means:
+                            nm = len(mach_means)
+                            mean_adv = sum(mach_means) / nm
+                            pool_se = math.sqrt(sum(mach_vars)) / nm
                             lcb_adv = mean_adv - 2.0 * pool_se
                             if lcb_adv > ISA_EVEX_DROP_BAR:
                                 pick = other
@@ -953,7 +958,7 @@ def smooth_family_dp(fam, ks, host, wls_m, legal_modes, tier_choice,
                     if kp in diffs[m] and kn in diffs[m]:
                         d_k = sorted((diffs[m][kp], d_k, diffs[m][kn]))[1]
                 reg = max(0.0, d_k - max(0.01, 2.0 * se_k))
-                row_out[m] = (reg, max(0.0, d_k), se_k)
+                row_out[m] = (reg, d_k, se_k)
             smoothed[k] = row_out
 
     return segs, smoothed
@@ -964,7 +969,7 @@ def smooth_family_dp(fam, ks, host, wls_m, legal_modes, tier_choice,
 # ---------------------------------------------------------------------------
 
 def _mode_leaf_best(sub, legal_modes):
-    """Choose best legal abstract mode minimizing denoised regret + tail protection."""
+    """Choose best legal abstract mode minimizing per-machine pooled LCB regret + tail protection."""
     if not legal_modes:
         return None, 1e9, 'empty'
     if not sub:
@@ -974,20 +979,35 @@ def _mode_leaf_best(sub, legal_modes):
     best = None
     best_loss = 1e9
     for mode in legal_modes:
-        reg_sum, raw_sum, ok = 0.0, 0.0, True
-        by_m = {}
+        raw_sum, ok = 0.0, True
+        by_m_reg = {}
+        by_m_w = {}
+        by_m_wd = {}
+        by_m_n = {}
         for mach, _, tbl in sub:
             if mode not in tbl:
                 ok = False
                 break
-            reg, raw, _ = tbl[mode]
-            reg_sum += reg
-            raw_sum += raw
-            by_m[mach] = by_m.get(mach, 0.0) + reg
+            reg, signed_d, se = tbl[mode]
+            se_eff = max(se, 0.006)
+            w = 1.0 / (se_eff * se_eff)
+            raw_sum += max(0.0, signed_d)
+            by_m_reg[mach] = by_m_reg.get(mach, 0.0) + reg
+            by_m_w[mach] = by_m_w.get(mach, 0.0) + w
+            by_m_wd[mach] = by_m_wd.get(mach, 0.0) + w * signed_d
+            by_m_n[mach] = by_m_n.get(mach, 0) + 1
         if not ok:
             continue
+        by_m = {}
+        for mach, n_m in by_m_n.items():
+            wsum = by_m_w[mach]
+            mean_d = by_m_wd[mach] / wsum
+            pool_se = 1.0 / math.sqrt(wsum)
+            pool_lcb = max(0.0, mean_d - max(0.008, 2.0 * pool_se))
+            by_m[mach] = max(n_m * pool_lcb, by_m_reg[mach])
+        reg_sum = sum(by_m.values())
         max_m = max(by_m.values()) if by_m else 0.0
-        eff = reg_sum + 0.20 * max_m
+        eff = reg_sum + 0.25 * max_m
         key = (round(eff, 4), MODE_PRIOR_RANK.get(mode, 9), round(raw_sum, 5))
         if best is None or key < best[0]:
             best = (key, mode, eff, reg_sum)
@@ -1038,9 +1058,9 @@ def _mode_preds(sub, hosts, fam, legal_modes, known_erms, forbidden_erms, used_b
 
     # 4. Cache-relative thresholds k >= cache_log2 + off.
     cache_specs = (
-        ('l1_log2', range(-2, 5)),
-        ('l2_log2', range(-4, 4)),
-        ('l3_share_log2', range(-1, 5)),
+        ('l1_log2', range(-2, 4)),
+        ('l2_log2', range(-6, 4)),
+        ('l3_share_log2', range(-2, 4)),
         ('l3_log2', range(-4, 3)),
     )
     for field, offs in cache_specs:

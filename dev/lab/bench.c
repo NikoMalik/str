@@ -4848,6 +4848,7 @@ int main(int argc, char **argv) {
     ours = &lib_ours;
     reference = &lib_glibc;
     discover_topology();
+    pin(measured_cpu);
     load_workload(path);
     str_dispatch();
     unsigned host = host_facts();

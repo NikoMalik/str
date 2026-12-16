@@ -120,12 +120,8 @@ pub fn memset_evex(dst: *void, c: i32, n: usize) -> *void {
 
     if n <= 32 {
         fill_small(d, c, n)
-        return dst
-    }
-
-    let v = v32.splat(i8(c))
-
-    if n <= 128 {
+    } else if n <= 128 {
+        let v = v32.splat(i8(c))
         store(d, v)
         store(d + n - 32, v)
 
@@ -134,11 +130,11 @@ pub fn memset_evex(dst: *void, c: i32, n: usize) -> *void {
             store(d + n - 64, v)
         }
     } else if n <= 256 {
-        let p4 = pack4.splat(v)
+        let p4 = pack4.splat(v32.splat(i8(c)))
         store(d, p4)
         store(d + n - 128, p4)
     } else if n <= 512 {
-        let p4 = pack4.splat(v)
+        let p4 = pack4.splat(v32.splat(i8(c)))
         store(d, p4)
         store(d + 128, p4)
         store(d + n - 256, p4)

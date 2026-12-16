@@ -676,31 +676,31 @@ pub fn strcmp(left: *const u8, right: *const u8) -> i32 {
     var b = right
 
     loop {
-        likely if both_in_page(a, b, vec.BYTES) {
-            var x = vec.load(a)
-            var k = x.eq_mask(vec.load(b), x.nonzero_mask()) + 1
+        likely if both_in_page(a, b, 32) {
+            let x0 = v32.load(a)
+            let k0 = x0.eq_mask(v32.load(b), x0.nonzero_mask()) + 1
 
-            likely if k {
-                return byte_diff(a, b, usize(ctz(k)))
+            likely if k0 {
+                return byte_diff(a, b, usize(ctz(k0)))
             }
 
-            if both_in_page(a, b, pack4.BYTES) {
-                for step in 1..4 {
-                    let off = usize(step) * vec.BYTES
-                    x = vec.load(a + off)
-                    k = x.eq_mask(vec.load(b + off), x.nonzero_mask()) + 1
+            if both_in_page(a, b, 32 + 3 * vec.BYTES) {
+                for step in 0..3 {
+                    let off = 32 + usize(step) * vec.BYTES
+                    let x = vec.load(a + off)
+                    let k = x.eq_mask(vec.load(b + off), x.nonzero_mask()) + 1
 
                     if k {
                         return byte_diff(a, b, off + usize(ctz(k)))
                     }
                 }
 
-                let next = align_down(a + pack4.BYTES, vec.BYTES)
+                let next = align_down(a + (32 + 3 * vec.BYTES), vec.BYTES)
                 b += next - a
                 a = next
             } else {
-                a += vec.BYTES
-                b += vec.BYTES
+                a += 32
+                b += 32
             }
 
             return str_table.strcmp_tail(a, b)
@@ -713,13 +713,13 @@ pub fn strcmp(left: *const u8, right: *const u8) -> i32 {
             n = nb
         }
 
-        if n > vec.BYTES {
-            n = vec.BYTES
+        if n > 32 {
+            n = 32
         }
 
-        let km = simd_low_mask(n)
-        let x = vec.mload(a, km)
-        let m = x.eq_mask(vec.mload(b, km), x.nonzero_mask()) + 1
+        let km = bzhi(~0u32, u32(n))
+        let x = v32.mload(a, km)
+        let m = x.eq_mask(v32.mload(b, km), x.nonzero_mask()) + 1
 
         if m && usize(ctz(m)) < n {
             return byte_diff(a, b, usize(ctz(m)))
@@ -903,7 +903,7 @@ fn simd_strcat_long(dst: *u8, src: *const u8) -> dst {
     return dst
 }
 
-@isa(evex, evex512)
+@isa(evex)
 @returns(dst)
 pub fn strcat(dst: *u8, src: *const u8) -> *u8 {
     let d: *const u8 = dst

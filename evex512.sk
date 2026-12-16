@@ -186,23 +186,22 @@ pub fn memset_evex512(dst: *void, c: i32, n: usize) -> *void {
         return dst
     }
 
-    let v = v64.splat(i8(c))
-
     if n <= 128 {
+        let v = v64.splat(i8(c))
         store(d, v)
         store(d + n - 64, v)
         return dst
     }
 
     if n <= 256 {
-        let p2 = pack2.splat(v)
+        let p2 = pack2.splat(v64.splat(i8(c)))
         store(d, p2)
         store(d + n - 128, p2)
         return dst
     }
 
     if n <= 512 {
-        let p4 = pack4.splat(v)
+        let p4 = pack4.splat(v64.splat(i8(c)))
         store(d, p4)
         store(d + n - 256, p4)
         return dst
@@ -257,31 +256,13 @@ pub fn memcmp_evex512(pa: *const void, pb: *const void, n: usize) -> i32 {
     let a: *const u8 = pa
     let b: *const u8 = pb
 
-    if n <= 32 {
+    if n <= 64 {
         if !n {
             return 0
         }
 
-        likely if both_in_page(a, b, 32) {
-            return memcmp_answer(a, b, u64(v32.load(a).ne_mask(v32.load(b))), n)
-        }
-
-        if n <= 16 {
-            return memcmp_le16(a, b, n)
-        }
-
-        return memcmp_17_32(a, b, n)
-    }
-
-    if n <= 64 {
-        let lo = u64(v32.load(a).ne_mask(v32.load(b)))
-
-        if lo {
-            return byte_diff(a, b, usize(ctz(lo)))
-        }
-
-        let hi = u64(v32.load(a + n - 32).ne_mask(v32.load(b + n - 32)))
-        return memcmp_answer(a + n - 32, b + n - 32, hi, 32)
+        let k = low_mask64(n)
+        return memcmp_answer(a, b, v64.mload(a, k).ne_mask(v64.mload(b, k), k), n)
     }
 
     let m = (v64.load(a) != v64.load(b)).bits()

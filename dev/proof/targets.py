@@ -24,18 +24,18 @@ FUNCS = {
     'memchr': entries('memchr'),
     'strnlen': entries('strnlen'),
     'memset': entries('memset', evex='evex'),
-    'memcpy': entries('memcpy', avx2='sse2', evex='evex'),
+    'memcpy': entries('memcpy', evex='evex'),
     'memmove': entries('memmove', evex='evex'),
     'memcmp': entries('memcmp'),
     'strcmp': entries('strcmp'),
     'strcpy': entries('strcpy', evex='evex'),
-    'strcat': entries('strcat'),
-    'strspn': entries('strspn', sse42='sse42', avx2='sse42', evex='sse42', evex512='sse42'),
-    'strcspn': entries('strcspn', sse42='sse42', evex='avx2', evex512='avx2'),
+    'strcat': entries('strcat', evex='evex', evex512='evex'),
+    'strspn': entries('strspn', sse42='sse42', evex='avx2', evex512='avx2'),
+    'strcspn': entries('strcspn', sse42='sse42', avx2='avx2_flags', evex='avx2_flags', evex512='avx2_flags'),
     'strlen_tail': kernels('strlen_tail'),
     'strnlen_large': kernels('strnlen_large'),
     'strcmp_tail': kernels('strcmp_tail'),
-    'strcpy_long': kernels('strcpy_long'),
+    'strcpy_long': kernels('strcpy_long', evex='evex'),
     # Representative loops. The runtime table also selects other kernels by size.
     'copy_no': kernels('copy_no_loop', evex='avx2', evex512='avx2'),
     'fill_large': kernels('fill_loop', evex='evex', evex512='evex'),
@@ -53,7 +53,7 @@ SPLIT = {
 
 KERNEL_LO = {
     'copy_no_loop_sse2': 7,
-    'copy_no_loop_avx2': 8,
+    'copy_no_loop_avx2': 9,
 }
 
 SETMAX = {
@@ -125,7 +125,7 @@ SMOKE = (
     # The longest and shortest prefixes passed by the four-vector path.
     ('strcpy_evex512', 'evex512.strcpy_evex512', 'strcpy', ('--induct', '--classes', '64', '--align', '0,63')),
     ('memcpy_sse2', 'base.memcpy_sse2', 'memcpy', ('--induct', '--classes', '1')),
-    ('memcpy_avx2', 'avx2.memcpy_sse2', 'memcpy', ('--induct', '--classes', '1')),
+    ('memcpy_avx2', 'avx2.memcpy_avx2', 'memcpy', ('--induct', '--classes', '1')),
     ('memcpy_evex_jcc', 'evex_jcc.memcpy_evex_jcc', 'memcpy', ('--induct', '--classes', '1')),
     ('memcpy_evex512', 'evex512.memcpy_evex512', 'memcpy', ('--induct', '--classes', '1')),
     ('memmove_avx2', 'avx2.memmove_avx2', 'memmove', ('--induct', '--classes', '1')),
@@ -138,10 +138,10 @@ SMOKE = (
     # The alignment loop can test a pointer beyond the end before exiting.
     ('chr_loop_evex512', 'chr_loop_evex512', 'memchr_large', ('--induct', '--classes', '256', '--align', '1')),
     ('truffle_scan32_avx2_jcc', 'avx2_jcc.truffle_scan32_jcc', 'truffle_scan32', ('--induct', '--classes', '1')),
-    ('copy_no_128_avx2', 'copy_no_128_avx2', 'copy_no', ('--class-lo', '6', '--class-hi', '6', '--align', '0')),
-    ('copy_no_loop_avx2', 'copy_no_loop_avx2', 'copy_no', ('--induct', '--class-lo', '8', '--align', '0')),
-    ('copy_ob_loop_evex', 'copy_ob_loop_evex', 'copy_ob', ('--max', '384', '--class-lo', '8', '--align', '0')),
-    ('fill_loop_evex', 'fill_loop_evex', 'fill_large', ('--induct', '--class-lo', '7', '--align', '0')),
+    ('copy_no_128_sse2', 'copy_no_128_sse2', 'copy_no', ('--class-lo', '6', '--class-hi', '6', '--align', '0')),
+    ('copy_no_loop_avx2', 'copy_no_loop_avx2', 'copy_no', ('--induct', '--class-lo', '9', '--align', '0')),
+    ('copy_ob_loop_evex', 'copy_ob_loop_evex', 'copy_ob', ('--max', '384', '--class-lo', '9', '--align', '0')),
+    ('fill_loop_evex', 'fill_loop_evex', 'fill_large', ('--induct', '--class-lo', '9', '--align', '0')),
     ('derived_bcmp', 'str_bcmp', 'bcmp', ('--induct', '--classes', '1')),
     ('derived_mempcpy', 'str_mempcpy', 'mempcpy', ('--induct', '--classes', '1')),
     ('derived_strlcpy', 'str_strlcpy', 'strlcpy', ('--induct', '--classes', '1')),
@@ -152,6 +152,8 @@ SMOKE = (
 def deps(spec, config):
     if spec == 'strcat' and config in ('avx2', 'avx2_jcc'):
         return ('strlen_tail', 'strcpy', 'strcpy_long')
+    if spec == 'strspn' and config in TRUFFLE:
+        return ('truffle_scan32',)
     if spec == 'strcspn' and config in TRUFFLE:
         return ('truffle_scan32', 'strlen')
     return DEPS.get(spec, ())

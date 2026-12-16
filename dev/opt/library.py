@@ -628,7 +628,7 @@ def verify_codegen(compiled_placed, table_slots=None, slot_targets=None):
         checked += 1
         node = (unit, fn.name)
         writes = set()
-        needs_a16 = bool(mf is not None and any(s.align > 8 for s in getattr(mf, 'slots', ())))
+        needs_a16 = bool(mf is not None and mir.abi.stack_align > 8 and any(s.align > 8 for s in getattr(mf, 'slots', ())))
         node_edges = set()
         insns = x86.decode(code, start)
         reloc_list = [(start + off, rtype, sym, addend) for off, rtype, sym, addend in relocs]

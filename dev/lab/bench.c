@@ -1261,6 +1261,18 @@ static uint64_t class_run_arm_body(struct class_mem *cm, const struct lib *lib, 
             case 0: {
                 size_t o1 = class_pick_off(n, streaming, &win1, &seq1, &rng);
                 size_t o2 = class_pick_off(n, streaming, &win2, &seq2, &rng);
+
+                /* 25% realistic malloc/mmap 4K page-offset pairs ((dst - src) % 4096 in {0, 2, 8, 16}). */
+                if ((call_idx & 3) == 0) {
+                    static const size_t alias_d[4] = {0, 2, 8, 16};
+                    size_t want_p = (o1 + alias_d[(call_idx >> 2) & 3]) & (PAGE_SIZE - 1);
+                    size_t cand = (o2 & ~(size_t)(PAGE_SIZE - 1)) | want_p;
+
+                    if (cand + n + 64 <= (size_t)CLASS_POOL) {
+                        o2 = cand;
+                    }
+                }
+
                 lib->memcpy(cm->two + o2, cm->one + o1, n);
                 delay_push(&dr, cm->two + o2, n, &acc);
                 break;

@@ -171,6 +171,10 @@ pub fn copy_ob_loop_sse2(d: *u8, s: *const u8, n: usize) -> *void {
 @kernel(copy_no, 7..63)
 @returns(d)
 pub fn copy_no_rep(d: *u8, s: *const u8, n: usize) -> *void {
+    unlikely if ((usize(d) - usize(s) - 1) & 4095) < 63 && n <= 131072 {
+        return str_table.copy_ob[size_class(n)](d, s, n)
+    }
+
     rep_movsb(d, s, n)
     return d
 }
@@ -205,6 +209,10 @@ fn copy_rep_aligned(d: *u8, s: *const u8, n: usize) -> *void {
 @kernel(copy_no, 8..63)
 @returns(d)
 pub fn copy_no_rep_align(d: *u8, s: *const u8, n: usize) -> *void {
+    unlikely if ((usize(d) - usize(s) - 1) & 4095) < 63 && n <= 131072 {
+        return str_table.copy_ob[size_class(n)](d, s, n)
+    }
+
     return copy_rep_aligned(d, s, n)
 }
 

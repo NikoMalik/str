@@ -2086,6 +2086,10 @@ class SKParser:
             return Expr('mach', T.VOID, tok, (cast(args[0], T.pointer(T.UCHAR)), cast(args[1], T.INT), cast(args[2], T.ULONG)), 'rep stosb')
         if name in ('sfence', 'mfence', 'lfence'):
             return Expr('mach', T.VOID, tok, (), name)
+        if name == 'prefetcht0':
+            if len(args) != 1:
+                tok.error('prefetcht0 expects (ptr)')
+            return Expr('mach', T.VOID, tok, (cast(args[0], T.pointer(T.VOID)),), 'prefetcht0')
         if name == 'rdtsc':
             return Expr('mach', T.ULLONG, tok, (), 'rdtsc')
         if name == 'xgetbv':
@@ -2199,7 +2203,7 @@ class SKParser:
         elif t.text in ('store', 'storea', 'stream', 'mstore',
                         'select', 'min', 'max', 'pin', 'ctz', 'tzcnt', 'clz', 'bzhi', 'blsmsk', 'blsr', 'blsi',
                         'aligned', 'disjoint', 'len',
-                        'rep_movsb', 'rep_stosb', 'sfence', 'mfence', 'lfence', 'rdtsc', 'xgetbv', 'cpuid') and self.token.text == '(':
+                        'rep_movsb', 'rep_stosb', 'sfence', 'mfence', 'lfence', 'prefetcht0', 'rdtsc', 'xgetbv', 'cpuid') and self.token.text == '(':
             lhs = self.parse_special_call(t)
         elif t.text in CONSTANTS:
             ty, val = CONSTANTS[t.text]

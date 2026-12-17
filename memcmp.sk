@@ -87,6 +87,30 @@ fn load_pack4(p: *const u8, comptime aligned: bool) -> pack4 {
     }
 }
 
+comptime if isa == avx2 {
+    @inline
+    fn cmp_pack4_ptrs(pa: *const u8, pb: *const u8, comptime aligned: bool, out: *i32) -> bool {
+        let e = load_pack4(pa, aligned).eq(pack4.load(pb))
+        let m = e.and_reduce().movemask() + 1
+
+        if m {
+            comptime for j in 0..3 {
+                let mj = e[j].movemask() + 1
+
+                if mj {
+                    *out = byte_diff(pa, pb, j * 32 + usize(ctz(mj)))
+                    return true
+                }
+            }
+
+            *out = byte_diff(pa, pb, 96 + usize(ctz(m)))
+            return true
+        }
+
+        return false
+    }
+}
+
 comptime if isa >= avx2 {
     @inline
     fn cmp_pack4(a: *const u8, b: *const u8, off: usize, comptime aligned: bool, out: *i32) -> bool {
@@ -158,9 +182,26 @@ pub fn cmp_loop(a: *const u8, b: *const u8, n: usize) -> i32 {
                 return 0
             }
         } else {
-            for var i: usize = 64 - (usize(a) & (isa.BYTES - 1)); i + isa.PACK4_BYTES < n; i += isa.PACK4_BYTES {
-                if cmp_pack4(a, b, i, true, &diff) {
-                    return diff
+            comptime if isa == avx2 {
+                let start = 64 - (usize(a) & (isa.BYTES - 1))
+                var pa = a + start
+                var pb = b + start
+                let end = a + n - isa.PACK4_BYTES
+
+                @iv(separate)
+                while pa < end {
+                    if cmp_pack4_ptrs(pa, pb, true, &diff) {
+                        return diff
+                    }
+
+                    pa += isa.PACK4_BYTES
+                    pb += isa.PACK4_BYTES
+                }
+            } else {
+                for var i: usize = 64 - (usize(a) & (isa.BYTES - 1)); i + isa.PACK4_BYTES < n; i += isa.PACK4_BYTES {
+                    if cmp_pack4(a, b, i, true, &diff) {
+                        return diff
+                    }
                 }
             }
         }

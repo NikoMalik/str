@@ -116,10 +116,11 @@ MODE_NEEDS = {
     'loop': frozenset(),
     'rep': frozenset({'ERMS'}),
     'nt': frozenset(),
+    'nt2': frozenset({'AVX2'}),
     'w256': frozenset(),
     'w512': frozenset(),
 }
-MODE_PRIOR_RANK = {'loop': 0, 'w512': 0, 'w256': 1, 'rep': 2, 'nt': 3}
+MODE_PRIOR_RANK = {'loop': 0, 'w512': 0, 'w256': 1, 'rep': 2, 'nt': 3, 'nt2': 4}
 
 # ANSI colors for --raw / --smooth terminal views (1 char per bucket, no emoji).
 ANSI_RESET = '\033[0m'
@@ -140,6 +141,8 @@ def kernel_mode(fam, name):
         return 'w512' if name.endswith('_evex512') else 'w256'
     if '_rep' in name:
         return 'rep'
+    if '_nt2_' in name:
+        return 'nt2'
     if '_nt_' in name:
         return 'nt'
     return 'loop'
@@ -212,7 +215,7 @@ class Sources:
         self.base_needs = {}
         for name, unit in self.unit.items():
             needs = set(UNITS[unit])
-            if unit == 'evex512' and name.startswith(ZMM_STORE_PREFIXES) and '_nt_' not in name:
+            if unit == 'evex512' and name.startswith(ZMM_STORE_PREFIXES) and '_nt_' not in name and '_nt2_' not in name:
                 needs.add('ZMM')
             if '_rep' in name:
                 needs.add('ERMS')
@@ -416,11 +419,11 @@ def canonical_rank(cand, known_bits, is_param=False, param_name=None):
         return (cand != default, 0 if cand == str(objective.NEVER) else 1, int(cand))
     u = isa_of_kernel(cand)
     u_ord = {'evex512': 0, 'evex': 1, 'avx2': 2, 'sse42': 3, 'sse2': 4, 'rep': 5}
-    if 'ZMM' not in known_bits and cand.startswith(ZMM_STORE_PREFIXES) and '_nt_' not in cand:
+    if 'ZMM' not in known_bits and cand.startswith(ZMM_STORE_PREFIXES) and '_nt_' not in cand and '_nt2_' not in cand:
         u_ord['evex'] = 0
         u_ord['evex512'] = 1
     is_flags = 1 if cand.endswith('_flags') else 0
-    is_nt = 1 if '_nt_' in cand else 0
+    is_nt = 1 if ('_nt_' in cand or '_nt2_' in cand) else 0
     return (is_nt, u_ord.get(u, 6), is_flags, cand)
 
 
@@ -772,7 +775,7 @@ def resolve_mode_isa_map(fam, gcands, cand_needs, hosts, wls, train_machines, ge
                     if rel_machines:
                         other = next(c for c in evex_cands if c != canon)
                         # Focus on buckets where this mode is relevant (all buckets for loop; k>=20 for nt).
-                        k_lo = 20 if mode == 'nt' else gen_lo
+                        k_lo = 20 if mode in ('nt', 'nt2') else gen_lo
                         mach_means, mach_vars = [], []
                         for m in rel_machines:
                             wsum, wd = 0.0, 0.0
@@ -896,7 +899,7 @@ def smooth_family_dp(fam, ks, host, wls_m, legal_modes, tier_choice,
         tie = 0.0008 * MODE_PRIOR_RANK.get(mode, 5) * L
         return max(L * pool_lcb, blcb_sum) + tie
 
-    size_rank = {'loop': 0, 'rep': 1, 'nt': 2}
+    size_rank = {'loop': 0, 'rep': 1, 'nt': 2, 'nt2': 2}
     n = len(valid_ks)
     dp = [{} for _ in range(n + 1)]
     dp[0][(0, None)] = (0.0, 0, None)
@@ -939,6 +942,12 @@ def smooth_family_dp(fam, ks, host, wls_m, legal_modes, tier_choice,
     # (never erasing genuine multi-bucket regimes below DP_SEG_PEN) while killing isolated
     # 1-bucket spikes. Use a common bucket-level SE scale so high-variance kernels (e.g.
     # 4K-aliasing REP) never earn a bigger LCB discount than cleaner, faster alternatives.
+    seg_id = {}
+    for sidx, (k0, k1, _) in enumerate(segs):
+        for k in valid_ks:
+            if k0 <= k <= k1:
+                seg_id[k] = sidx
+
     smoothed = {}
     for idx, k in enumerate(valid_ks):
         st = bstats[k]
@@ -954,7 +963,7 @@ def smooth_family_dp(fam, ks, host, wls_m, legal_modes, tier_choice,
             se_k = st[m][1] if m == best_m else se_common
             if 0 < idx < len(valid_ks) - 1:
                 kp, kn = valid_ks[idx - 1], valid_ks[idx + 1]
-                if m in bstats[kp] and m in bstats[kn]:
+                if seg_id.get(kp) == seg_id.get(k) == seg_id.get(kn) and m in bstats[kp] and m in bstats[kn]:
                     d_k = sorted((bstats[kp][m][0], d_k, bstats[kn][m][0]))[1]
             reg = max(0.0, d_k - max(0.01, 2.0 * se_k))
             row_out[m] = (reg, d_k, se_k)
@@ -1058,7 +1067,7 @@ def _mode_preds(sub, hosts, fam, legal_modes, known_erms, forbidden_erms, used_b
         ('l1_log2', range(-2, 4)),
         ('l2_log2', range(-6, 4)),
         ('l3_share_log2', range(-2, 4)),
-        ('l3_log2', range(-4, 3)),
+        ('l3_log2', range(-1, 3)),
     )
     for field, offs in cache_specs:
         for off in offs:
@@ -1081,7 +1090,7 @@ def fit_mode_tree(fam, samples, hosts, all_modes, lam, max_depth=4, min_hw_machi
     def legal_for(known_erms, forbidden_erms):
         return [
             m for m in all_modes
-            if (not MODE_NEEDS[m] or known_erms) and not (MODE_NEEDS[m] and forbidden_erms)
+            if ('ERMS' not in MODE_NEEDS[m] or known_erms) and not ('ERMS' in MODE_NEEDS[m] and forbidden_erms)
         ]
 
     # Fast-REP bits (FSRM/FSRS/FZRM) must never reduce REP usage (prevents using FSRM as a fake AMD proxy).
@@ -1096,7 +1105,7 @@ def fit_mode_tree(fam, samples, hosts, all_modes, lam, max_depth=4, min_hw_machi
     # the subtrees, larger k must never revert backward in loop (0) <= rep (1) <= nt (2).
     # This prevents both nt -> cached reversals and synthetic-CPU oscillations (e.g. AMD+L3_INCL
     # going loop -> rep -> loop -> nt and exceeding STR_REGIMES=3).
-    size_rank = {'loop': 0, 'rep': 1, 'nt': 2}
+    size_rank = {'loop': 0, 'rep': 1, 'nt': 2, 'nt2': 2}
 
     def tree_hw_bits(node):
         if node.choice is not None:
@@ -1864,6 +1873,7 @@ def make(root=ROOT, fleet_dir=None, exclude=(), bootstrap=False):
         return '\n'.join(out)
 
     text = [
+        '@aligned(64)',
         'pub var str_table: str_table = {',
         fmt_initial_table('    '),
         '}',
@@ -2022,6 +2032,8 @@ def _char_of_kernel(name):
     isa = isa_of_kernel(name)
     if name.endswith('_rep'):
         return 'rep', 'R'
+    if '_nt2_' in name:
+        return isa, '2'
     if '_nt_' in name:
         return isa, 'N'
     if '_loop_' in name:

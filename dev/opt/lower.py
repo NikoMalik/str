@@ -374,6 +374,12 @@ class Lower:
                 'code': code, 'volatile': True, 'outputs': [], 'inputs': [], 'clobbers': ['memory'], 'memory': True})
             self.block.append(op)
             return None
+        if code == 'prefetcht0':
+            p = self.expr(e.args[0])
+            op = self.fn.new('asm', [p], tys=[], attrs={
+                'code': 'prefetcht0', 'volatile': True, 'outputs': [], 'inputs': ['m'], 'clobbers': [], 'memory': False})
+            self.block.append(op)
+            return None
         if code == 'rdtsc':
             op = self.fn.new('asm', [], tys=[I32, I32], attrs={
                 'code': 'rdtsc', 'volatile': True, 'outputs': ['=a', '=d'], 'inputs': [], 'clobbers': ['memory'], 'memory': True})

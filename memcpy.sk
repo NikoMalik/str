@@ -18,7 +18,7 @@ fn call_copy(fns: *const copy_fn, cuts: *const usize, d: *u8, s: *const u8, n: u
 @kernel(copy_no, 9..63)
 @returns(d)
 pub fn copy_no_rep(d: *u8, s: *const u8, n: usize) -> *void {
-    if n >= 8192 {
+    if n >= 2048 {
         let h = v16.load4(s)
         var skew: usize
 
@@ -50,42 +50,90 @@ pub fn copy_of_rep(d: *u8, s: *const u8, n: usize) -> *void {
 }
 
 @inline
-fn copy_fwd(comptime H: type, comptime nt: bool, d: *u8, s: *const u8, n: usize) -> *void {
-    let head = H.load(s)
-    let tail = pack4.load(s + n - pack4.BYTES)
-    let skew = H.BYTES - (usize(d) & (H.BYTES - 1))
-    var dp = d + skew
-    var sp = s + skew
-    let end = d + n - pack4.BYTES
+fn copy_fwd(comptime H: type, comptime nt: bool, comptime nt2: bool, d: *u8, s: *const u8, n: usize) -> *void {
+    comptime if nt {
+        let skew = H.BYTES - (usize(d) & (H.BYTES - 1))
+        var dp = d + skew
+        var sp = s + skew
+        let end = d + n - pack4.BYTES
+        store(d, H.load(s))
 
-    @unroll(1)
-    while dp < end {
-        comptime if nt {
-            stream(dp, pack4.load(sp))
-        } else {
-            storea(dp, pack4.load(sp))
+        comptime if nt2 && isa >= avx2 {
+            let page_step = 4096usize / pack4.BYTES
+
+            if ((usize(d) - usize(s)) & 0xe00) && n >= 16384 {
+                let end2 = end - 8192
+
+                @unroll(1)
+                while dp <= end2 {
+                    var j = page_step
+
+                    @unroll(1)
+                    do {
+                        prefetcht0(sp + 256)
+                        prefetcht0(sp + 320)
+                        prefetcht0(sp + 4352)
+                        prefetcht0(sp + 4416)
+
+                        comptime if isa.BYTES == 64 {
+                            prefetcht0(sp + 384)
+                            prefetcht0(sp + 448)
+                            prefetcht0(sp + 4480)
+                            prefetcht0(sp + 4544)
+                        }
+
+                        let p0 = pack4.load(sp)
+                        let p1 = pack4.load(sp + 4096)
+                        stream(dp, p0)
+                        stream(dp + 4096, p1)
+                        sp += pack4.BYTES
+                        dp += pack4.BYTES
+                        j -= 1
+                    } while j
+
+                    sp += 4096
+                    dp += 4096
+                }
+            }
         }
 
-        dp += pack4.BYTES
-        sp += pack4.BYTES
-    }
+        @unroll(1)
+        while dp < end {
+            stream(dp, pack4.load(sp))
+            dp += pack4.BYTES
+            sp += pack4.BYTES
+        }
 
-    comptime if nt {
         sfence()
-    }
+        store(end, pack4.load(s + n - pack4.BYTES))
+        return d
+    } else {
+        let head = H.load(s)
+        let tail = pack4.load(s + n - pack4.BYTES)
+        let skew = H.BYTES - (usize(d) & (H.BYTES - 1))
+        var dp = d + skew
+        var sp = s + skew
+        let end = d + n - pack4.BYTES
 
-    store(end, tail)
-    store(d, head)
-    return d
+        @unroll(1)
+        while dp < end {
+            storea(dp, pack4.load(sp))
+            dp += pack4.BYTES
+            sp += pack4.BYTES
+        }
+
+        store(end, tail)
+        store(d, head)
+        return d
+    }
 }
 
 @inline
 fn copy_backward(d: *u8, s: *const u8, n: usize) -> *void {
     let head = pack4.load(s)
     let tail = vec.load(s + n - vec.BYTES)
-    let end_al: *u8 = align_down(d + n - 1, vec.BYTES)
-    var dp = end_al
-    var sp = s + (end_al - d)
+    var dp: *u8 = align_down(d + n - 1, vec.BYTES)
+    var sp = s + (dp - d)
     let stop = d + pack4.BYTES
 
     @unroll(1)
@@ -145,7 +193,7 @@ fn copy_entry(dst: *void, src: *const void, n: usize, comptime is_move: bool) ->
         }
 
         if n <= 512 {
-            return copy_fwd(vec, false, d, s, n)
+            return copy_fwd(vec, false, false, d, s, n)
         }
     } else {
         if n <= 256 {
@@ -187,13 +235,13 @@ pub fn memmove(dst: *void, src: *const void, n: usize) -> *void {
 @kernel(copy_no, 9..63)
 @returns(d)
 pub fn copy_no_loop(d: *u8, s: *const u8, n: usize) -> *void {
-    return copy_fwd(vec, false, d, s, n)
+    return copy_fwd(vec, false, false, d, s, n)
 }
 
 @kernel(copy_of, 9..63)
 @returns(d)
 pub fn copy_of_loop(d: *u8, s: *const u8, n: usize) -> *void {
-    return copy_fwd(vec, false, d, s, n)
+    return copy_fwd(vec, false, false, d, s, n)
 }
 
 @kernel(copy_ob, 9..63)
@@ -205,5 +253,13 @@ pub fn copy_ob_loop(d: *u8, s: *const u8, n: usize) -> *void {
 @kernel(copy_no, 9..63)
 @returns(d)
 pub fn copy_no_nt(d: *u8, s: *const u8, n: usize) -> *void {
-    return copy_fwd(H64, true, d, s, n)
+    return copy_fwd(H64, true, false, d, s, n)
+}
+
+comptime if isa >= avx2 {
+    @kernel(copy_no, 9..63)
+    @returns(d)
+    pub fn copy_no_nt2(d: *u8, s: *const u8, n: usize) -> *void {
+        return copy_fwd(H64, true, true, d, s, n)
+    }
 }

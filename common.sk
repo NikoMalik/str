@@ -87,7 +87,7 @@ pub fn page_left(p: *const void) -> usize {
 
 @inline
 pub fn in_page(p: *const void, bytes: usize) -> bool {
-    return (usize(p) & PAGE_MASK) <= PAGE_SIZE - bytes
+    return (u32(usize(p)) & 4095u32) <= u32(PAGE_SIZE - bytes)
 }
 
 @inline
@@ -97,7 +97,7 @@ pub fn align_down(p: *const void, a: usize) -> *const u8 {
 
 @inline
 pub fn both_in_page(a: *const void, b: *const void, bytes: usize) -> bool {
-    return ((usize(a) | usize(b)) & PAGE_MASK) <= PAGE_SIZE - bytes
+    return ((u32(usize(a)) | u32(usize(b))) & 4095u32) <= u32(PAGE_SIZE - bytes)
 }
 
 @inline
@@ -153,8 +153,10 @@ pub fn copy_cstr_mask(d: *u8, s: *const u8, v: v16, m: u32, comptime wide: bool)
     } else {
         likely if m & 0xffu32 {
             if m & 7u32 {
-                d[0] = u8(v.low32())
-                d[len >> 1] = s[len >> 1]
+                if len {
+                    store(d, u16(v.low32()))
+                }
+
                 d[len] = 0
             } else {
                 let t = u32.load(s + len - 3)

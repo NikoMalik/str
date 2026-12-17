@@ -78,6 +78,7 @@ def build_index():
             add(Candidate(m, 1, 0xba, '', '*', ['Ev', 'Ib'], '', group=reg))
     add(Candidate('xgetbv', 1, 0x01d0, '', '*', [], 'nosuffix'))
     add(Candidate('sfence', 1, 0xaef8, '', '*', [], 'nosuffix'))
+    add(Candidate('prefetcht0', 1, 0x18, '', '*', ['M'], 'acc=A nosuffix', group=1))
     add(Candidate('mfence', 1, 0xaef0, '', '*', [], 'nosuffix'))
     add(Candidate('lfence', 1, 0xaee8, '', '*', [], 'nosuffix'))
     add(Candidate('endbr64', 1, 0x1efa, 'f3', '*', [], 'nosuffix'))

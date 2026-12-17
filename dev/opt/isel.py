@@ -303,6 +303,7 @@ class ISel:
                     ok = (u.kind == 'load' and u.args[0] is op.result or u.kind == 'store' and u.args[0] is op.result
                           or u.kind == 'vop' and u.attrs.get('memory') and self.vop_address_index(u) is not None
                           and u.args[self.vop_address_index(u)] is op.result
+                          or u.kind == 'asm' and u.attrs.get('code') == 'prefetcht0' and u.args[0] is op.result
                           or u in addr_only and u.kind != 'p2i'
                           or u.kind == 'phi' and op.kind == 'ptradd'
                           or u.kind == 'call' and op.kind == 'ptradd' and u.block is op.block and len(op.result.uses) == 1 and u.args[0] is not op.result)
@@ -1687,6 +1688,9 @@ class ISel:
             n_inout = sum('+' in c for c in outputs)
             for r, (c, a) in zip(op.results, zip(outputs, op.args[:n_inout])):
                 self.vregs[r] = self.vreg(a)
+            return
+        if code == 'prefetcht0':
+            self.emit('prefetcht0', self.mem_operand(op.args[0], 1), acc='r')
             return
         fixed = {'a': 'rax', 'b': 'rbx', 'c': 'rcx', 'd': 'rdx', 'D': 'rdi', 'S': 'rsi'}
         inout = [c for c in outputs if '+' in c]

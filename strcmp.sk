@@ -68,6 +68,14 @@ comptime if isa <= avx2 {
     }
 }
 
+comptime if isa == avx2 {
+    @inline
+    fn stop_v16(a: *const u8, b: *const u8) -> u32 {
+        let x = v16.load(a)
+        return x.eq(0).andnot(x.eq(v16.load(b))).movemask() ^ 0xffffu32
+    }
+}
+
 comptime if isa >= avx2 {
     @inline
     fn stop_vec(comptime V: type, a: *const u8, b: *const u8) -> mask<V.BYTES> {
@@ -124,10 +132,24 @@ comptime if isa < avx2 {
 
         loop {
             likely if both_in_page(a, b, 32) {
-                let m0 = stop_vec(v32, a, b)
+                comptime if isa == avx2 {
+                    let m0 = stop_v16(a, b)
 
-                likely if m0.any() {
-                    return byte_diff(a, b, m0.first())
+                    likely if m0 {
+                        return byte_diff(a, b, usize(ctz(m0)))
+                    }
+
+                    let m1 = stop_v16(a + 16, b + 16)
+
+                    likely if m1 {
+                        return byte_diff(a, b, 16 + usize(ctz(m1)))
+                    }
+                } else {
+                    let m0 = stop_vec(v32, a, b)
+
+                    likely if m0.any() {
+                        return byte_diff(a, b, m0.first())
+                    }
                 }
 
                 if both_in_page(a, b, 32 + 3 * isa.BYTES) {

@@ -753,7 +753,7 @@ class Machine:
         nxt = j['offset'] + j['len']
         if j.get('op_mask') not in (None, 'none') and mn not in MASK_BYTES:
             raise Unsupported('%s with a mask at %#x' % (mn, st.rip))
-        if mn.startswith('nop') or mn in ('endbr64', 'sfence'):
+        if mn.startswith('nop') or mn in ('endbr64', 'sfence', 'prefetch'):
             st.rip = nxt
             return [(st, S.TRUE)]
         if mn == 'ret':
@@ -1094,6 +1094,52 @@ class Machine:
 
     def i_kortestw(self, st, j, ops):
         self._kortest(st, j, ops, 16)
+
+    def _kbin(self, st, ops, fn, width):
+        d, a, b = ops
+        v = fn(S.extract(read_reg(st, a['reg']), width - 1, 0), S.extract(read_reg(st, b['reg']), width - 1, 0))
+        write_reg(st, d['reg'], S.zext(v, 64))
+
+    def i_korq(self, st, j, ops):
+        self._kbin(st, ops, S.bor, 64)
+
+    def i_kord(self, st, j, ops):
+        self._kbin(st, ops, S.bor, 32)
+
+    def i_korw(self, st, j, ops):
+        self._kbin(st, ops, S.bor, 16)
+
+    def i_kandq(self, st, j, ops):
+        self._kbin(st, ops, S.band, 64)
+
+    def i_kandd(self, st, j, ops):
+        self._kbin(st, ops, S.band, 32)
+
+    def i_kandw(self, st, j, ops):
+        self._kbin(st, ops, S.band, 16)
+
+    def i_kxorq(self, st, j, ops):
+        self._kbin(st, ops, S.bxor, 64)
+
+    def i_kxord(self, st, j, ops):
+        self._kbin(st, ops, S.bxor, 32)
+
+    def i_kxorw(self, st, j, ops):
+        self._kbin(st, ops, S.bxor, 16)
+
+    def _knot(self, st, ops, width):
+        d, s = ops
+        v = S.bnot(S.extract(read_reg(st, s['reg']), width - 1, 0))
+        write_reg(st, d['reg'], S.zext(v, 64))
+
+    def i_knotq(self, st, j, ops):
+        self._knot(st, ops, 64)
+
+    def i_knotd(self, st, j, ops):
+        self._knot(st, ops, 32)
+
+    def i_knotw(self, st, j, ops):
+        self._knot(st, ops, 16)
 
     def _width(self, ops):
         for o in ops:

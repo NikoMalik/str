@@ -1,5 +1,5 @@
 from . import mir
-from .mir import Reg, Mem, Imm, Ins, Sym, VEC
+from .mir import Reg, Mem, Imm, Ins, Sym, Label, VEC
 
 RED_ZONE = 128
 
@@ -129,25 +129,71 @@ def always_cleans_ymm(mf):
 def vzeroupper(mf, clean_tails=()):
     if mf.isa not in ('avx2', 'evex', 'evex512'):
         return
-    dirty_out = {b: False for b in mf.blocks}
-    dirty_in = {b: False for b in mf.blocks}
-    preds = {b: [] for b in mf.blocks}
-    for b in mf.blocks:
-        for s in b.succs:
-            preds[s].append(b)
-    changed = True
-    while changed:
-        changed = False
+
+    def compute_dirty():
+        dirty_out = {b: False for b in mf.blocks}
+        dirty_in = {b: False for b in mf.blocks}
+        preds = {b: [] for b in mf.blocks}
         for b in mf.blocks:
-            d = any(dirty_out[p] for p in preds[b])
-            for i in b.ins:
-                if i.kind in ('call', 'ret', 'tail'):
-                    d = False
-                elif dirties(i):
-                    d = True
-            if d != dirty_out[b] or any(dirty_out[p] for p in preds[b]) != dirty_in[b]:
-                dirty_out[b], dirty_in[b] = d, any(dirty_out[p] for p in preds[b])
-                changed = True
+            for s in b.succs:
+                preds[s].append(b)
+        changed = True
+        while changed:
+            changed = False
+            for b in mf.blocks:
+                din = any(dirty_out[p] for p in preds[b])
+                d = din
+                for i in b.ins:
+                    if i.kind in ('call', 'ret', 'tail'):
+                        d = False
+                    elif dirties(i):
+                        d = True
+                if d != dirty_out[b] or din != dirty_in[b]:
+                    dirty_out[b], dirty_in[b] = d, din
+                    changed = True
+        return dirty_in, dirty_out, preds
+
+    dirty_in, dirty_out, preds = compute_dirty()
+    # Keep clean XMM fast paths free of vzeroupper when a dirty YMM path merges into the same tiny store-free exit block.
+    def is_tiny_exit(b):
+        if b is mf.entry or b.loop_depth or not b.ins or len(b.ins) > 5:
+            return False
+        if any(dirties(i) or i.kind == 'call' for i in b.ins):
+            return False
+        if any(isinstance(o, Mem) and 'w' in a for i in b.ins for o, a in zip(i.ops, i.acc)):
+            return False
+        return b.ins[-1].kind in ('ret', 'tail')
+
+    for _ in range(1):
+        split_any = False
+        for b in list(mf.blocks):
+            if not is_tiny_exit(b):
+                continue
+            ps = preds[b]
+            if not (any(dirty_out[p] for p in ps) and any(not dirty_out[p] for p in ps)):
+                continue
+            clone = mir.MBlock(b.name + '_vzu')
+            clone.ins = [
+                Ins(i.op, [Label(o.block) if isinstance(o, Label) else o for o in i.ops], list(i.acc), cc=i.cc,
+                    imp_def=i.imp_def, imp_use=i.imp_use, mask=i.mask, zero=i.zero, kind=i.kind, rep=i.rep, call_key=i.call_key)
+                for i in b.ins
+            ]
+            clone.succs = list(b.succs)
+            clone.loop_depth = b.loop_depth
+            clone.freq = min(b.freq, sum(p.freq for p in ps if dirty_out[p]))
+            mf.blocks.append(clone)
+            for p in ps:
+                if not dirty_out[p]:
+                    continue
+                p.succs = [clone if s is b else s for s in p.succs]
+                for i in p.ins:
+                    for o in i.ops:
+                        if isinstance(o, Label) and o.block is b:
+                            o.block = clone
+            split_any = True
+        if not split_any:
+            break
+        dirty_in, dirty_out, preds = compute_dirty()
     for b in mf.blocks:
         d = dirty_in[b]
         out = []

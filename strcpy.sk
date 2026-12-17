@@ -25,16 +25,6 @@ comptime if isa.EVEX {
             mstore(d + n - T.BYTES, k, T.mload(s + n - T.BYTES, k))
         }
     }
-
-    @inline
-    fn mstore_prefix(comptime T: type, d: *u8, s: *const u8, v: T, n: usize) {
-        likely if in_page(d, T.BYTES) {
-            mstore(d, low_mask(T, n), v)
-        } else {
-            let k = ~low_mask(T, T.BYTES - n)
-            mstore(d + n - T.BYTES, k, T.mload(s + n - T.BYTES, k))
-        }
-    }
 }
 
 comptime if isa < avx2 {
@@ -410,7 +400,12 @@ comptime if isa < avx2 {
             var m = v == 0
 
             likely if m.any() {
-                store_cstr_head(d, s, v, m)
+                comptime if isa == evex {
+                    copy_cstr_mask(d, s, v.lo128(), u32(m.bits()), true)
+                } else {
+                    store_cstr_head(d, s, v, m)
+                }
+
                 return dst
             }
 
@@ -441,7 +436,7 @@ comptime if isa < avx2 {
                 let m = u32(v.zero_mask())
 
                 if m {
-                    mstore_prefix(v16, d, s, v, usize(ctz(m)) + 1)
+                    copy_cstr_mask(d, s, v, m, false)
                     return dst
                 }
             }

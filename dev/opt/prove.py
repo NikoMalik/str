@@ -1807,7 +1807,7 @@ class SymExec:
             code = op.attrs.get('code', '')
             if code == '' and op.args:
                 return get_v(op.args[0])
-            if code in ('sfence', 'mfence', 'lfence'):
+            if code in ('sfence', 'mfence', 'lfence', 'prefetcht0'):
                 return None
             raise NotImplementedError('inline asm in prover: ' + repr(code))
         if k == 'call':

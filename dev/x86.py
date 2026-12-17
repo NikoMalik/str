@@ -335,7 +335,7 @@ VEX_GROUPS = {
 }
 for op, m in {0x41: 'kand', 0x42: 'kandn', 0x45: 'kor', 0x46: 'kxnor', 0x47: 'kxor', 0x4a: 'kadd'}.items():
     for pfx, w, sfx in (('', 0, 'w'), ('', 1, 'q'), ('66', 0, 'b'), ('66', 1, 'd')):
-        v(1, op, pfx, w, m + sfx, ['Kr', 'Kv', 'Km'], 'acc=W,R,R nosuffix', evex='no')
+        v(1, op, pfx, w, m + sfx, ['Kr', 'Kv', 'Km'], 'acc=W,R,R nosuffix vlen=1', evex='no')
 for pfx, w, m in (('66', 0, 'kunpckbw'), ('', 0, 'kunpckwd'), ('', 1, 'kunpckdq')):
     v(1, 0x4b, pfx, w, m, ['Kr', 'Kv', 'Km'], 'acc=W,R,R nosuffix vlen=1', evex='no')
 for op, m in {0x44: 'knot', 0x98: 'kortest', 0x99: 'ktest'}.items():
@@ -922,7 +922,7 @@ def finish(c, mnemonic, specs, attrs, ops):
 
 
 NOSUFFIX = {'cbtw', 'cwtl', 'cltq', 'cwtd', 'cltd', 'cqto', 'cpuid', 'xgetbv', 'rdtsc', 'sfence', 'mfence', 'lfence', 'ret', 'leave', 'int3', 'ud2', 'hlt', 'syscall',
-            'endbr64', 'endbr32', 'movslq', 'prefetch', 'nop', 'pause', 'vzeroupper',
+            'endbr64', 'endbr32', 'movslq', 'prefetch', 'prefetcht0', 'nop', 'pause', 'vzeroupper',
             'movsb', 'movsw', 'movsl', 'movsq', 'stosb', 'stosw', 'stosl', 'stosq'}
 
 

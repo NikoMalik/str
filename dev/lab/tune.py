@@ -290,13 +290,17 @@ def main():
                 variants[full] = choices
                 lookup[h][slot] = {full + '__v__' + v['name']: normalize(v) for v in choices}
         runs = run_variants(tag, hosts, slots, variants, proposed, args)
-        results = {h: choose_winners(runs[h], lookup[h], min_gain_ppm=args.min_gain_ppm) for h in hosts}
+        by_cfg = {}
+        for h in hosts:
+            by_cfg.setdefault(hosts[h], []).append(h)
         print(f'\n=== Stage {i} ({stage}) ===')
         decisions = {}
-        for h in hosts:
-            print(f'Host {h} ({hosts[h]}):')
-            for slot, full, key, jcc in entries[h]:
-                chosen = results[h].get(slot, {}).get('chosen')
+        for cname, chosts in by_cfg.items():
+            pooled_runs = [r for h in chosts for r in runs[h]]
+            res = choose_winners(pooled_runs, lookup[chosts[0]], min_gain_ppm=args.min_gain_ppm)
+            print(f'Bundle {cname} ({",".join(chosts)}):')
+            for slot, full, key, jcc in entries[chosts[0]]:
+                chosen = res.get(slot, {}).get('chosen')
                 if chosen:
                     name, med, ds, prof = chosen
                     print(f'  {slot:10s} -> {name.split("__v__")[-1]:10s} med={med/1e4:+6.2f}% runs={ds} ppm')

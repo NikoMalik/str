@@ -17,6 +17,213 @@ from .profile import Profiles, load_profiles, normalize as normalize_profile
 from .simplify import dead_code
 
 UNITS = [('sse2', 'sse2'), ('sse42', 'sse42'), ('avx2', 'avx2'), ('evex', 'evex'), ('evex512', 'evex512'), ('dispatch', 'sse2'), ('derived', 'sse2')]
+ISA_UNITS = ('sse2', 'sse42', 'avx2', 'evex', 'evex512')
+ISA_RANK = {'sse2': 0, 'sse42': 1, 'avx2': 2, 'evex': 3, 'evex512': 4, 'dispatch': 0, 'derived': 0}
+
+
+def unit_source(source, unit):
+    p = Path(source) / (unit + '.sk')
+    return p if p.is_file() else Path(source)
+
+
+def unmangle_isa(name, unit):
+    """Strip an ISA mangling suffix from a function name for cross-ISA ICF matching."""
+    if name.endswith('_' + unit + '_flags'):
+        return name[:-len('_' + unit + '_flags')] + '_flags'
+    if name.endswith('_' + unit):
+        return name[:-len('_' + unit)]
+    return name
+
+
+def _icf_dedup(items, modules, group_isolated=False):
+    """Fixed-point Identical Code Folding on (entry_offset, code, normalized_relocs).
+
+    items: list of (key, unit, isa, group, jcc, mf, code, relocs), where key = (unit, fn_name).
+    Returns canon: dict[key -> canonical_key], preferring weakest ISA, then non-JCC, then shortest name.
+    """
+    by_name = {}
+    for key, *_ in items:
+        by_name.setdefault(key[1], []).append(key)
+
+    pre = {}
+    for key, unit, isa, group, jcc, mf, code, relocs in items:
+        const_by_label = {label: val for val, label in mf.constants.items()}
+        m = modules[unit]
+        str_by_label = {label: data for data, label in m.strings.items()}
+        norm = []
+        for off, rtype, sym, addend in relocs:
+            if sym in const_by_label:
+                norm.append((off, rtype, ('const', const_by_label[sym]), addend))
+            elif sym in str_by_label:
+                norm.append((off, rtype, ('str', str_by_label[sym]), addend))
+            else:
+                norm.append((off, rtype, ('sym', sym), addend))
+        pre[key] = (unit, group, jcc, mf.entry_offset, code, norm)
+
+    canon = {key: key for key, *_ in items}
+
+    def resolve_target(unit, sym):
+        if (unit, sym) in canon:
+            return (unit, sym)
+        cands = by_name.get(sym)
+        if cands and len(cands) == 1:
+            return cands[0]
+        return None
+
+    while True:
+        groups = {}
+        for key, *_ in items:
+            unit, group, jcc, eoff, code, norm = pre[key]
+            rkey = []
+            for off, rtype, tag, addend in norm:
+                if tag[0] == 'sym':
+                    tgt = resolve_target(unit, tag[1])
+                    if tgt == key:
+                        rkey.append((off, rtype, ('self',), addend))
+                    elif tgt is not None:
+                        rkey.append((off, rtype, ('fn', canon[tgt]), addend))
+                    else:
+                        rkey.append((off, rtype, ('ext', tag[1]), addend))
+                else:
+                    rkey.append((off, rtype, tag, addend))
+            sig = (group if (group_isolated and group is not None) else None, eoff, code, tuple(rkey))
+            groups.setdefault(sig, []).append(key)
+
+        changed = False
+        for members in groups.values():
+            if len(members) <= 1:
+                continue
+            rep = min(members, key=lambda k: (
+                ISA_RANK.get(k[0], 9),
+                int(pre[k][2]),
+                int('.' in k[1]),
+                int(bool(modules[k[0]].functions.get(k[1]) and modules[k[0]].functions[k[1]].attrs.get('static'))),
+                len(k[1]),
+                k[1],
+            ))
+            for k in members:
+                if canon[k] != rep:
+                    canon[k] = rep
+                    changed = True
+        if not changed:
+            break
+    return canon
+
+
+def _rename_module_fn(m, old_name, new_name):
+    fn = m.functions.pop(old_name)
+    fn.name = new_name
+    m.functions[new_name] = fn
+    for f in m.functions.values():
+        new_consts = {}
+        for ckey, v in f.consts.items():
+            if len(ckey) >= 2 and ckey[1] == 'sym' and v.op.attrs.get('name') == old_name:
+                v.op.attrs['name'] = new_name
+                ckey = (ckey[0], 'sym', new_name)
+            new_consts[ckey] = v
+        f.consts = new_consts
+    for d in m.ast.definitions:
+        if d.name == old_name:
+            d.name = new_name
+    for d in m.ast.declarations:
+        if d.name == old_name:
+            d.name = new_name
+
+
+def dedup_isa_modules(source, defines=None, includes=None, existing=None):
+    """Compile the 5 ISA units, run fixed-point ICF dedup across ISAs, drop redundant
+    higher-ISA clones of the same base function, and unmangle 5-ISA-universal functions
+    (e.g. copy_of_rep, fill_rep).
+    """
+    source = Path(source)
+    modules = {}
+    for unit in ISA_UNITS:
+        if existing and unit in existing:
+            modules[unit] = existing[unit]
+        else:
+            m = Module(unit_source(source, unit), unit, defines, includes=includes, unit=unit)
+            optimize(m)
+            modules[unit] = m
+
+    # Compile emitted functions once to obtain exact machine code + relocs for ICF.
+    prepared = []
+    for unit in ISA_UNITS:
+        m = modules[unit]
+        for fn in m.emitted():
+            mf = prepare_function(fn, unit)
+            prepared.append((unit, fn, mf))
+    clean_tails = {fn.name for _, fn, mf in prepared if always_cleans_ymm(mf)}
+    items = []
+    for unit, fn, mf in prepared:
+        mf, code, relocs = finish_function(mf, jcc_align=False, clean_tails=clean_tails)
+        items.append(((unit, fn.name), unit, unit, None, False, mf, code, relocs))
+
+    canon = _icf_dedup(items, modules, group_isolated=False)
+
+    # Track exported (non-static) base names across the 5 ISA units.
+    base_to_units = {}
+    for unit in ISA_UNITS:
+        for fn in list(modules[unit].functions.values()):
+            if fn.attrs.get('static') or fn.attrs.get('spec'):
+                continue
+            base = unmangle_isa(fn.name, unit)
+            base_to_units.setdefault(base, []).append((unit, fn.name))
+
+    dropped = {}
+    for base, entries in base_to_units.items():
+        by_rep = {}
+        for key in entries:
+            by_rep.setdefault(canon.get(key, key), []).append(key)
+        for members in by_rep.values():
+            if len(members) <= 1:
+                continue
+            keep = min(members, key=lambda k: (ISA_RANK.get(k[0], 9), len(k[1]), k[1]))
+            for unit, fname in members:
+                if (unit, fname) != keep:
+                    dropped[(unit, fname)] = keep
+                    modules[unit].functions.pop(fname, None)
+                    modules[unit].ast.definitions = [d for d in modules[unit].ast.definitions if d.name != fname]
+
+    # If a base function existed in all 5 ISA units and all 5 folded to the single sse2 copy,
+    # unmangle it back to its clean universal name (e.g. copy_of_rep, fill_rep).
+    universal = {}
+    for base, entries in base_to_units.items():
+        if len(entries) == len(ISA_UNITS):
+            reps = {canon.get(e, e) for e in entries}
+            if len(reps) == 1:
+                sse2_name = next((fname for u, fname in entries if u == 'sse2'), None)
+                if sse2_name and sse2_name != base and sse2_name in modules['sse2'].functions and base not in modules['sse2'].functions:
+                    _rename_module_fn(modules['sse2'], sse2_name, base)
+                    universal[sse2_name] = base
+
+    return modules, {'dropped': dropped, 'universal': universal}
+
+
+_DISCOVER_CACHE = {}
+
+
+def discover_isa_exports(source, defines=None, includes=None):
+    """Cached read-only summary of post-ICF exported functions per ISA unit for rules.py."""
+    source = Path(source).resolve()
+    sk_fp = tuple((p.name, p.stat().st_mtime_ns, p.stat().st_size) for p in sorted(source.glob('*.sk')))
+    key = (str(source), tuple(sorted((defines or {}).items())), tuple(str(x) for x in (includes or ())), sk_fp)
+    cached = _DISCOVER_CACHE.get(key)
+    if cached is not None:
+        return cached
+    isa_modules, info = dedup_isa_modules(source, defines=defines, includes=includes)
+    out = {}
+    for unit in ISA_UNITS:
+        m = isa_modules[unit]
+        entries = []
+        for d in m.ast.definitions:
+            if d.body is None or 'static' in d.storage or 'extern' in d.storage or d.attrs.get('spec'):
+                continue
+            if d.name not in m.functions:
+                continue
+            entries.append((d.name, dict(d.attrs)))
+        out[unit] = tuple(entries)
+    _DISCOVER_CACHE[key] = (out, info)
+    return out, info
 JCC = '_jcc'
 PUBLIC = ('memcpy', 'memmove', 'memset', 'memcmp', 'strlen', 'strcpy', 'strcat', 'strcmp', 'strspn', 'strcspn', 'memchr', 'strnlen')
 HOT = ('memcpy', 'strlen', 'strcmp', 'memset', 'memcmp', 'strcpy', 'strcspn', 'memmove', 'memchr', 'strspn', 'strcat', 'strnlen')
@@ -450,11 +657,12 @@ def build_library(source, archive, out, defines, phases, abi, variants=None, inc
         profiles = phases
     else:
         profiles = Profiles(phases)
-    modules = {}
+    modules, isa_icf = dedup_isa_modules(source, defines=defines, includes=includes)
     for unit, isa in units:
-        m = Module(source / (unit + '.sk'), isa, defines, includes=includes)
-        optimize(m)
-        modules[unit] = m
+        if unit not in modules:
+            m = Module(unit_source(source, unit), isa, defines, includes=includes, unit=unit)
+            optimize(m)
+            modules[unit] = m
     owner = {}
     for unit, m in modules.items():
         for name in m.functions:
@@ -568,10 +776,14 @@ def build_library(source, archive, out, defines, phases, abi, variants=None, inc
         report.append('%s: %d functions' % (unit, sum(1 for f in functions if f[0] == unit)))
     data_names = {x.name for m in modules.values() for x in m.data.symbols if x.type == 'STT_OBJECT'}
     table_slots, slot_targets = collect_slot_targets(modules['dispatch'], configs, table_fields, data_names=data_names)
-    data, exported, groups, lint = build_object(
+    data, exported, groups, lint, icf_report = build_object(
         modules, functions, api_names(modules), abi, variants=variants,
         table_slots=table_slots, slot_targets=slot_targets,
     )
+    if isa_icf['dropped']:
+        report.append('isa-icf: pruned %d redundant higher-ISA duplicates (%d universal)' % (
+            len(isa_icf['dropped']), len(isa_icf['universal'])))
+    report.append(icf_report)
     for g, (start, size, pages) in groups.items():
         report.append('%s: %d bytes at %#x, %d pages' % (g, size, start, pages))
     report.append(lint)
@@ -601,7 +813,7 @@ def api_names(modules):
 LOW_YMM_ZMM = re.compile(r'%[yz]mm(?:[0-9]|1[0-5])(?![0-9])')
 
 
-def verify_codegen(compiled_placed, table_slots=None, slot_targets=None):
+def verify_codegen(compiled_placed, table_slots=None, slot_targets=None, icf_aliases=None):
     """Hard compile-time machine-code safety lints on every emitted function:
       1. Zero %zmm instructions outside evex512.
       2. Zero vzeroupper in sse2/sse42/evex/evex512; zero low-bank %ymm0..15/%zmm0..15 in evex/evex512.
@@ -614,11 +826,17 @@ def verify_codegen(compiled_placed, table_slots=None, slot_targets=None):
     caller_saved = frozenset(mir.abi.caller_saved)
     table_slots = table_slots or {}
     slot_targets = slot_targets or {}
+    icf_aliases = icf_aliases or {}
     items = [entry if len(entry) == 8 else (*entry, None, ()) for entry in compiled_placed]
     fn_nodes = {(unit, fn.name) for unit, _, fn, *_ in items}
     by_name = {}
     for unit, _, fn, *_ in items:
         by_name.setdefault(fn.name, []).append((unit, fn.name))
+    for orig, rep in icf_aliases.items():
+        if rep in fn_nodes and orig != rep:
+            lst = by_name.setdefault(orig[1], [])
+            if rep not in lst:
+                lst.append(rep)
 
     def resolve_key(unit, key):
         if key is None:
@@ -626,6 +844,8 @@ def verify_codegen(compiled_placed, table_slots=None, slot_targets=None):
         if key.startswith('str_table.'):
             f = key[10:]
             return ('table', f) if f in slot_targets else None
+        if (unit, key) in icf_aliases and icf_aliases[(unit, key)] in fn_nodes:
+            return icf_aliases[(unit, key)]
         if (unit, key) in fn_nodes:
             return (unit, key)
         cands = by_name.get(key, ())
@@ -921,13 +1141,27 @@ def build_object(modules, functions, api, abi='sysv', variants=None, table_slots
                 seen.add(key)
                 extra.append((unit, isa, vfn, None, jcc, vmf, vcode, vrelocs))
         compiled.extend(extra)
+    icf_items = [((unit, fn.name), unit, isa, group, jcc, mf, code, relocs)
+                 for unit, isa, fn, group, jcc, mf, code, relocs in compiled]
+    icf_canon = _icf_dedup(icf_items, modules, group_isolated=True)
+    rep_jcc = {}
+    for unit, _, fn, _, jcc, *_ in compiled:
+        rep = icf_canon[(unit, fn.name)]
+        rep_jcc[rep] = rep_jcc.get(rep, False) or bool(jcc)
     sizes = {}
-    for _, _, _, group, _, _, code, _ in compiled:
-        if group is not None:
+    for unit, _, fn, group, _, _, code, _ in compiled:
+        if group is not None and icf_canon[(unit, fn.name)] == (unit, fn.name):
             sizes[group] = sizes.get(group, 0) + (len(code) + 63) // 64 * 64
     groups, current = {}, None
     compiled_placed = []
+    emitted_size = {}
+    icf_folded, icf_saved = 0, 0
     for unit, isa, fn, group, jcc, mf, code, relocs in compiled:
+        key = (unit, fn.name)
+        if icf_canon[key] != key:
+            icf_folded += 1
+            icf_saved += len(code)
+            continue
         start = -len(text) % 64 + len(text)
         if group is not None and group != current:
             pages = lambda at: (at + sizes[group] - 1) // 4096 - at // 4096 + 1
@@ -941,15 +1175,29 @@ def build_object(modules, functions, api, abi='sysv', variants=None, table_slots
             g[1] = len(text) - g[0]
             g[2] = (len(text) - 1) // 4096 - g[0] // 4096 + 1
         entry = start + mf.entry_offset
-        compiled_placed.append((unit, isa, fn, jcc, start, code, mf, relocs))
-        if (unit, fn.name) in placed:
+        size = len(code) - mf.entry_offset
+        emitted_size[key] = size
+        compiled_placed.append((unit, isa, fn, rep_jcc.get(key, jcc), start, code, mf, relocs))
+        if key in placed:
             raise ValueError('%s: %s twice' % (unit, fn.name))
-        placed[(unit, fn.name)] = entry
+        placed[key] = entry
         by_name.setdefault(fn.name, []).append((unit, entry))
-        code_symbols.append((unit, fn, entry, len(code) - mf.entry_offset))
-        regions.append((entry, len(code) - mf.entry_offset, [(at - mf.entry_offset, below) for at, below in mf.stack]))
+        code_symbols.append((unit, fn, entry, size))
+        regions.append((entry, size, [(at - mf.entry_offset, below) for at, below in mf.stack]))
         for offset, rtype, symbol, addend in relocs:
             sites.append((start + offset, rtype, symbol, addend, unit, mf))
+    for unit, isa, fn, group, jcc, mf, code, relocs in compiled:
+        key = (unit, fn.name)
+        rep = icf_canon[key]
+        if rep == key:
+            continue
+        entry = placed[rep]
+        size = emitted_size[rep]
+        if key in placed:
+            raise ValueError('%s: %s twice' % (unit, fn.name))
+        placed[key] = entry
+        by_name.setdefault(fn.name, []).append((unit, entry))
+        code_symbols.append((unit, fn, entry, size))
     relocs = []
     for at, rtype, symbol, addend, unit, mf in sites:
         if symbol in mf.constants.values():
@@ -1005,8 +1253,9 @@ def build_object(modules, functions, api, abi='sysv', variants=None, table_slots
                    + [x for x in func_symbols if x.bind == 'STB_LOCAL'] + data_globals + [x for x in func_symbols if x.bind != 'STB_LOCAL'])
     if abi == 'wasm2o':
         for_wasm2o(obj, regions)
-    lint = verify_codegen(compiled_placed, table_slots=table_slots, slot_targets=slot_targets)
-    return (*write_object(obj), {g: tuple(v) for g, v in groups.items()}, lint)
+    lint = verify_codegen(compiled_placed, table_slots=table_slots, slot_targets=slot_targets, icf_aliases=icf_canon)
+    icf_report = 'icf: folded %d duplicate functions, saved %d bytes of .text' % (icf_folded, icf_saved)
+    return (*write_object(obj), {g: tuple(v) for g, v in groups.items()}, lint, icf_report)
 
 
 def for_wasm2o(obj, regions):

@@ -27,7 +27,7 @@ import time
 sys.setrecursionlimit(max(sys.getrecursionlimit(), 32768))
 
 from .ir import Dominators, I1, I8, I16, I32, I64, PTR, VOID, find_loops, int_ty
-from .library import UNITS, copy_function
+from .library import ISA_UNITS, UNITS, copy_function, dedup_isa_modules, unit_source
 from .module import Module
 from .pipeline import optimize
 from .ssa import mem2reg, sroa
@@ -2557,7 +2557,7 @@ def prove_library(source, includes=None, defines=None, solver_kind='auto', emit_
     opt_modules = {}
     specs = {}
     for unit, isa in UNITS:
-        m = Module(root / (unit + '.sk'), isa, defines, includes=includes)
+        m = Module(unit_source(root, unit), isa, defines, includes=includes, unit=unit)
         um = type('UnoptMod', (), {'functions': {}})()
         for fn in m.functions.values():
             snap = copy_function(fn, fn.name, {})
@@ -2571,6 +2571,7 @@ def prove_library(source, includes=None, defines=None, solver_kind='auto', emit_
         for fn in m.functions.values():
             if fn.attrs.get('spec'):
                 specs.setdefault(fn.attrs['spec'], fn)
+    dedup_isa_modules(root, defines=defines, includes=includes, existing=opt_modules)
 
     table_fields = opt_modules['dispatch'].ast.records['str_table'].fields
     solver = make_solver(root, kind=solver_kind)

@@ -44,6 +44,7 @@ sys.path.insert(0, str(ROOT / 'dev'))
 sys.path.insert(0, str(ROOT / 'dev/lab'))
 import objective  # noqa: E402
 from opt.lang import parse_file  # noqa: E402
+from opt.library import discover_isa_exports  # noqa: E402
 from opt.pp import preprocess_text  # noqa: E402
 
 UNITS = {
@@ -138,7 +139,7 @@ def kernel_mode(fam, name):
     """Extract orthogonal algorithm mode from a size-class kernel name."""
     if fam in ('cmp', 'chr'):
         return 'w512' if name.endswith('_evex512') else 'w256'
-    if name.endswith('_rep'):
+    if '_rep' in name:
         return 'rep'
     if '_nt_' in name:
         return 'nt'
@@ -146,12 +147,12 @@ def kernel_mode(fam, name):
 
 
 def isa_of_kernel(name):
-    if '_rep' in name:
-        return 'rep'
     base = name[:-6] if name.endswith('_flags') else name
     for u in reversed(UNIT_ORDER):
         if base.endswith('_' + u):
             return u
+    if '_rep' in name:
+        return 'rep'
     return 'sse2'
 
 
@@ -193,14 +194,11 @@ class Sources:
         seen_kernels = set()
         seen_cands = set()
 
+        exports, _ = discover_isa_exports(self.root, defines={'STR_TEST': '1'})
         for unit in UNITS:
-            u_ast = parse_file(self.root / (unit + '.sk'), defines={'STR_TEST': '1'}, isa=unit)
-            for d in u_ast.definitions:
-                if d.body is None or 'static' in d.storage or 'extern' in d.storage or d.attrs.get('spec'):
-                    continue
-                name = d.name
-                if 'kernel' in d.attrs:
-                    fam, lo, hi = d.attrs['kernel']
+            for name, attrs in exports[unit]:
+                if 'kernel' in attrs:
+                    fam, lo, hi = attrs['kernel']
                     assert fam in FAMILIES, 'unknown kernel family %s for %s' % (fam, name)
                     if (fam, name) not in seen_kernels:
                         seen_kernels.add((fam, name))
@@ -730,8 +728,8 @@ def resolve_mode_isa_map(fam, gcands, cand_needs, hosts, wls, train_machines, ge
     ]
 
     for mode, mcands in by_mode.items():
-        if mode == 'rep':
-            # Pure ERMS kernel, 100% ISA-independent.
+        if mode == 'rep' and len(mcands) == 1:
+            # Universal ERMS kernel (ICF-deduped across all ISAs).
             kname = mcands[0]
             mode_trees[mode] = Node(choice=kname, known_isa=frozenset({'ERMS'}), stats='mode=%s' % mode)
             for tname, _ in tiers_info:
@@ -753,12 +751,14 @@ def resolve_mode_isa_map(fam, gcands, cand_needs, hosts, wls, train_machines, ge
             mode_trees[mode] = _tree_from_tier_map(tier_choice, mode, cand_needs, gcands)
             continue
 
-        # loop / nt modes: pick canonical ISA per tier; on evex/evex512 tiers allow data-backed
+        # loop / rep / nt modes: pick canonical ISA per tier; on evex/evex512 tiers allow data-backed
         # choice ONLY within the EVEX domain (evex vs evex512), zero vzeroupper leakage.
+        extra_bits = frozenset({'ERMS'}) if mode == 'rep' else frozenset()
         for tname, tbits in tiers_info:
-            legal = [c for c in mcands if cand_needs.get(c, frozenset()) <= tbits]
+            check_bits = tbits | extra_bits
+            legal = [c for c in mcands if cand_needs.get(c, frozenset()) <= check_bits]
             if not legal:
-                legal = [c for c in gcands if cand_needs.get(c, frozenset()) <= tbits]
+                legal = [c for c in gcands if cand_needs.get(c, frozenset()) <= check_bits]
             canon = min(legal, key=lambda x: canonical_rank(x, tbits))
             pick = canon
             if 'AVX512' in tbits:
@@ -808,10 +808,12 @@ def _tree_from_tier_map(tier_choice, mode, cand_needs, all_cands):
     need_avx2 = need_avx512 or tier_choice[(mode, 'avx2')] != tier_choice[(mode, 'sse42')]
     need_sse42 = tier_choice[(mode, 'sse42')] != tier_choice[(mode, 'sse2')]
 
+    extra_isa = frozenset({'ERMS'}) if mode == 'rep' else frozenset()
+
     def leaf(tname, known_isa, forbidden_isa, known_bits):
         return Node(
             choice=tier_choice[(mode, tname)],
-            known_isa=known_isa, forbidden_isa=forbidden_isa, known_bits=known_bits,
+            known_isa=known_isa | extra_isa, forbidden_isa=forbidden_isa, known_bits=known_bits,
             stats='mode=%s' % mode,
         )
 
@@ -1647,12 +1649,19 @@ def validate_run(src, run, host_wls=None):
         ))
 
     extra_cands, missing_cands, bad_jcc, bad_skip, missing_meas, incomplete_wls = [], [], [], [], [], []
+    saw_jcc = False
     for slot, exp in sorted(exp_map.items()):
         is_param = slot in src.params
         if slot in run.cands:
             raw_c = run.cands[slot]
             if not is_param:
-                wrong_j = [c for c in raw_c if c.endswith('_jcc') != is_jcc]
+                if any(c.endswith('_jcc') for c in raw_c):
+                    saw_jcc = True
+                if not is_jcc:
+                    wrong_j = [c for c in raw_c if c.endswith('_jcc')]
+                else:
+                    raw_set = set(raw_c)
+                    wrong_j = [c for c in raw_c if not c.endswith('_jcc') and (c + '_jcc') in raw_set]
                 if wrong_j:
                     bad_jcc.append('%s(%s)' % (slot, ','.join(wrong_j[:3])))
             got_c = {objective.strip_jcc(c) for c in raw_c}
@@ -1706,6 +1715,8 @@ def validate_run(src, run, host_wls=None):
                 parts.append('+[%s]' % ','.join(ex_wls))
             incomplete_wls.append('%s:%s' % (slot, ''.join(parts)))
 
+    if is_jcc and not saw_jcc:
+        bad_jcc.append('no _jcc candidates on JCC host')
     if bad_jcc:
         errors.append('%s: JCC suffix mismatch (%d): %s' % (tag, len(bad_jcc), ', '.join(bad_jcc[:6])))
     if extra_cands:

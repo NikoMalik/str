@@ -34,7 +34,9 @@ def check(obj, probe, table, src, model, bundles, picker):
     data = subprocess.check_output([probe], input=facts)
     symbols = {s.name: s.value for s in elf.read(obj).symbols if s.type == 'STT_FUNC'}
     text = struct.unpack_from('<Q', data)[0] - symbols['str_memcpy']
-    names = {text + value: name for name, value in symbols.items()}
+    names = {}
+    for name, value in symbols.items():
+        names.setdefault(text + value, []).append(name)
     offsets = {name: off for name, _, off in table.fields}
     rows = struct.iter_unpack(f'<I{table.size // 8}Q', data[8:])
     for host, (idx, *words) in zip(hosts, rows, strict=True):
@@ -43,10 +45,10 @@ def check(obj, probe, table, src, model, bundles, picker):
         pred = rules.predict_host(src, model, host)
         config = Config(bundles[idx]['name'], (), pred)
         for slot in src.slots:
-            actual = words[offsets[slot] // 8]
-            actual = names.get(actual, hex(actual))
+            actual_ptr = words[offsets[slot] // 8]
             expected = slot_target(config, slot)
-            if actual != expected:
+            if expected not in symbols or actual_ptr != text + symbols[expected]:
+                actual = names.get(actual_ptr, hex(actual_ptr))
                 raise ValueError(f'{host}: {slot} expected {expected}, found {actual}')
         for param in src.params:
             actual = words[offsets[param] // 8]
@@ -59,18 +61,20 @@ def check(obj, probe, table, src, model, bundles, picker):
             exp_fns, exp_cuts = regimes[fam]
             fn_base = offsets[fam] // 8
             cut_base = offsets[fam + '_cut'] // 8
-            got_fns = [names.get(words[fn_base + i], hex(words[fn_base + i])) for i in range(rules.STR_REGIMES)]
+            got_ptrs = [words[fn_base + i] for i in range(rules.STR_REGIMES)]
             got_cuts = [words[cut_base + i] for i in range(rules.STR_CUTS)]
             exp_syms = ['jcc.' + rules.objective.strip_jcc(f) if f.endswith('_jcc') else f for f in exp_fns]
-            if got_fns != exp_syms or got_cuts != exp_cuts:
+            if any(s not in symbols for s in exp_syms) or got_ptrs != [text + symbols[s] for s in exp_syms] or got_cuts != exp_cuts:
+                got_fns = [names.get(p, hex(p)) for p in got_ptrs]
                 raise ValueError(f'{host}: {fam} expected fns={exp_syms} cuts={exp_cuts}, found fns={got_fns} cuts={got_cuts}')
             _, gen_lo, _ = model['family_meta'][fam]
             for k in range(gen_lo, 64):
                 exp_k = slot_target(config, f'{fam}.{k}')
                 hi_n = (1 << 64) - 1 if k == 63 else (1 << (k + 1))
                 for n in ((1 << k) + 1, hi_n):
-                    got = got_fns[0] if n <= got_cuts[0] else (got_fns[1] if n <= got_cuts[1] else got_fns[2])
-                    if got != exp_k:
+                    got_ptr = got_ptrs[0] if n <= got_cuts[0] else (got_ptrs[1] if n <= got_cuts[1] else got_ptrs[2])
+                    if exp_k not in symbols or got_ptr != text + symbols[exp_k]:
+                        got = names.get(got_ptr, hex(got_ptr))
                         raise ValueError(f'{host}: {fam} at k={k} n={n} expected {exp_k}, got {got}')
     print(f'checked {len(hosts)} CPU and cache combinations (table={table.size}B, exact boundary dispatch across all k)')
 

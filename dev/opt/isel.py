@@ -1883,9 +1883,20 @@ class ISel:
                 self.emit('vbroadcasti128', Reg(dst.r, 256), self.constant_operand(x.const), acc='w r')
                 return
             src = self.vreg(x)
-            self.emit('vinserti128', Reg(dst.r, 256), Reg(src, 256), Reg(src, 128), Imm(1, 8), acc='w r r r')
+            if self.evex:
+                self.emit('vmovdqa', Reg(dst.r, 128), Reg(src, 128), acc='w r', kind='copy')
+                self.emit('vinserti128', Reg(dst.r, 256), Reg(dst.r, 256), Reg(dst.r, 128), Imm(1, 8), acc='w r r r')
+            else:
+                self.emit('vinserti128', Reg(dst.r, 256), Reg(src, 256), Reg(src, 128), Imm(1, 8), acc='w r r r')
             return
-        if name in ('widen_undef', 'truncate'):
+        if name == 'widen_undef':
+            if self.evex:
+                dst = self.define(op.result)
+                self.emit('vmovdqa', Reg(dst.r, 128), self.reg(args[0], 128), acc='w r', kind='copy')
+                return
+            self.vregs[op.result] = self.vreg(args[0])
+            return
+        if name == 'truncate':
             self.vregs[op.result] = self.vreg(args[0])
             return
         if name == 'insert128':

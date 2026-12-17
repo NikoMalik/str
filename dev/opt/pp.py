@@ -5,7 +5,7 @@ Zero external dependencies (Python stdlib AST evaluator). Preserves exact origin
 errors report the original template line and active template bindings.
 
 Usage (dump expanded .sk):
-    python3 dev/opt/pp.py [-D STR_TEST] [--unit evex] [--lines] simd.sk
+    python3 dev/opt/pp.py [-D STR_TEST] [--unit evex] [--lines] strlen.sk
 """
 import sys
 from pathlib import Path
@@ -38,6 +38,7 @@ class SourceLine:
 @dataclass(frozen=True)
 class IsaInfo:
     name: str
+    rank: int
     vec: str
     BYTES: int
     BITS: int
@@ -53,6 +54,29 @@ class IsaInfo:
     def __str__(self):
         return self.name
 
+    def _cmp_key(self, other):
+        if isinstance(other, IsaInfo):
+            return other.rank
+        if isinstance(other, str) and other in ISAS:
+            return ISAS[other].rank
+        return NotImplemented
+
+    def __lt__(self, other):
+        k = self._cmp_key(other)
+        return NotImplemented if k is NotImplemented else self.rank < k
+
+    def __le__(self, other):
+        k = self._cmp_key(other)
+        return NotImplemented if k is NotImplemented else self.rank <= k
+
+    def __gt__(self, other):
+        k = self._cmp_key(other)
+        return NotImplemented if k is NotImplemented else self.rank > k
+
+    def __ge__(self, other):
+        k = self._cmp_key(other)
+        return NotImplemented if k is NotImplemented else self.rank >= k
+
     def with_width(self, width):
         if width not in (16, 32, 64):
             raise ValueError('ISA width must be 16, 32, or 64, got %r' % (width,))
@@ -60,6 +84,7 @@ class IsaInfo:
         shift = {16: 4, 32: 5, 64: 6}[width]
         return IsaInfo(
             name=self.name,
+            rank=self.rank,
             vec='v%d' % width,
             BYTES=width,
             BITS=bits,
@@ -74,10 +99,11 @@ class IsaInfo:
         )
 
 
-def _make_isa(name, width, evex, vex, bmi):
+def _make_isa(name, rank, width, evex, vex, bmi):
     shift = {16: 4, 32: 5, 64: 6}[width]
     return IsaInfo(
         name=name,
+        rank=rank,
         vec='v%d' % width,
         BYTES=width,
         BITS=width * 8,
@@ -93,11 +119,11 @@ def _make_isa(name, width, evex, vex, bmi):
 
 
 ISAS = {
-    'sse2': _make_isa('sse2', 16, False, False, False),
-    'sse42': _make_isa('sse42', 16, False, False, False),
-    'avx2': _make_isa('avx2', 32, False, True, True),
-    'evex': _make_isa('evex', 32, True, True, True),
-    'evex512': _make_isa('evex512', 64, True, True, True),
+    'sse2': _make_isa('sse2', 0, 16, False, False, False),
+    'sse42': _make_isa('sse42', 1, 16, False, False, False),
+    'avx2': _make_isa('avx2', 2, 32, False, True, True),
+    'evex': _make_isa('evex', 3, 32, True, True, True),
+    'evex512': _make_isa('evex512', 4, 64, True, True, True),
 }
 
 
@@ -725,10 +751,12 @@ class _Runner:
                 out.extend(self.invoke_macro(fn, args, kwargs, env, node.indent, self.path, node.line, ctx))
 
 
-def build_env(defines=None, unit=None):
+def build_env(defines=None, unit=None, isa=None):
     active_defines = frozenset(k for k, v in (defines or {}).items() if str(v) not in ('0', ''))
+    active_isa = isa if isa in ISAS else (unit if unit in ISAS else 'sse2')
     env = dict(_BUILTINS)
     env.update(ISAS)
+    env['isa'] = ISAS[active_isa]
     env['ISAS'] = dict(ISAS)
     env['ALL_ISAS'] = tuple(ISAS.values())
     env['UNIT'] = unit or ''
@@ -740,7 +768,7 @@ def build_env(defines=None, unit=None):
     return env
 
 
-def preprocess(text, path='<string>', defines=None, unit=None, extra_env=None):
+def preprocess(text, path='<string>', defines=None, unit=None, isa=None, extra_env=None):
     """Expand %directives and {{expr}} into a list of SourceLine with origin info."""
     # Fast path for plain .sk files with zero preprocessor syntax.
     if '%' not in text and '{{' not in text:
@@ -748,7 +776,7 @@ def preprocess(text, path='<string>', defines=None, unit=None, extra_env=None):
         return [SourceLine(line, p, idx + 1, '') for idx, line in enumerate(text.split('\n'))]
     raw_lines = text.split('\n')
     nodes = _parse_lines(raw_lines, str(path))
-    env = build_env(defines=defines, unit=unit)
+    env = build_env(defines=defines, unit=unit, isa=isa)
     if extra_env:
         env.update(extra_env)
     out = []
@@ -756,9 +784,9 @@ def preprocess(text, path='<string>', defines=None, unit=None, extra_env=None):
     return out
 
 
-def preprocess_text(text, path='<string>', defines=None, unit=None, extra_env=None):
+def preprocess_text(text, path='<string>', defines=None, unit=None, isa=None, extra_env=None):
     """Convenience wrapper returning expanded text as a single string."""
-    return '\n'.join(sl.text for sl in preprocess(text, path=path, defines=defines, unit=unit, extra_env=extra_env))
+    return '\n'.join(sl.text for sl in preprocess(text, path=path, defines=defines, unit=unit, isa=isa, extra_env=extra_env))
 
 
 def main():
@@ -766,6 +794,7 @@ def main():
     ap.add_argument('file', help='path to .sk file')
     ap.add_argument('-D', dest='defines', action='append', default=[], help='define build flag (e.g. -D STR_TEST)')
     ap.add_argument('--unit', default='', help='current compilation unit name (e.g. evex)')
+    ap.add_argument('--isa', default='', help='active ISA name (e.g. sse2, sse42, avx2, evex, evex512)')
     ap.add_argument('--lines', action='store_true', help='annotate each output line with origin file:line [ctx]')
     args = ap.parse_args()
     defs = {}
@@ -776,7 +805,7 @@ def main():
         else:
             defs[item] = '1'
     p = Path(args.file)
-    lines = preprocess(p.read_text(), path=str(p), defines=defs, unit=args.unit)
+    lines = preprocess(p.read_text(), path=str(p), defines=defs, unit=args.unit, isa=args.isa or None)
     for sl in lines:
         if args.lines:
             tag = '%s:%d%s' % (Path(sl.path).name, sl.line, (' [%s]' % sl.context) if sl.context else '')

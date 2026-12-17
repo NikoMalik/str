@@ -10,7 +10,7 @@ FUSIBLE = {'cmp', 'test', 'add', 'sub', 'and', 'inc', 'dec'}
 INVERT = {'e': 'ne', 'ne': 'e', 'b': 'ae', 'ae': 'b', 'a': 'be', 'be': 'a', 'l': 'ge', 'ge': 'l', 'g': 'le', 'le': 'g',
           's': 'ns', 'ns': 's', 'o': 'no', 'no': 'o', 'p': 'np', 'np': 'p'}
 EVEX_NAMES = {'vpxor': 'vpxord', 'vpand': 'vpandd', 'vpor': 'vpord', 'vpandn': 'vpandnd', 'vmovdqa': 'vmovdqa64', 'vmovdqu': 'vmovdqu64',
-              'vinserti128': 'vinserti32x4', 'vextracti128': 'vextracti32x4'}
+              'vinserti128': 'vinserti32x4', 'vextracti128': 'vextracti32x4', 'vbroadcasti128': 'vbroadcasti32x4'}
 
 
 def nops(n):

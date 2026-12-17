@@ -57,6 +57,17 @@ ISA_CONF = {
     'evex512': (T.V512, 64, True),
 }
 UNIT_STEMS = {'sse2', 'sse42', 'avx2', 'evex', 'evex512', 'dispatch', 'derived'}
+ISA_UNITS = ('sse2', 'sse42', 'avx2', 'evex', 'evex512')
+NON_KERNEL_STEMS = {'common', 'dispatch', 'derived', 'configs', 'spec'}
+
+
+def mangle_isa(name, isa):
+    """Mangle a polymorphic kernel root name for a target ISA (preserving _flags suffix)."""
+    if name.endswith('_' + isa) or ('_' + isa + '_') in name:
+        return name
+    if name.endswith('_flags'):
+        return name[:-6] + '_' + isa + '_flags'
+    return name + '_' + isa
 
 
 def lex_sk_lines(source_lines):
@@ -116,13 +127,15 @@ def builtin_expr(name, tok, args):
 
 
 class SKParser:
-    def __init__(self, path, defines=None, includes=None, isa='sse2'):
+    def __init__(self, path, defines=None, includes=None, isa='sse2', unit=None):
         self.path = Path(path).resolve()
+        self.is_pkg = self.path.is_dir()
+        self.unit_name = unit or (isa if self.is_pkg else self.path.stem)
         self.unit_isa = isa if isa in ISA_CONF else 'sse2'
         self._raw_defines = dict(defines or {})
         self.defines = set(k for k, v in self._raw_defines.items() if str(v) not in ('0', ''))
         self.includes = [Path(p).absolute() for p in (includes or ())]
-        self.dependencies = {self.path}
+        self.dependencies = set() if self.is_pkg else {self.path}
         self.current_file = self.path
         self.records = {}
         self.types = dict(PRIMITIVES)
@@ -240,7 +253,7 @@ class SKParser:
         return d
 
     def _collect_package(self):
-        pkg_dir = self.path.parent
+        pkg_dir = self.path if self.is_pkg else self.path.parent
         paths = []
         seen = set()
 
@@ -260,9 +273,10 @@ class SKParser:
             elif inc.is_dir():
                 for p in sorted(inc.glob('*.sk')):
                     add(p)
-        add(self.path)
+        if not self.is_pkg:
+            add(self.path)
 
-        # Shared/template files before compilation units, configs.sk last.
+        # Shared/function files before compilation units, configs.sk last.
         def rank(p):
             if p.stem == 'configs':
                 return (3, p.name)
@@ -275,15 +289,29 @@ class SKParser:
         paths.sort(key=rank)
         for p in paths:
             self.dependencies.add(p)
-        def load_tokens(p, text=None):
+
+        def load_tokens(p, text=None, isa_override=None):
             src_text = p.read_text() if text is None else text
-            slines = preprocess(src_text, path=str(p), defines=self._raw_defines, unit=self.unit_isa)
+            target_isa = isa_override or self.unit_isa
+            slines = preprocess(src_text, path=str(p), defines=self._raw_defines, unit=self.unit_name, isa=target_isa)
             return [*lex_sk_lines(slines), Token('eof', '', str(p))]
 
-        sources = [(p, load_tokens(p)) for p in paths]
+        sources = []
+        extern_kernel_sources = []
+        for p in paths:
+            is_kernel_file = p.stem not in NON_KERNEL_STEMS and p.stem not in UNIT_STEMS
+            if is_kernel_file and self.unit_name in ('dispatch', 'derived'):
+                for u in ISA_UNITS:
+                    extern_kernel_sources.append((p, u, load_tokens(p, isa_override=u)))
+            else:
+                sources.append((p, load_tokens(p)))
         has_configs = any(p.stem == 'configs' for p, _ in sources)
-        owned = {self.path}
-        if self.path.stem == 'dispatch':
+        owned = set() if self.is_pkg else {self.path}
+        if self.is_pkg and self.unit_name in ('dispatch', 'derived'):
+            for p, _ in sources:
+                if p.stem == self.unit_name:
+                    owned.add(p)
+        if self.unit_name == 'dispatch':
             if has_configs:
                 for p, _ in sources:
                     if p.stem == 'configs':
@@ -298,6 +326,7 @@ class SKParser:
                 sources.append((cfg_path, load_tokens(cfg_path, text)))
                 owned.add(cfg_path)
                 has_configs = True
+        self._extern_kernel_sources = extern_kernel_sources
         return sources, owned, has_configs
 
     def _scan_file(self, fpath, toks):
@@ -340,6 +369,7 @@ class SKParser:
 
     def parse_file(self):
         sources, owned, has_configs = self._collect_package()
+        extern_kernel_sources = self._extern_kernel_sources
         items = []
         for fpath, toks in sources:
             items.extend(self._scan_file(fpath, toks))
@@ -412,6 +442,31 @@ class SKParser:
         # Pass 1B: function signatures & non-owned public/internal global declarations.
         pending_globals = []
         self.set_active_isa(self.unit_isa)
+        # Register extern prototypes for polymorphic kernel roots across all ISA units (for dispatch/derived).
+        for fpath, target_isa, toks in extern_kernel_sources:
+            self.set_active_isa(target_isa)
+            for _, _, attrs, is_pub, is_ext, is_internal, kind, start in self._scan_file(fpath, toks):
+                if kind != 'fn' or not (is_pub or is_internal) or attrs.get('always_inline') or attrs.get('spec'):
+                    continue
+                self.current_file, self.tokens, self.i = fpath, toks, start
+                target = attrs.pop('target', None)
+                if target:
+                    if target[0] != target_isa:
+                        continue
+                    self.set_active_isa(target[0], target[1])
+                fn_name, fn_ty, name, params, fn_attrs, _, _ = self._parse_fn_sig(attrs)
+                mangled = fn_name if target else mangle_isa(fn_name, target_isa)
+                d = self.bind(Decl(mangled, fn_ty, name, frozenset({'extern'}), fn_attrs, params))
+                if d not in self.declarations:
+                    self.declarations.append(d)
+                # Also expose unmangled extern alias for universal ICF-deduped kernels (e.g. copy_of_rep, fill_rep).
+                if not target and fn_name != mangled and fn_name not in self.scopes[0]:
+                    du = self.bind(Decl(fn_name, fn_ty, name, frozenset({'extern'}), fn_attrs, params))
+                    if du not in self.declarations:
+                        self.declarations.append(du)
+                if target:
+                    self.set_active_isa(target_isa)
+        self.set_active_isa(self.unit_isa)
         for idx, (fpath, toks, attrs, is_pub, is_ext, is_internal, kind, start) in enumerate(items):
             if idx in handled_consts or kind in ('enum', 'type', 'struct'):
                 continue
@@ -443,7 +498,7 @@ class SKParser:
                             self.declarations.append(d)
 
         # Standalone compilation / dev/rules.py before configs.sk exists.
-        if not has_configs and self.path.stem != 'dispatch' and 'str_table' in self.records and 'str_table' not in self.scopes[0]:
+        if not has_configs and self.unit_name != 'dispatch' and 'str_table' in self.records and 'str_table' not in self.scopes[0]:
             ty = T.Type('struct', base=self.records['str_table'])
             d = self.bind(Decl('str_table', ty, Token('ident', 'str_table', str(self.path)), frozenset({'extern'})))
             if d not in self.declarations:
@@ -744,7 +799,10 @@ class SKParser:
             saved_isa = (self.active_isa, self.active_w)
             self.set_active_isa(target_isa, opt_w)
             fn_name, fn_ty, name, params, fn_attrs, req_tok_groups, has_body = self._parse_fn_sig(attrs)
-            want_body = (self.path.stem == target_isa) or (self.path.stem not in UNIT_STEMS and target_isa == self.unit_isa)
+            if self.unit_name in UNIT_STEMS:
+                want_body = (self.unit_name == target_isa)
+            else:
+                want_body = (fpath == self.path and target_isa == self.unit_isa)
             if has_body and want_body:
                 d = self.bind(Decl(fn_name, fn_ty, name, storage, fn_attrs, params))
                 if d not in self.declarations:
@@ -761,7 +819,7 @@ class SKParser:
             return
 
         if attrs.get('spec'):
-            if self.path.stem != 'sse2' and not is_owned:
+            if self.unit_name != 'sse2' and not is_owned:
                 return
             fn_name, fn_ty, name, params, fn_attrs, req_tok_groups, has_body = self._parse_fn_sig(attrs)
             if has_body:
@@ -792,6 +850,19 @@ class SKParser:
             return
 
         if is_pub or is_internal:
+            is_kernel_file = fpath.stem not in NON_KERNEL_STEMS and fpath.stem not in UNIT_STEMS
+            if is_kernel_file and self.unit_name in ISA_UNITS:
+                mangled = mangle_isa(fn_name, self.unit_isa)
+                d = self.bind(Decl(mangled, fn_ty, name, storage, fn_attrs, params))
+                if d not in self.declarations:
+                    self.declarations.append(d)
+                if fn_name != mangled:
+                    self.file_scopes.setdefault(fpath, {})[fn_name] = d
+                    self.scopes[0].setdefault(fn_name, d)
+                d.params = params
+                self.parsed_bodies.add(d)
+                self.work_bodies.append((fpath, toks, self.i, d, self.unit_isa, None, req_tok_groups))
+                return
             if is_owned:
                 d = self.bind(Decl(fn_name, fn_ty, name, storage, fn_attrs, params))
                 if d not in self.declarations:
@@ -806,7 +877,7 @@ class SKParser:
                     self.declarations.append(d)
             return
 
-        # File-private function (owned file or non-unit template file like simd.sk).
+        # File-private function (owned file or functional kernel file).
         d = self.bind(Decl(fn_name, fn_ty, name, storage, fn_attrs, params), scope=self.file_scopes.setdefault(fpath, {}))
         if d not in self.declarations:
             self.declarations.append(d)
@@ -1980,5 +2051,5 @@ class SKParser:
         return Expr('binary', res, op, (lhs, rhs), op.text)
 
 
-def parse_file(path, defines=None, includes=None, isa='sse2'):
-    return SKParser(path, defines, includes, isa=isa).parse_file()
+def parse_file(path, defines=None, includes=None, isa='sse2', unit=None):
+    return SKParser(path, defines, includes, isa=isa, unit=unit).parse_file()

@@ -683,7 +683,7 @@ class LabTest(unittest.TestCase):
         check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(drop_slots=('chr.23',))), 'missing new slot')
         check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(extra_cand=('memcpy', 'memcpy_old'))), 'extra/obsolete candidate')
         check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(drop_cand=('memcpy', 'memcpy_avx2'))), 'missing new candidate')
-        check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(drop_t_cand=('copy_no.12', 'copy_no_rep'))), 'disconnected/incomplete T pairs')
+        check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(drop_t_cand=('copy_no.12', 'copy_no_rep_sse2'))), 'disconnected/incomplete T pairs')
         check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(bad_skip='cmp.15')), 'required slot\\(s\\) skipped')
 
     def test_two_stage_dp_and_mode_isa_orthogonality(self):
@@ -1021,6 +1021,111 @@ pub fn vec_bytes_{{isa}}(p: *const u8) -> usize {
             self.assertEqual([f.name for f in m_evex.emitted()], ['vec_bytes_evex'])
             mf, _, _ = codegen.compile_function(m_evex.emitted()[0], 'evex')
             self.assertEqual(mf.isa, 'evex')
+
+    def test_isa_propagation_and_icf_dedup(self):
+        from opt import codegen, library as opt_lib, module as opt_module, pipeline
+
+        # 1. Virtual directory ISA unit + automatic ISA propagation & mangling + fixed-point ICF dedup.
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            (tdir / 'common.sk').write_text('')
+            (tdir / 'demo.sk').write_text("""@noinline
+fn scan_helper(p: *const u8) -> usize {
+    let v = vec.load(p)
+    let m = v == 0
+    if m.any() {
+        return m.first()
+    }
+    return {{isa.BYTES}}
+}
+
+pub fn demo(p: *const u8) -> usize {
+    @tail
+    return scan_helper(p)
+}
+
+pub fn demo_flags(p: *const u8) -> usize {
+    return scan_helper(p) + 1
+}
+
+pub fn universal_inc(x: usize) -> usize {
+    return x + 1
+}
+
+pub fn twin_a(x: usize) -> usize {
+    return x + 7
+}
+
+pub fn twin_b(x: usize) -> usize {
+    return x + 7
+}
+
+%if isa.EVEX
+pub fn bcast128(lo: v16) -> usize {
+    let w = lo.broadcast256() | lo.widen256()
+    let m = w == 0
+    if m.any() {
+        return m.first()
+    }
+    return 32
+}
+%end
+""")
+            # Virtual unit compiles directly from directory without any evex.sk file.
+            m_evex = opt_module.Module(tdir, 'evex', {}, unit='evex')
+            pipeline.optimize(m_evex)
+            emitted_names = {f.name for f in m_evex.emitted()}
+            self.assertIn('demo_evex', emitted_names)
+            self.assertIn('demo_evex_flags', emitted_names)
+            self.assertIn('scan_helper', emitted_names)
+            self.assertIn('bcast128_evex', emitted_names)
+
+            # EVEX broadcast128 + widen_undef must stay strictly in high-bank %ymm16..31.
+            bcast_fn = m_evex.functions['bcast128_evex']
+            bmf, bcode, _ = codegen.compile_function(bcast_fn, 'evex')
+            verify_codegen([('evex', 'evex', bcast_fn, False, 0, bcode, bmf, ())])
+
+            # Fixed-point dedup across all 5 ISA units:
+            # - universal_inc folds identically across all 5 ISAs -> single unmangled universal_inc in sse2.
+            # - demo & demo_flags: sse42 matches sse2 and is dropped; avx2/evex/evex512 stay distinct.
+            # - twin_a & twin_b have distinct base names -> neither is dropped by dedup_isa_modules.
+            mods, info = opt_lib.dedup_isa_modules(tdir)
+            self.assertEqual(info['universal'].get('universal_inc_sse2'), 'universal_inc')
+            exported = {
+                u: {f.name for f in m.functions.values() if not f.attrs.get('static')}
+                for u, m in mods.items()
+            }
+            self.assertIn('universal_inc', exported['sse2'])
+            for u in ('sse42', 'avx2', 'evex', 'evex512'):
+                self.assertNotIn('universal_inc_' + u, exported[u])
+                self.assertNotIn('universal_inc', exported[u])
+            self.assertIn('demo_sse2', exported['sse2'])
+            self.assertNotIn('demo_sse42', exported['sse42'])
+            self.assertIn('demo_avx2', exported['avx2'])
+            self.assertIn('demo_evex', exported['evex'])
+            self.assertIn('demo_evex512', exported['evex512'])
+            self.assertIn('demo_evex_flags', exported['evex'])
+            self.assertNotIn('demo_sse42_flags', exported['sse42'])
+            # Distinct base names remain intact as universal symbols in sse2.
+            self.assertIn('twin_a', exported['sse2'])
+            self.assertIn('twin_b', exported['sse2'])
+
+        # 2. text_symbols must prefer canonical public/non-dotted/non-jcc names on ICF-aliased addresses.
+        fake_readelf = '\n'.join([
+            '   1: 0000000000001000    64 FUNC    LOCAL  DEFAULT    1 strcat_sse2',
+            '   2: 0000000000001000    64 FUNC    LOCAL  DEFAULT    1 jcc.strcat_sse2',
+            '   3: 0000000000001000    64 FUNC    LOCAL  DEFAULT    1 evex512.c.jcc.simd_strcat_long',
+            '   4: 0000000000001000    64 FUNC    LOCAL  DEFAULT    1 simd_strcat_long',
+            '   5: 0000000000002000    32 FUNC    LOCAL  DEFAULT    1 jcc.strspn_2_evex512',
+            '   6: 0000000000002000    32 FUNC    LOCAL  DEFAULT    1 strspn_2_evex512',
+            '   7: 0000000000003000    16 FUNC    LOCAL  DEFAULT    1 alias_local',
+            '   8: 0000000000003000    16 FUNC    GLOBAL DEFAULT    1 str_memcpy',
+        ])
+        with patch.object(lab.subprocess, 'run', return_value=SimpleNamespace(stdout=fake_readelf)):
+            syms = lab.text_symbols(Path('fake.o'))
+        self.assertEqual(syms[0x1000], 'strcat_sse2')
+        self.assertEqual(syms[0x2000], 'strspn_2_evex512')
+        self.assertEqual(syms[0x3000], 'str_memcpy')
 
 
 if __name__ == '__main__':

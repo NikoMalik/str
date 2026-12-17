@@ -64,7 +64,13 @@ def main():
     from opt.module import Module
     from opt.pipeline import optimize
     mir.use_abi(args.abi)
-    isa = args.isa or (args.source.stem if args.source.stem in ('sse42', 'avx2', 'evex', 'evex512') else 'sse2')
+    isa = args.isa
+    if isa is None and args.function:
+        for cand in ('evex512', 'evex', 'avx2', 'sse42', 'sse2'):
+            if args.function.endswith('_' + cand) or ('_' + cand + '_') in args.function:
+                isa = cand
+                break
+    isa = isa or (args.source.stem if args.source.stem in ('sse42', 'avx2', 'evex', 'evex512') else 'sse2')
     module = Module(args.source, isa, defines, includes=args.includes)
     if not args.no_opt:
         optimize(module)

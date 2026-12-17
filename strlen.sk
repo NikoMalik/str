@@ -1,0 +1,422 @@
+// strlen / strnlen across SSE2, AVX2, EVEX-256, and EVEX-512.
+
+%if isa < avx2
+@inline
+fn zero_mask64x4(a: *const u8) -> u64 {
+    return u64(zero_mask16(v16.loada(a))) |
+           (u64(zero_mask16(v16.loada(a + 16))) << 16) |
+           (u64(zero_mask16(v16.loada(a + 32))) << 32) |
+           (u64(zero_mask16(v16.loada(a + 48))) << 48)
+}
+
+@inline
+fn has_zero64x4(a: *const u8) -> bool {
+    let lo = v16.loada(a).min_u8(v16.loada(a + 16))
+    let hi = v16.loada(a + 32).min_u8(v16.loada(a + 48))
+    return zero_mask16(lo.min_u8(hi))
+}
+
+pub fn strlen_tail(a_in: *const u8, s: *const u8) -> usize {
+    var a = a_in
+
+    for k in 0..4 {
+        let m = zero_mask16(v16.loada(a))
+
+        if m {
+            return usize(a - s) + usize(ctz(m))
+        }
+
+        a += 16
+    }
+
+    a = align_down(a, 64)
+
+    while !has_zero64x4(a) {
+        a += 64
+    }
+
+    return usize(a - s) + usize(ctz(zero_mask64x4(a)))
+}
+
+pub fn strlen(s: *const u8) -> usize {
+    var next: *const u8 = null
+    let n = strlen_prefix64(s, &next)
+
+    if n != SIZE_MAX {
+        return n
+    }
+
+    @tail
+    return str_table.strlen_tail(next, s)
+}
+
+pub fn strnlen(s: *const u8, n: usize) -> usize {
+    if !n {
+        return 0
+    }
+
+    let left = page_left(s)
+
+    if left >= 16 {
+        let m = zero_mask16(v16.load(s))
+
+        if m {
+            let i = usize(ctz(m))
+            return select(i < n, i, n)
+        }
+
+        if n <= 16 {
+            return n
+        }
+    } else {
+        let m = zero_mask16(v16.loada(align_down(s, 16))) >> (usize(s) & 15)
+
+        if m {
+            let i = usize(ctz(m))
+            return select(i < n, i, n)
+        }
+
+        if n <= left {
+            return n
+        }
+    }
+
+    let a = align_down(s, 16) + 16
+    let m = zero_mask16(v16.loada(a))
+
+    if m {
+        let i = usize(a - s) + usize(ctz(m))
+        return select(i < n, i, n)
+    }
+
+    if usize(a - s) + 16 >= n {
+        return n
+    }
+
+    @tail
+    return str_table.strnlen_large(s, s, n)
+}
+
+@cold
+pub fn strnlen_large(s: *const u8, from: *const u8, n_in: usize) -> usize {
+    var n = n_in
+
+    if n > PTRDIFF_MAX {
+        n = PTRDIFF_MAX
+    }
+
+    let end = s + n
+    var a = align_down(from + 32, 16)
+
+    for var k = 0; k < 4 && end - a >= 16; k += 1 {
+        let m = zero_mask16(v16.loada(a))
+
+        if m {
+            return usize(a - s) + usize(ctz(m))
+        }
+
+        a += 16
+    }
+
+    var g = align_down(a, 64)
+    let last = g + (usize(end - g) & ~63usize)
+
+    while g != last {
+        if has_zero64x4(g) {
+            return usize(g - s) + usize(ctz(zero_mask64x4(g)))
+        }
+
+        g += 64
+    }
+
+    if g > a {
+        a = g
+    }
+
+    while end - a >= 16 {
+        let m = zero_mask16(v16.loada(a))
+
+        if m {
+            return usize(a - s) + usize(ctz(m))
+        }
+
+        a += 16
+    }
+
+    if a < end {
+        let m = zero_mask16(v16.load(end - 16)) >> (16 - (end - a))
+
+        if m {
+            return usize(a - s) + usize(ctz(m))
+        }
+    }
+
+    return n
+}
+%else
+@requires(a >= s)
+pub fn strlen_tail(a: *const u8, s: *const u8) -> usize {
+    let start = align_down(a, {{isa.BYTES}})
+    let first = (vec.loada(start) == 0).after(a - start)
+
+    if first.any() {
+        return usize(a - s) + first.first()
+    }
+
+    var p = start + {{isa.BYTES}}
+
+    while usize(p) & ({{isa.PACK4_BYTES}} - 1) {
+        let m = vec.loada(p) == 0
+
+        if m.any() {
+            return usize(p - s) + m.first()
+        }
+
+        p += {{isa.BYTES}}
+    }
+
+    loop {
+        let x = pack4.loada(p)
+
+        if x.any_zero() {
+            return usize(p - s) + x.first_zero()
+        }
+
+        p += {{isa.PACK4_BYTES}}
+    }
+}
+
+pub fn strlen(s: *const u8) -> usize {
+    var m = vec.page_zero(s)
+
+    likely if m.any() {
+        return m.first()
+    }
+
+    var a = align_down(s, {{isa.BYTES}}) + {{isa.BYTES}}
+
+    for k in 0..3 {
+        m = vec.loada(a) == 0
+
+        if m.any() {
+            return usize(a - s) + m.first()
+        }
+
+        a += {{isa.BYTES}}
+    }
+
+    @tail
+    return str_table.strlen_tail(a, s)
+}
+
+pub fn strnlen(s: *const u8, n: usize) -> usize {
+    var m: mask
+
+    if !n {
+        return 0
+    }
+
+    let left = page_left(s)
+    var a: *const u8
+
+    likely if left >= {{isa.BYTES}} {
+        m = vec.load(s) == 0
+
+        if n < {{isa.BYTES}} {
+            return usize(tzcnt(u64(m.bits()) | (1u64 << n)))
+        }
+
+        likely if m.any() {
+            return m.first()
+        }
+
+        if n == {{isa.BYTES}} {
+            return {{isa.BYTES}}
+        }
+
+        a = align_down(s, {{isa.BYTES}}) + {{isa.BYTES}}
+    } else {
+        m = (vec.loada(align_down(s, {{isa.BYTES}})) == 0).after(usize(s) & ({{isa.BYTES}} - 1))
+
+        if m.any() {
+            let i = m.first()
+            return select(i < n, i, n)
+        }
+
+        if n <= left {
+            return n
+        }
+
+        m = vec.loada(s + left) == 0
+
+        if m.any() {
+            let i = left + m.first()
+            return select(i < n, i, n)
+        }
+
+        if n <= left + {{isa.BYTES}} {
+            return n
+        }
+
+        a = s + left + {{isa.BYTES}}
+    }
+
+    let off = usize(a - s)
+
+    likely if n - off > {{isa.PACK4_BYTES}} {
+        for k in 0..4 {
+            m = vec.loada(a) == 0
+
+            if m.any() {
+                return usize(a - s) + m.first()
+            }
+
+            a += {{isa.BYTES}}
+        }
+
+        @tail
+        return str_table.strnlen_large(s, a - 32, n)
+    }
+
+    for k in 0..4 {
+        m = vec.loada(a) == 0
+
+        if m.any() {
+            let i = usize(a - s) + m.first()
+            return select(i < n, i, n)
+        }
+
+        if usize(a - s) + {{isa.BYTES}} >= n {
+            return n
+        }
+
+        a += {{isa.BYTES}}
+    }
+
+    return n
+}
+
+%if isa < evex512
+@requires(from >= s)
+@cold
+pub fn strnlen_large(s: *const u8, from: *const u8, n_in: usize) -> usize {
+    var n = n_in
+
+    if n > PTRDIFF_MAX {
+        n = PTRDIFF_MAX
+    }
+
+    let end = s + n
+    var a = align_down(from + 32, {{isa.BYTES}})
+
+    while (usize(a) & ({{isa.PACK4_BYTES}} - 1)) && end - a >= {{isa.BYTES}} {
+        let m = vec.loada(a) == 0
+
+        if m.any() {
+            return usize(a - s) + m.first()
+        }
+
+        a += {{isa.BYTES}}
+    }
+
+    while end - a >= {{isa.PACK4_BYTES}} {
+        let x = pack4.loada(a)
+
+        if x.any_zero() {
+            return usize(a - s) + x.first_zero()
+        }
+
+        a += {{isa.PACK4_BYTES}}
+    }
+
+    while end - a >= {{isa.BYTES}} {
+        let m = vec.loada(a) == 0
+
+        if m.any() {
+            return usize(a - s) + m.first()
+        }
+
+        a += {{isa.BYTES}}
+    }
+
+    if a < end {
+        let m = (vec.load(end - {{isa.BYTES}}) == 0).after({{isa.BYTES}} - (end - a))
+
+        if m.any() {
+            return usize(a - s) + m.first()
+        }
+    }
+
+    return n
+}
+%else
+@cold
+pub fn strnlen_large(s: *const u8, from: *const u8, n_in: usize) -> usize {
+    var n = n_in
+
+    if n > PTRDIFF_MAX {
+        n = PTRDIFF_MAX
+    }
+
+    let end = s + n
+    let start = align_down(from + 32, 32)
+    var a = align_down(start, 64)
+
+    if start > a {
+        let first = (v64.loada(a) == 0).after(start - a)
+
+        if first.any() {
+            let i = usize(start - s) + first.first()
+            return select(i < n, i, n)
+        }
+
+        a += 64
+
+        if a >= end {
+            return n
+        }
+    }
+
+    while (usize(a) & 255) && end - a >= 64 {
+        let m = v64.loada(a) == 0
+
+        if m.any() {
+            return usize(a - s) + m.first()
+        }
+
+        a += 64
+    }
+
+    while end - a >= 256 {
+        let x = pack4.loada(a)
+
+        if x.any_zero() {
+            return usize(a - s) + x.first_zero()
+        }
+
+        a += 256
+    }
+
+    while end - a >= 64 {
+        let m = v64.loada(a) == 0
+
+        if m.any() {
+            return usize(a - s) + m.first()
+        }
+
+        a += 64
+    }
+
+    if a < end {
+        let m = v64.loada(a) == 0
+
+        if m.any() {
+            let i = usize(a - s) + m.first()
+            return select(i < n, i, n)
+        }
+    }
+
+    return n
+}
+%end
+%end

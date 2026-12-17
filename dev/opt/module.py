@@ -7,10 +7,10 @@ from .objmodel import Object
 
 
 class Module:
-    def __init__(self, path, isa, defines=None, includes=None):
+    def __init__(self, path, isa, defines=None, includes=None, unit=None):
         self.path, self.isa = Path(path), isa
-        self.name = self.path.stem
-        self.ast = parse_file(self.path, defines, includes=includes, isa=isa)
+        self.name = unit or (isa if self.path.is_dir() else self.path.stem)
+        self.ast = parse_file(self.path, defines, includes=includes, isa=isa, unit=unit)
         self.dependencies = self.ast.dependencies
         self.strings = {}
         for d in self.ast.declarations:

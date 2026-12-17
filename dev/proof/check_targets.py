@@ -40,7 +40,11 @@ def check(img):
                 raise ValueError(f'{spec}/{config}: missing symbol {func}')
             called = prove.contract_callees(spec, img, img.symbols[func])
             supplied = {targets.FUNCS[d][config] for d in targets.deps(spec, config)}
-            actual = {img.names[addr] for addr in called}
+            supplied_by_addr = {}
+            for s in supplied:
+                if s in img.symbols:
+                    supplied_by_addr.setdefault(img.symbols[s], s)
+            actual = {supplied_by_addr.get(addr, img.names[addr]) for addr in called}
             indirect = bool(getattr(prove.SPECS[spec], 'table_slots', ()))
             check_dependencies(f'{spec}/{config}', actual, supplied, indirect)
             count += 1

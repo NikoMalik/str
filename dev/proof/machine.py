@@ -1316,6 +1316,8 @@ class Machine:
         x = vec_operand(self, st, j, ops[1], 16)
         write_vec(st, ops[0]['reg'], x + x)
 
+    i_vbroadcasti32x4 = i_vbroadcasti128
+
     def i_vextracti128(self, st, j, ops):
         if ops[0]['kind'] != 'Register':
             raise Unsupported('vextracti128 to memory at %#x' % st.rip)

@@ -26,11 +26,13 @@ python3 -m unittest discover -s dev
 ```
 
 The compiler in `dev/strcc.py` and `dev/opt/` builds the `.sk` files as one
-package. The ISA-specific files instantiate the shared templates in
-`simd.sk`. The compiler decodes emitted functions to check ISA restrictions
-and the 32-byte branch boundaries in JCC-padded copies. It chooses the entry
-phase using `auto_phase` in `dev/opt/asm.py`. Optional settings in
-`dev/profiles.json` take precedence over `dev/phases.json`.
+package. Kernels are organized by function family (`memcpy.sk`, `strlen.sk`,
+`strspn.sk`, ...): each is compiled across the ISA units (`sse2`..`evex512`)
+with automatic ISA propagation, `<fn>_<isa>` mangling, and fixed-point ICF
+deduplication of identical machine code. The compiler decodes emitted functions
+to check ISA restrictions and the 32-byte branch boundaries in JCC-padded
+copies. It chooses the entry phase using `auto_phase` in `dev/opt/asm.py`.
+Optional settings in `dev/profiles.json` take precedence over `dev/phases.json`.
 
 `dev/rules.py` fits decision trees to the saved measurements in
 `dev/lab/fleet/` and writes `.build/configs.sk`. At startup, `dispatch.sk`

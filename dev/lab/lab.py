@@ -89,12 +89,19 @@ def text_symbols(obj):
     cannot link against them, and this is how it has their names."""
     out = subprocess.run([clang_tool('llvm-readelf'), '--symbols', str(obj)], capture_output=True, text=True, check=True).stdout
     symbols = {}
-    for line in out.splitlines():
+    for idx, line in enumerate(out.splitlines()):
         parts = line.split()
 
         if len(parts) >= 8 and parts[3] == 'FUNC' and parts[6] == '1':
-            symbols.setdefault(int(parts[1], 16), []).append(parts[7])
-    return {at: sorted(names)[0] for at, names in symbols.items()}
+            symbols.setdefault(int(parts[1], 16), []).append((parts[4], idx, parts[7]))
+
+    def sym_key(item):
+        bind, idx, n = item
+        jcc = n.startswith('jcc.') or n.endswith('_jcc')
+        dotted = '.' in n
+        return (int(bind != 'GLOBAL'), int(dotted), int(jcc), idx)
+
+    return {at: min(names, key=sym_key)[2] for at, names in symbols.items()}
 
 
 def write_names(path, obj):

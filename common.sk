@@ -356,3 +356,26 @@ pub fn strcpy_long16(d: *u8, s: *const u8) -> *void {
     store(d + (nul - s) - 15, v16.load(nul - 15))
     return pin(d)
 }
+
+@inline
+pub fn low_mask64(n: usize) -> m64 {
+    return bzhi(~0u64, u32(n))
+}
+
+@inline
+pub fn window_out(p: *const void) -> bool {
+    return (usize(p) & 4095) > 4096 - 64
+}
+
+@inline
+pub fn store_cstr_head(d: *u8, s: *const u8, v: vec, m: mask) {
+    let k = m.through_first()
+
+    likely if (usize(d) & PAGE_MASK) <= PAGE_SIZE - vec.BYTES {
+        mstore(d, k, v)
+    } else {
+        let n = m.first() + 1
+        let kh = k << (vec.BYTES - n)
+        mstore(d + n - vec.BYTES, kh, vec.mload(s + n - vec.BYTES, kh))
+    }
+}

@@ -101,6 +101,11 @@ class Allocator:
                         adj.setdefault(u, set())
                 if i.mask is not None and is_vreg(i.mask) and i.mask.cls == self.cls:
                     self.forbidden.setdefault(i.mask, set()).add('k0')
+        if self.cls == 'vec' and mf.isa in ('evex', 'evex512'):
+            low = set(VEC[:16])
+            for v, bits in widths(mf).items():
+                if v in self.nodes and bits >= 256:
+                    self.forbidden.setdefault(v, set()).update(low)
         for p in self.pool:
             adj.setdefault(p, set())
         remat = remat_defs(mf)

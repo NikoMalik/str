@@ -1,0 +1,330 @@
+// strcmp across SSE2, AVX2, EVEX-256, and EVEX-512.
+
+@inline
+fn simd_low_mask(n: usize) -> mask {
+    return mask(vec.MASK_ALL).keep_low(n)
+}
+
+@inline
+fn simd_stop_mask(x: vec, y: vec) -> mask {
+    return ~x.eq_mask(y, x.nonzero_mask())
+}
+
+%if isa < avx2
+pub fn strcmp_tail(a_in: *const u8, b_in: *const u8) -> i32 {
+    var a = a_in
+    var b = b_in
+    var result: i32
+
+    loop {
+        if both_have(a, b, 16) {
+            let m = diff_or_zero_mask16(v16.load(a), v16.load(b))
+
+            if m {
+                return byte_diff(a, b, usize(ctz(m)))
+            }
+
+            a += 16
+            b += 16
+        } else if strcmp_to_page_end(&a, &b, &result) {
+            return result
+        }
+    }
+}
+
+pub fn strcmp(left: *const u8, right: *const u8) -> i32 {
+    var a = left
+    var b = right
+    var result: i32
+
+    if strcmp_block16(&a, &b, &result) {
+        return result
+    }
+
+    @tail
+    return str_table.strcmp_tail(a, b)
+}
+%elif isa == avx2
+@inline
+fn same_and_nonzero(x: v32, y: v32) -> v32 {
+    return x.eq(0).andnot(x.eq(y))
+}
+
+@inline
+fn same_nonzero_value(x: v32, y: v32) -> v32 {
+    return x & x.eq(y)
+}
+
+pub fn strcmp_tail(pa: *const u8, pb: *const u8) -> i32 {
+    var a = pa
+    var b = pb
+    var result: i32
+
+    loop {
+        let la = page_left(a)
+        let lb = page_left(b)
+        let left = select(la < lb, la, lb)
+
+        if left >= 128 {
+            var groups = left / 128
+
+            do {
+                var s0 = same_nonzero_value(v32.load(a), v32.load(b))
+                var s1 = same_nonzero_value(v32.load(a + 32), v32.load(b + 32))
+                var s2 = same_nonzero_value(v32.load(a + 64), v32.load(b + 64))
+                var s3 = same_nonzero_value(v32.load(a + 96), v32.load(b + 96))
+                pin(s0, s1, s2, s3)
+                let m = s0.min_u8(s1).min_u8(s2.min_u8(s3)).eq(0).movemask()
+
+                if m {
+                    var m0 = s0.eq(0).movemask()
+
+                    if m0 {
+                        return byte_diff(a, b, usize(ctz(m0)))
+                    }
+
+                    m0 = s1.eq(0).movemask()
+
+                    if m0 {
+                        return byte_diff(a, b, 32 + usize(ctz(m0)))
+                    }
+
+                    m0 = s2.eq(0).movemask()
+
+                    if m0 {
+                        return byte_diff(a, b, 64 + usize(ctz(m0)))
+                    }
+
+                    return byte_diff(a, b, 96 + usize(ctz(m)))
+                }
+
+                a += 128
+                b += 128
+                groups -= 1
+            } while groups
+        } else if both_have(a, b, 32) {
+            let m = same_and_nonzero(v32.load(a), v32.load(b)).movemask() ^ 0xffffffffu32
+
+            if m {
+                return byte_diff(a, b, usize(ctz(m)))
+            }
+
+            a += 32
+            b += 32
+        } else if strcmp_to_page_end(&a, &b, &result) {
+            return result
+        }
+    }
+}
+
+pub fn strcmp(left: *const u8, right: *const u8) -> i32 {
+    var a = left
+    var b = right
+
+    likely if both_in_page(a, b, 32) {
+        var m = same_and_nonzero(v32.load(a), v32.load(b)).movemask() + 1
+
+        likely if m {
+            return byte_diff(a, b, usize(ctz(m)))
+        }
+
+        if both_in_page(a, b, 128) {
+            m = same_and_nonzero(v32.load(a + 32), v32.load(b + 32)).movemask() + 1
+
+            if m {
+                return byte_diff(a, b, 32 + usize(ctz(m)))
+            }
+
+            m = same_and_nonzero(v32.load(a + 64), v32.load(b + 64)).movemask() + 1
+
+            if m {
+                return byte_diff(a, b, 64 + usize(ctz(m)))
+            }
+
+            m = same_and_nonzero(v32.load(a + 96), v32.load(b + 96)).movemask() + 1
+
+            if m {
+                return byte_diff(a, b, 96 + usize(ctz(m)))
+            }
+
+            let next = align_down(a + 128, 32)
+            b += next - a
+            a = next
+        } else {
+            a += 32
+            b += 32
+        }
+    } else {
+        var result: i32
+
+        if strcmp_block16(&a, &b, &result) {
+            return result
+        }
+    }
+
+    @tail
+    return str_table.strcmp_tail(a, b)
+}
+%else
+pub fn strcmp(left: *const u8, right: *const u8) -> i32 {
+    var a = left
+    var b = right
+
+    loop {
+        likely if both_in_page(a, b, 32) {
+            let x0 = v32.load(a)
+            let k0 = x0.eq_mask(v32.load(b), x0.nonzero_mask()) + 1
+
+            likely if k0 {
+                return byte_diff(a, b, usize(ctz(k0)))
+            }
+
+            if both_in_page(a, b, 32 + 3 * {{isa.BYTES}}) {
+                for step in 0..3 {
+                    let off = 32 + usize(step) * {{isa.BYTES}}
+                    let x = vec.load(a + off)
+                    let k = x.eq_mask(vec.load(b + off), x.nonzero_mask()) + 1
+
+                    if k {
+                        return byte_diff(a, b, off + usize(ctz(k)))
+                    }
+                }
+
+                let next = align_down(a + (32 + 3 * {{isa.BYTES}}), {{isa.BYTES}})
+                b += next - a
+                a = next
+            } else {
+                a += 32
+                b += 32
+            }
+
+            @tail
+            return str_table.strcmp_tail(a, b)
+        }
+
+        var n = page_left(a)
+        let nb = page_left(b)
+
+        if nb < n {
+            n = nb
+        }
+
+        if n > 32 {
+            n = 32
+        }
+
+        let km = bzhi(~0u32, u32(n))
+        let x = v32.mload(a, km)
+        let m = x.eq_mask(v32.mload(b, km), x.nonzero_mask()) + 1
+
+        if m && usize(ctz(m)) < n {
+            return byte_diff(a, b, usize(ctz(m)))
+        }
+
+        a += n
+        b += n
+    }
+}
+
+pub fn strcmp_tail(a_in: *const u8, b_in: *const u8) -> i32 {
+    var a = a_in
+    var b = b_in
+
+    %if isa.BYTES == 64
+    if page_left(a) >= 128 && page_left(b) >= 128 {
+        var x0 = vec.load(a)
+        var m = simd_stop_mask(x0, vec.load(b))
+
+        if m {
+            return byte_diff(a, b, usize(ctz(m)))
+        }
+
+        x0 = vec.load(a + 64)
+        m = simd_stop_mask(x0, vec.load(b + 64))
+
+        if m {
+            return byte_diff(a, b, 64 + usize(ctz(m)))
+        }
+
+        let step = usize(align_down(a, 64) + 128 - a)
+        a += step
+        b += step
+    }
+    %end
+
+    loop {
+        if !(usize(a) & ({{isa.BYTES}} - 1)) {
+            let la = page_left(a)
+            let lb = page_left(b)
+            let left = select(la < lb, la, lb)
+
+            if left >= {{isa.PACK4_BYTES}} {
+                var groups = left / {{isa.PACK4_BYTES}}
+
+                @iv(separate)
+                do {
+                    let x = pack4.loada(a)
+                    let y = pack4.load(b)
+                    let d0 = x[0] ^ y[0]
+                    let d1 = x[1] ^ y[1]
+                    let d2 = x[2] ^ y[2]
+                    let d3 = x[3] ^ y[3]
+                    let lo = x[0].min_u8(x[1]).min_u8(x[2].min_u8(x[3]))
+                    let d = (d0 | d1) | (d2 | d3)
+                    let k = d.zero_mask(lo.nonzero_mask()) + 1
+
+                    if k {
+                        var m = d0.zero_mask(x[0].nonzero_mask()) + 1
+
+                        if m {
+                            return byte_diff(a, b, usize(ctz(m)))
+                        }
+
+                        m = d1.zero_mask(x[1].nonzero_mask()) + 1
+
+                        if m {
+                            return byte_diff(a, b, {{isa.BYTES}} + usize(ctz(m)))
+                        }
+
+                        m = d2.zero_mask(x[2].nonzero_mask()) + 1
+
+                        if m {
+                            return byte_diff(a, b, {{2 * isa.BYTES}} + usize(ctz(m)))
+                        }
+
+                        return byte_diff(a, b, {{3 * isa.BYTES}} + usize(ctz(d3.zero_mask(x[3].nonzero_mask()) + 1)))
+                    }
+
+                    a += {{isa.PACK4_BYTES}}
+                    b += {{isa.PACK4_BYTES}}
+                    groups -= 1
+                } while groups
+
+                continue
+            }
+        }
+
+        var n = {{isa.BYTES}} - (usize(a) & ({{isa.BYTES}} - 1))
+        let lb = page_left(b)
+
+        if lb < n {
+            n = lb
+        }
+
+        let km = simd_low_mask(n)
+        let xv = vec.mload(a, km)
+        let m = simd_stop_mask(xv, vec.mload(b, km))
+
+        if m {
+            let i = usize(ctz(m))
+
+            if i < n {
+                return byte_diff(a, b, i)
+            }
+        }
+
+        a += n
+        b += n
+    }
+}
+%end

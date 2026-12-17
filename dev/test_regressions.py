@@ -917,6 +917,111 @@ pub fn bad_nonvoid(x: i32) -> i32 {
 }
 """)
 
+    def test_preprocessor_and_target(self):
+        from opt import codegen, lang as opt_lang, module as opt_module, pipeline, pp, source as opt_source
+
+        # 1. %for, %if/%elif/%else, %let, %macro/%call, {{expr}}, multi-line directives, defines, IsaInfo.
+        tmpl = """%% stripped preprocessor comment
+%let BASE = 16
+%macro emit_step(idx, step=1)
+    acc += {{idx * step}}
+%end
+%for isa in (
+    sse2,
+    evex,
+)
+@target({{isa}})
+pub fn f_{{isa}}(x: usize) -> usize {
+    var acc = x + {{isa.BYTES}} + {{BASE}}
+    %if isa.EVEX
+    %call emit_step(2, step=4)
+    %elif isa.BYTES == 16
+    %call emit_step(3)
+    %else
+    acc += 99
+    %end
+    %if defined('EXTRA')
+    acc += {{isa.PACK4_BYTES}}
+    %end
+    return acc
+}
+%end
+"""
+        lines = pp.preprocess(tmpl, path='demo.sk', defines={'EXTRA': '1'}, unit='evex')
+        expanded = '\n'.join(sl.text for sl in lines)
+        self.assertNotIn('stripped preprocessor comment', expanded)
+        self.assertIn('@target(sse2)', expanded)
+        self.assertIn('pub fn f_sse2(x: usize) -> usize {', expanded)
+        self.assertIn('var acc = x + 16 + 16', expanded)
+        self.assertIn('    acc += 3', expanded)
+        self.assertIn('    acc += 64', expanded)
+        self.assertIn('@target(evex)', expanded)
+        self.assertIn('pub fn f_evex(x: usize) -> usize {', expanded)
+        self.assertIn('var acc = x + 32 + 16', expanded)
+        self.assertIn('    acc += 8', expanded)
+        self.assertIn('    acc += 128', expanded)
+        # Source-map preserves exact original template line + active loop/macro context.
+        evex_acc8 = next(sl for sl in lines if 'acc += 8' in sl.text)
+        self.assertEqual(evex_acc8.path, 'demo.sk')
+        self.assertEqual(evex_acc8.line, 4)
+        self.assertIn('isa=evex', evex_acc8.context)
+        self.assertIn('emit_step', evex_acc8.context)
+
+        # 2. Compiler error inside expanded template reports original template line and context.
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'err.sk'
+            p.write_text("""%for isa in (sse2, evex)
+@target({{isa}})
+pub fn g_{{isa}}(x: i32) -> i32 {
+    %if isa.EVEX
+    return unknown_ident + x
+    %else
+    return x
+    %end
+}
+%end
+""")
+            with self.assertRaises(opt_source.Error) as ctx:
+                opt_lang.parse_file(p, isa='evex')
+            self.assertIn('err.sk:5:', str(ctx.exception))
+            self.assertIn('[isa=evex]', str(ctx.exception))
+
+        # 3. Preprocessor diagnostics: undefined name, mismatched %endfor, unclosed %for, private attr.
+        with self.assertRaisesRegex(opt_source.Error, 'undefined preprocessor name'):
+            pp.preprocess('let x = {{nope}}\n', path='t.sk')
+        with self.assertRaisesRegex(opt_source.Error, 'unclosed %for'):
+            pp.preprocess('%for i in range(2)\nlet x = {{i}}\n', path='t.sk')
+        with self.assertRaisesRegex(opt_source.Error, 'unexpected %endfor'):
+            pp.preprocess('%if true\nlet x = 1\n%endfor\n', path='t.sk')
+        with self.assertRaisesRegex(opt_source.Error, 'private attribute'):
+            pp.preprocess('let x = {{evex.__class__}}\n', path='t.sk')
+
+        # 4. @target unit ownership: compiling evex.sk emits only f_evex body; sse2.sk emits only f_sse2 body.
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            (tdir / 'common.sk').write_text("""%for isa in (sse2, evex)
+@target({{isa}})
+pub fn vec_bytes_{{isa}}(p: *const u8) -> usize {
+    let v = vec.load(p)
+    let m = v == 0
+    if m.any() {
+        return m.first()
+    }
+    return {{isa.BYTES}}
+}
+%end
+""")
+            (tdir / 'sse2.sk').write_text('')
+            (tdir / 'evex.sk').write_text('')
+            m_sse2 = opt_module.Module(tdir / 'sse2.sk', 'sse2', {})
+            pipeline.optimize(m_sse2)
+            self.assertEqual([f.name for f in m_sse2.emitted()], ['vec_bytes_sse2'])
+            m_evex = opt_module.Module(tdir / 'evex.sk', 'evex', {})
+            pipeline.optimize(m_evex)
+            self.assertEqual([f.name for f in m_evex.emitted()], ['vec_bytes_evex'])
+            mf, _, _ = codegen.compile_function(m_evex.emitted()[0], 'evex')
+            self.assertEqual(mf.isa, 'evex')
+
 
 if __name__ == '__main__':
     unittest.main()

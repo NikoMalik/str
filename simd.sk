@@ -111,7 +111,7 @@ fn spec_strcpy(dst: *noalias u8, src: *const noalias u8) -> dst {
     }
 }
 
-// Shared multi-ISA SIMD helpers & parameterized kernel templates (@isa).
+// Shared multi-ISA SIMD helpers & parameterized kernel templates (%for / @target).
 
 @inline
 fn simd_found_before(r: *const u8, end: *const u8) -> *void {
@@ -256,120 +256,61 @@ pub fn simd_fill_loop(d: *u8, v: vec, n: usize) -> *void {
 
 // 1-byte and 2-byte strspn / strcspn scanners across SSE2 (16B), AVX2/EVEX (32B), and EVEX-512 (64B).
 
-@isa(sse2, avx2, evex, evex512)
+%for isa in (sse2, avx2, evex, evex512)
+%for name, params, setup, expr in (
+    ('strcspn_1', 'c: u8',          'let needle = vec.splat(i8(c))',                              '(v == needle) | (v == 0)'),
+    ('strcspn_2', 'c0: u8, c1: u8', 'let n0 = vec.splat(i8(c0))\n    let n1 = vec.splat(i8(c1))', '(v == n0) | (v == n1) | (v == 0)'),
+    ('strspn_1',  'c: u8',          'let needle = vec.splat(i8(c))',                              'v != needle'),
+    ('strspn_2',  'c0: u8, c1: u8', 'let n0 = vec.splat(i8(c0))\n    let n1 = vec.splat(i8(c1))', '~((v == n0) | (v == n1))'),
+)
+@target({{isa}})
 @requires(from >= s)
-pub fn strcspn_1(from: *const u8, s: *const u8, c: u8) -> usize {
-    let needle = vec.splat(i8(c))
-    var a = align_down(from, vec.BYTES)
+pub fn {{name}}_{{isa}}(from: *const u8, s: *const u8, {{params}}) -> usize {
+    {{setup}}
+    var a = align_down(from, {{isa.BYTES}})
     var v = vec.loada(a)
-    var m = ((v == needle) | (v == 0)).after(from - a)
+    var m = ({{expr}}).after(from - a)
 
     if m.any() {
         return usize(from - s) + m.first()
     }
 
     loop {
-        a += vec.BYTES
+        a += {{isa.BYTES}}
         v = vec.loada(a)
-        m = (v == needle) | (v == 0)
+        m = {{expr}}
 
         if m.any() {
             return usize(a - s) + m.first()
         }
     }
 }
-
-@isa(sse2, avx2, evex, evex512)
-@requires(from >= s)
-pub fn strcspn_2(from: *const u8, s: *const u8, c0: u8, c1: u8) -> usize {
-    let n0 = vec.splat(i8(c0))
-    let n1 = vec.splat(i8(c1))
-    var a = align_down(from, vec.BYTES)
-    var v = vec.loada(a)
-    var m = ((v == n0) | (v == n1) | (v == 0)).after(from - a)
-
-    if m.any() {
-        return usize(from - s) + m.first()
-    }
-
-    loop {
-        a += vec.BYTES
-        v = vec.loada(a)
-        m = (v == n0) | (v == n1) | (v == 0)
-
-        if m.any() {
-            return usize(a - s) + m.first()
-        }
-    }
-}
-
-@isa(sse2, avx2, evex, evex512)
-@requires(from >= s)
-pub fn strspn_1(from: *const u8, s: *const u8, c: u8) -> usize {
-    let needle = vec.splat(i8(c))
-    var a = align_down(from, vec.BYTES)
-    var m = (vec.loada(a) != needle).after(from - a)
-
-    if m.any() {
-        return usize(from - s) + m.first()
-    }
-
-    loop {
-        a += vec.BYTES
-        m = vec.loada(a) != needle
-
-        if m.any() {
-            return usize(a - s) + m.first()
-        }
-    }
-}
-
-@isa(sse2, avx2, evex, evex512)
-@requires(from >= s)
-pub fn strspn_2(from: *const u8, s: *const u8, c0: u8, c1: u8) -> usize {
-    let n0 = vec.splat(i8(c0))
-    let n1 = vec.splat(i8(c1))
-    var a = align_down(from, vec.BYTES)
-    var v = vec.loada(a)
-    var m = (~((v == n0) | (v == n1))).after(from - a)
-
-    if m.any() {
-        return usize(from - s) + m.first()
-    }
-
-    loop {
-        a += vec.BYTES
-        v = vec.loada(a)
-        m = ~((v == n0) | (v == n1))
-
-        if m.any() {
-            return usize(a - s) + m.first()
-        }
-    }
-}
+%end
+%end
 
 // Unified strlen / strlen_tail / strnlen / memchr across AVX2, EVEX-256, and EVEX-512.
 
-@isa(avx2, evex, evex512)
+%for isa in (avx2, evex, evex512)
+@target({{isa}})
 @requires(a >= s)
-pub fn strlen_tail(a: *const u8, s: *const u8) -> usize {
-    let start = align_down(a, vec.BYTES)
+pub fn strlen_tail_{{isa}}(a: *const u8, s: *const u8) -> usize {
+    let start = align_down(a, {{isa.BYTES}})
     let first = (vec.loada(start) == 0).after(a - start)
 
     if first.any() {
         return usize(a - s) + first.first()
     }
 
-    var p = start + vec.BYTES
+    var p = start + {{isa.BYTES}}
 
-    while usize(p) & (pack4.BYTES - 1) {
+    while usize(p) & ({{isa.PACK4_BYTES}} - 1) {
         let m = vec.loada(p) == 0
 
         if m.any() {
             return usize(p - s) + m.first()
         }
 
-        p += vec.BYTES
+        p += {{isa.BYTES}}
     }
 
     loop {
@@ -379,19 +320,19 @@ pub fn strlen_tail(a: *const u8, s: *const u8) -> usize {
             return usize(p - s) + x.first_zero()
         }
 
-        p += pack4.BYTES
+        p += {{isa.PACK4_BYTES}}
     }
 }
 
-@isa(avx2, evex, evex512)
-pub fn strlen(s: *const u8) -> usize {
+@target({{isa}})
+pub fn strlen_{{isa}}(s: *const u8) -> usize {
     var m = vec.page_zero(s)
 
     likely if m.any() {
         return m.first()
     }
 
-    var a = align_down(s, vec.BYTES) + vec.BYTES
+    var a = align_down(s, {{isa.BYTES}}) + {{isa.BYTES}}
 
     for k in 0..3 {
         m = vec.loada(a) == 0
@@ -400,15 +341,15 @@ pub fn strlen(s: *const u8) -> usize {
             return usize(a - s) + m.first()
         }
 
-        a += vec.BYTES
+        a += {{isa.BYTES}}
     }
 
     @tail
     return str_table.strlen_tail(a, s)
 }
 
-@isa(avx2, evex, evex512)
-pub fn memchr(p: *const void, c: i32, n: usize) -> *void {
+@target({{isa}})
+pub fn memchr_{{isa}}(p: *const void, c: i32, n: usize) -> *void {
     let s: *const u8 = p
     let v = vec.splat(i8(c))
     var m: mask
@@ -420,10 +361,10 @@ pub fn memchr(p: *const void, c: i32, n: usize) -> *void {
     let left = page_left(s)
     var a: *const u8
 
-    likely if left >= vec.BYTES {
+    likely if left >= {{isa.BYTES}} {
         m = vec.load(s) == v
 
-        likely if n <= vec.BYTES {
+        likely if n <= {{isa.BYTES}} {
             let bm = m.keep_low(n)
             let hit = s + usize(tzcnt(bm.bits()))
             return select(bm.any(), hit, null)
@@ -433,9 +374,9 @@ pub fn memchr(p: *const void, c: i32, n: usize) -> *void {
             return s + m.first()
         }
 
-        a = align_down(s, vec.BYTES) + vec.BYTES
+        a = align_down(s, {{isa.BYTES}}) + {{isa.BYTES}}
     } else {
-        m = (vec.loada(align_down(s, vec.BYTES)) == v).after(usize(s) & (vec.BYTES - 1))
+        m = (vec.loada(align_down(s, {{isa.BYTES}})) == v).after(usize(s) & ({{isa.BYTES}} - 1))
 
         if m.any() {
             let i = m.first()
@@ -453,15 +394,15 @@ pub fn memchr(p: *const void, c: i32, n: usize) -> *void {
             return select(i < n, (s + i), null)
         }
 
-        if n <= left + vec.BYTES {
+        if n <= left + {{isa.BYTES}} {
             return null
         }
 
-        a = s + left + vec.BYTES
+        a = s + left + {{isa.BYTES}}
     }
 
     var rem = n - usize(a - s)
-    let steps: usize = 128 / vec.BYTES
+    let steps: usize = 128 / {{isa.BYTES}}
 
     for var k: usize = 0; k < steps; k += 1 {
         m = vec.loada(a) == v
@@ -471,12 +412,12 @@ pub fn memchr(p: *const void, c: i32, n: usize) -> *void {
             return select(i < rem, (a + i), null)
         }
 
-        if rem <= vec.BYTES {
+        if rem <= {{isa.BYTES}} {
             return null
         }
 
-        a += vec.BYTES
-        rem -= vec.BYTES
+        a += {{isa.BYTES}}
+        rem -= {{isa.BYTES}}
     }
 
     let from = a - 32
@@ -484,8 +425,8 @@ pub fn memchr(p: *const void, c: i32, n: usize) -> *void {
     return call_chr(from, u8(c), rest)
 }
 
-@isa(avx2, evex, evex512)
-pub fn strnlen(s: *const u8, n: usize) -> usize {
+@target({{isa}})
+pub fn strnlen_{{isa}}(s: *const u8, n: usize) -> usize {
     var m: mask
 
     if !n {
@@ -495,10 +436,10 @@ pub fn strnlen(s: *const u8, n: usize) -> usize {
     let left = page_left(s)
     var a: *const u8
 
-    likely if left >= vec.BYTES {
+    likely if left >= {{isa.BYTES}} {
         m = vec.load(s) == 0
 
-        if n < vec.BYTES {
+        if n < {{isa.BYTES}} {
             return usize(tzcnt(u64(m.bits()) | (1u64 << n)))
         }
 
@@ -506,13 +447,13 @@ pub fn strnlen(s: *const u8, n: usize) -> usize {
             return m.first()
         }
 
-        if n == vec.BYTES {
-            return vec.BYTES
+        if n == {{isa.BYTES}} {
+            return {{isa.BYTES}}
         }
 
-        a = align_down(s, vec.BYTES) + vec.BYTES
+        a = align_down(s, {{isa.BYTES}}) + {{isa.BYTES}}
     } else {
-        m = (vec.loada(align_down(s, vec.BYTES)) == 0).after(usize(s) & (vec.BYTES - 1))
+        m = (vec.loada(align_down(s, {{isa.BYTES}})) == 0).after(usize(s) & ({{isa.BYTES}} - 1))
 
         if m.any() {
             let i = m.first()
@@ -530,16 +471,16 @@ pub fn strnlen(s: *const u8, n: usize) -> usize {
             return select(i < n, i, n)
         }
 
-        if n <= left + vec.BYTES {
+        if n <= left + {{isa.BYTES}} {
             return n
         }
 
-        a = s + left + vec.BYTES
+        a = s + left + {{isa.BYTES}}
     }
 
     let off = usize(a - s)
 
-    likely if n - off > pack4.BYTES {
+    likely if n - off > {{isa.PACK4_BYTES}} {
         for k in 0..4 {
             m = vec.loada(a) == 0
 
@@ -547,7 +488,7 @@ pub fn strnlen(s: *const u8, n: usize) -> usize {
                 return usize(a - s) + m.first()
             }
 
-            a += vec.BYTES
+            a += {{isa.BYTES}}
         }
 
         @tail
@@ -562,20 +503,22 @@ pub fn strnlen(s: *const u8, n: usize) -> usize {
             return select(i < n, i, n)
         }
 
-        if usize(a - s) + vec.BYTES >= n {
+        if usize(a - s) + {{isa.BYTES}} >= n {
             return n
         }
 
-        a += vec.BYTES
+        a += {{isa.BYTES}}
     }
 
     return n
 }
+%end
 
-@isa(avx2, evex)
+%for isa in (avx2, evex)
+@target({{isa}})
 @requires(from >= s)
 @cold
-pub fn strnlen_large(s: *const u8, from: *const u8, n_in: usize) -> usize {
+pub fn strnlen_large_{{isa}}(s: *const u8, from: *const u8, n_in: usize) -> usize {
     var n = n_in
 
     if n > PTRDIFF_MAX {
@@ -583,40 +526,40 @@ pub fn strnlen_large(s: *const u8, from: *const u8, n_in: usize) -> usize {
     }
 
     let end = s + n
-    var a = align_down(from + 32, vec.BYTES)
+    var a = align_down(from + 32, {{isa.BYTES}})
 
-    while (usize(a) & (pack4.BYTES - 1)) && end - a >= vec.BYTES {
+    while (usize(a) & ({{isa.PACK4_BYTES}} - 1)) && end - a >= {{isa.BYTES}} {
         let m = vec.loada(a) == 0
 
         if m.any() {
             return usize(a - s) + m.first()
         }
 
-        a += vec.BYTES
+        a += {{isa.BYTES}}
     }
 
-    while end - a >= pack4.BYTES {
+    while end - a >= {{isa.PACK4_BYTES}} {
         let x = pack4.loada(a)
 
         if x.any_zero() {
             return usize(a - s) + x.first_zero()
         }
 
-        a += pack4.BYTES
+        a += {{isa.PACK4_BYTES}}
     }
 
-    while end - a >= vec.BYTES {
+    while end - a >= {{isa.BYTES}} {
         let m = vec.loada(a) == 0
 
         if m.any() {
             return usize(a - s) + m.first()
         }
 
-        a += vec.BYTES
+        a += {{isa.BYTES}}
     }
 
     if a < end {
-        let m = (vec.load(end - vec.BYTES) == 0).after(vec.BYTES - (end - a))
+        let m = (vec.load(end - {{isa.BYTES}}) == 0).after({{isa.BYTES}} - (end - a))
 
         if m.any() {
             return usize(a - s) + m.first()
@@ -625,12 +568,34 @@ pub fn strnlen_large(s: *const u8, from: *const u8, n_in: usize) -> usize {
 
     return n
 }
+%end
 
-// Unified EVEX-256 and EVEX-512 string & search kernels.
+// Unified EVEX-256 and EVEX-512 string, search & copy/move kernels.
 
-@isa(evex, evex512)
+@inline
+fn simd_stop_mask(x: vec, y: vec) -> mask {
+    return ~x.eq_mask(y, x.nonzero_mask())
+}
+
+@noinline
+@returns(d)
+fn simd_strcpy_long_tail(d: *u8, s: *const u8) -> *void {
+    let a = align_down(s, 16)
+    let m = zero_mask16(v16.loada(a)) >> (usize(s) & 15)
+
+    if m {
+        copy_small(d, s, usize(ctz(m)) + 1)
+        return d
+    }
+
+    @tail
+    return str_table.strcpy_long(d, s, a + 16)
+}
+
+%for isa in (evex, evex512)
+@target({{isa}})
 @kernel(chr, 4..63)
-pub fn chr_loop(s: *const u8, c: u8, n_in: usize) -> *void {
+pub fn chr_loop_{{isa}}(s: *const u8, c: u8, n_in: usize) -> *void {
     var n = n_in
 
     if n > PTRDIFF_MAX {
@@ -640,23 +605,23 @@ pub fn chr_loop(s: *const u8, c: u8, n_in: usize) -> *void {
     let v = vec.splat(i8(c))
     let end = s + n
     let from = align_down(s + 32, 16)
-    var a = align_down(from, vec.BYTES)
+    var a = align_down(from, {{isa.BYTES}})
     var m = (vec.loada(a) == v).clear_low(from - a)
 
     if m.any() {
         return simd_found_before(a + m.first(), end)
     }
 
-    a += vec.BYTES
+    a += {{isa.BYTES}}
 
-    while (usize(a) & (pack4.BYTES - 1)) && a < end {
+    while (usize(a) & ({{isa.PACK4_BYTES}} - 1)) && a < end {
         m = vec.loada(a) == v
 
         if m.any() {
             return simd_found_before(a + m.first(), end)
         }
 
-        a += vec.BYTES
+        a += {{isa.BYTES}}
     }
 
     while a < end {
@@ -666,14 +631,14 @@ pub fn chr_loop(s: *const u8, c: u8, n_in: usize) -> *void {
             return simd_found_before(a + x.first_zero(), end)
         }
 
-        a += pack4.BYTES
+        a += {{isa.PACK4_BYTES}}
     }
 
     return null
 }
 
-@isa(evex, evex512)
-pub fn strcmp(left: *const u8, right: *const u8) -> i32 {
+@target({{isa}})
+pub fn strcmp_{{isa}}(left: *const u8, right: *const u8) -> i32 {
     var a = left
     var b = right
 
@@ -686,9 +651,9 @@ pub fn strcmp(left: *const u8, right: *const u8) -> i32 {
                 return byte_diff(a, b, usize(ctz(k0)))
             }
 
-            if both_in_page(a, b, 32 + 3 * vec.BYTES) {
+            if both_in_page(a, b, 32 + 3 * {{isa.BYTES}}) {
                 for step in 0..3 {
-                    let off = 32 + usize(step) * vec.BYTES
+                    let off = 32 + usize(step) * {{isa.BYTES}}
                     let x = vec.load(a + off)
                     let k = x.eq_mask(vec.load(b + off), x.nonzero_mask()) + 1
 
@@ -697,7 +662,7 @@ pub fn strcmp(left: *const u8, right: *const u8) -> i32 {
                     }
                 }
 
-                let next = align_down(a + (32 + 3 * vec.BYTES), vec.BYTES)
+                let next = align_down(a + (32 + 3 * {{isa.BYTES}}), {{isa.BYTES}})
                 b += next - a
                 a = next
             } else {
@@ -733,17 +698,13 @@ pub fn strcmp(left: *const u8, right: *const u8) -> i32 {
     }
 }
 
-@inline
-fn simd_stop_mask(x: vec, y: vec) -> mask {
-    return ~x.eq_mask(y, x.nonzero_mask())
-}
-
-@isa(evex, evex512)
-pub fn strcmp_tail(a_in: *const u8, b_in: *const u8) -> i32 {
+@target({{isa}})
+pub fn strcmp_tail_{{isa}}(a_in: *const u8, b_in: *const u8) -> i32 {
     var a = a_in
     var b = b_in
 
-    if vec.BYTES == 64 && page_left(a) >= 128 && page_left(b) >= 128 {
+    %if isa.BYTES == 64
+    if page_left(a) >= 128 && page_left(b) >= 128 {
         var x0 = vec.load(a)
         var m = simd_stop_mask(x0, vec.load(b))
 
@@ -762,15 +723,16 @@ pub fn strcmp_tail(a_in: *const u8, b_in: *const u8) -> i32 {
         a += step
         b += step
     }
+    %end
 
     loop {
-        if !(usize(a) & (vec.BYTES - 1)) {
+        if !(usize(a) & ({{isa.BYTES}} - 1)) {
             let la = page_left(a)
             let lb = page_left(b)
             let left = select(la < lb, la, lb)
 
-            if left >= pack4.BYTES {
-                var groups = left / pack4.BYTES
+            if left >= {{isa.PACK4_BYTES}} {
+                var groups = left / {{isa.PACK4_BYTES}}
 
                 @iv(separate)
                 do {
@@ -794,20 +756,20 @@ pub fn strcmp_tail(a_in: *const u8, b_in: *const u8) -> i32 {
                         m = d1.zero_mask(x[1].nonzero_mask()) + 1
 
                         if m {
-                            return byte_diff(a, b, vec.BYTES + usize(ctz(m)))
+                            return byte_diff(a, b, {{isa.BYTES}} + usize(ctz(m)))
                         }
 
                         m = d2.zero_mask(x[2].nonzero_mask()) + 1
 
                         if m {
-                            return byte_diff(a, b, 2 * vec.BYTES + usize(ctz(m)))
+                            return byte_diff(a, b, {{2 * isa.BYTES}} + usize(ctz(m)))
                         }
 
-                        return byte_diff(a, b, 3 * vec.BYTES + usize(ctz(d3.zero_mask(x[3].nonzero_mask()) + 1)))
+                        return byte_diff(a, b, {{3 * isa.BYTES}} + usize(ctz(d3.zero_mask(x[3].nonzero_mask()) + 1)))
                     }
 
-                    a += pack4.BYTES
-                    b += pack4.BYTES
+                    a += {{isa.PACK4_BYTES}}
+                    b += {{isa.PACK4_BYTES}}
                     groups -= 1
                 } while groups
 
@@ -815,7 +777,7 @@ pub fn strcmp_tail(a_in: *const u8, b_in: *const u8) -> i32 {
             }
         }
 
-        var n = vec.BYTES - (usize(a) & (vec.BYTES - 1))
+        var n = {{isa.BYTES}} - (usize(a) & ({{isa.BYTES}} - 1))
         let lb = page_left(b)
 
         if lb < n {
@@ -839,29 +801,14 @@ pub fn strcmp_tail(a_in: *const u8, b_in: *const u8) -> i32 {
     }
 }
 
-@noinline
-@returns(d)
-fn simd_strcpy_long_tail(d: *u8, s: *const u8) -> *void {
-    let a = align_down(s, 16)
-    let m = zero_mask16(v16.loada(a)) >> (usize(s) & 15)
-
-    if m {
-        copy_small(d, s, usize(ctz(m)) + 1)
-        return d
-    }
-
-    @tail
-    return str_table.strcpy_long(d, s, a + 16)
-}
-
-@isa(evex, evex512)
+@target({{isa}})
 @returns(dst)
-pub fn strcpy(dst: *u8, src: *const u8) -> *u8 {
+pub fn strcpy_{{isa}}(dst: *u8, src: *const u8) -> *u8 {
     let s = src
     let d = dst
     let left = page_left(s)
 
-    likely if left >= vec.BYTES {
+    likely if left >= {{isa.BYTES}} {
         let v = vec.load(s)
         var m = v == 0
 
@@ -871,7 +818,7 @@ pub fn strcpy(dst: *u8, src: *const u8) -> *u8 {
         }
 
         store(d, v)
-        var a = align_down(s, vec.BYTES) + vec.BYTES
+        var a = align_down(s, {{isa.BYTES}}) + {{isa.BYTES}}
 
         for j in 0..3 {
             let y = vec.loada(a)
@@ -879,17 +826,18 @@ pub fn strcpy(dst: *u8, src: *const u8) -> *u8 {
 
             if my {
                 let n = usize(a - s) + usize(ctz(my)) + 1
-                store(d + n - vec.BYTES, vec.load(s + n - vec.BYTES))
+                store(d + n - {{isa.BYTES}}, vec.load(s + n - {{isa.BYTES}}))
                 return dst
             }
 
             store(d + (a - s), y)
-            a += vec.BYTES
+            a += {{isa.BYTES}}
         }
 
         @tail
         return str_table.strcpy_long(d, s, a)
-    } else if vec.BYTES == 32 && left >= 16 {
+    %if isa.BYTES == 32
+    } else if left >= 16 {
         let v = v16.load(s)
         let m = u32(v.zero_mask())
 
@@ -897,11 +845,69 @@ pub fn strcpy(dst: *u8, src: *const u8) -> *u8 {
             store_prefix(d, s, v, usize(ctz(m)) + 1)
             return dst
         }
+    %end
     }
 
     @tail
     return simd_strcpy_long_tail(d, s)
 }
+
+@target({{isa}})
+@returns(dst)
+pub fn memcpy_{{isa}}(dst: *void, src: *const void, n: usize) -> *void {
+    let d: *u8 = dst
+    let s: *const u8 = src
+
+    if n <= 32 {
+        copy_small(d, s, n)
+    } else if n <= 64 {
+        let x = v32.load(s)
+        let y = v32.load(s + n - 32)
+        store(d, x)
+        store(d + n - 32, y)
+    } else if n <= 128 {
+        simd_copy_128(d, s, n)
+    } else if n <= 256 {
+        simd_copy_256(d, s, n)
+    } else if n <= 512 {
+        simd_copy_512(d, s, n)
+    } else {
+        return call_copy_no(d, s, n)
+    }
+
+    return dst
+}
+
+@target({{isa}})
+@returns(dst)
+pub fn memmove_{{isa}}(dst: *void, src: *const void, n: usize) -> *void {
+    let d: *u8 = dst
+    let s: *const u8 = src
+
+    if n <= 32 {
+        copy_small(d, s, n)
+    } else if n <= 64 {
+        let x = v32.load(s)
+        let y = v32.load(s + n - 32)
+        store(d, x)
+        store(d + n - 32, y)
+    } else if n <= 128 {
+        simd_copy_128(d, s, n)
+    } else if n <= 256 {
+        simd_copy_256(d, s, n)
+    } else if n <= 512 {
+        simd_copy_512(d, s, n)
+    } else if overlap_back(d, s, n) {
+        return call_copy_ob(d, s, n)
+    } else if overlap_forth(d, s, n) {
+        return call_copy_of(d, s, n)
+    } else {
+        return call_copy_no(d, s, n)
+    }
+
+    return dst
+}
+%end
 
 @noinline
 fn simd_strcat_long(dst: *u8, src: *const u8) -> dst {
@@ -909,13 +915,13 @@ fn simd_strcat_long(dst: *u8, src: *const u8) -> dst {
     return dst
 }
 
-@isa(evex)
+@target(evex)
 @returns(dst)
-pub fn strcat(dst: *u8, src: *const u8) -> *u8 {
+pub fn strcat_evex(dst: *u8, src: *const u8) -> *u8 {
     let d: *const u8 = dst
     let s = src
 
-    likely if both_in_page(d, s, vec.BYTES) {
+    likely if both_in_page(d, s, 32) {
         let md = vec.load(d) == 0
 
         likely if md.any() {
@@ -935,89 +941,77 @@ pub fn strcat(dst: *u8, src: *const u8) -> *u8 {
 
 // Unified loop/streaming copy & fill size-class kernels (all AVX2+ entries jump here for n > 512, k >= 9).
 
-@isa(avx2, evex)
+%for isa in (avx2, evex, evex512)
+%for fam, helper in (
+    ('copy_no', 'simd_copy_forward'),
+    ('copy_of', 'simd_copy_forward'),
+    ('copy_ob', 'simd_copy_backward'),
+)
+@target({{isa}})
+@kernel({{fam}}, 9..63)
+@returns(d)
+pub fn {{fam}}_loop_{{isa}}(d: *u8, s: *const u8, n: usize) -> *void {
+    return {{helper}}(d, s, n)
+}
+%end
+
+@target({{isa}})
 @kernel(copy_no, 9..63)
 @returns(d)
-pub fn copy_no_loop(d: *u8, s: *const u8, n: usize) -> *void {
-    return simd_copy_forward(d, s, n)
-}
-
-@isa(avx2, evex)
-@kernel(copy_of, 9..63)
-@returns(d)
-pub fn copy_of_loop(d: *u8, s: *const u8, n: usize) -> *void {
-    return simd_copy_forward(d, s, n)
-}
-
-@isa(avx2, evex)
-@kernel(copy_ob, 9..63)
-@returns(d)
-pub fn copy_ob_loop(d: *u8, s: *const u8, n: usize) -> *void {
-    return simd_copy_backward(d, s, n)
-}
-
-@isa(avx2, evex, evex512)
-@kernel(copy_no, 9..63)
-@returns(d)
-pub fn copy_no_nt(d: *u8, s: *const u8, n: usize) -> *void {
+pub fn copy_no_nt_{{isa}}(d: *u8, s: *const u8, n: usize) -> *void {
     let h0 = vec.load(s)
-    var h1 = h0
-
-    if vec.BYTES == 32 {
-        h1 = vec.load(s + 32)
-    }
-
-    let tail = pack4.load(s + n - pack4.BYTES)
+    %if isa.BYTES == 32
+    let h1 = vec.load(s + 32)
+    %end
+    let tail = pack4.load(s + n - {{isa.PACK4_BYTES}})
     let skew = 64 - (usize(d) & 63)
     var dp = d + skew
-    let end = d + n - pack4.BYTES
+    let end = d + n - {{isa.PACK4_BYTES}}
     var sp = s + skew
 
     @unroll(1)
     while dp < end {
         stream(dp, pack4.load(sp))
-        dp += pack4.BYTES
-        sp += pack4.BYTES
+        dp += {{isa.PACK4_BYTES}}
+        sp += {{isa.PACK4_BYTES}}
     }
 
     sfence()
     store(end, tail)
     store(d, h0)
-
-    if vec.BYTES == 32 {
-        store(d + 32, h1)
-    }
-
+    %if isa.BYTES == 32
+    store(d + 32, h1)
+    %end
     return d
 }
 
-@isa(avx2, evex)
+@target({{isa}})
 @kernel(fill, 9..63)
 @returns(d)
-pub fn fill_loop(d: *u8, c: i32, n: usize) -> *void {
+pub fn fill_loop_{{isa}}(d: *u8, c: i32, n: usize) -> *void {
     return simd_fill_loop(d, vec.splat(i8(c)), n)
 }
 
-@isa(avx2, evex, evex512)
+@target({{isa}})
 @kernel(fill, 9..63)
 @returns(d)
-pub fn fill_nt(d: *u8, c: i32, n: usize) -> *void {
+pub fn fill_nt_{{isa}}(d: *u8, c: i32, n: usize) -> *void {
     let p4 = pack4.splat(i8(c))
-    let end = d + n - pack4.BYTES
+    let end = d + n - {{isa.PACK4_BYTES}}
     var p: *u8 = align_down(d, 64) + 64
     store(d, p4[0])
-
-    if vec.BYTES == 32 {
-        store(d + 32, p4[0])
-    }
+    %if isa.BYTES == 32
+    store(d + 32, p4[0])
+    %end
 
     @unroll(1)
     while p < end {
         stream(p, p4)
-        p += pack4.BYTES
+        p += {{isa.PACK4_BYTES}}
     }
 
     sfence()
     store(end, p4)
     return d
 }
+%end

@@ -4,7 +4,8 @@ from dataclasses import dataclass
 class Error(Exception):
     def __init__(self, token, message):
         self.token, self.message = token, message
-        super().__init__('%s:%d:%d: %s' % (token.path, token.line, token.column, message))
+        ctx = (' [%s]' % token.context) if token.context else ''
+        super().__init__('%s:%d:%d%s: %s' % (token.path, token.line, token.column, ctx, message))
 
 
 @dataclass(frozen=True)
@@ -14,6 +15,7 @@ class Token:
     path: str = '<builtin>'
     line: int = 1
     column: int = 1
+    context: str = ''
 
     def error(self, message):
         raise Error(self, message)

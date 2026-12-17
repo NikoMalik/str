@@ -39,101 +39,30 @@ struct str_table {
     scan_tables: usize,
 }
 
+%for fam, params, args, ret in (
+    ('copy_no', 'd: *u8, s: *const u8, n: usize',       'd, s, n', '*void'),
+    ('copy_of', 'd: *u8, s: *const u8, n: usize',       'd, s, n', '*void'),
+    ('copy_ob', 'd: *u8, s: *const u8, n: usize',       'd, s, n', '*void'),
+    ('fill',    'd: *u8, c: i32, n: usize',             'd, c, n', '*void'),
+    ('cmp',     'a: *const u8, b: *const u8, n: usize', 'a, b, n', 'i32'),
+    ('chr',     's: *const u8, c: u8, n: usize',        's, c, n', '*void'),
+)
 @inline
-pub fn call_copy_no(d: *u8, s: *const u8, n: usize) -> *void {
-    likely if n <= str_table.copy_no_cut[0] {
+pub fn call_{{fam}}({{params}}) -> {{ret}} {
+    likely if n <= str_table.{{fam}}_cut[0] {
         @tail
-        return str_table.copy_no[0](d, s, n)
+        return str_table.{{fam}}[0]({{args}})
     }
 
-    if n <= str_table.copy_no_cut[1] {
+    if n <= str_table.{{fam}}_cut[1] {
         @tail
-        return str_table.copy_no[1](d, s, n)
+        return str_table.{{fam}}[1]({{args}})
     }
 
     @tail
-    return str_table.copy_no[2](d, s, n)
+    return str_table.{{fam}}[2]({{args}})
 }
-
-@inline
-pub fn call_copy_of(d: *u8, s: *const u8, n: usize) -> *void {
-    likely if n <= str_table.copy_of_cut[0] {
-        @tail
-        return str_table.copy_of[0](d, s, n)
-    }
-
-    if n <= str_table.copy_of_cut[1] {
-        @tail
-        return str_table.copy_of[1](d, s, n)
-    }
-
-    @tail
-    return str_table.copy_of[2](d, s, n)
-}
-
-@inline
-pub fn call_copy_ob(d: *u8, s: *const u8, n: usize) -> *void {
-    likely if n <= str_table.copy_ob_cut[0] {
-        @tail
-        return str_table.copy_ob[0](d, s, n)
-    }
-
-    if n <= str_table.copy_ob_cut[1] {
-        @tail
-        return str_table.copy_ob[1](d, s, n)
-    }
-
-    @tail
-    return str_table.copy_ob[2](d, s, n)
-}
-
-@inline
-pub fn call_fill(d: *u8, c: i32, n: usize) -> *void {
-    likely if n <= str_table.fill_cut[0] {
-        @tail
-        return str_table.fill[0](d, c, n)
-    }
-
-    if n <= str_table.fill_cut[1] {
-        @tail
-        return str_table.fill[1](d, c, n)
-    }
-
-    @tail
-    return str_table.fill[2](d, c, n)
-}
-
-@inline
-pub fn call_cmp(a: *const u8, b: *const u8, n: usize) -> i32 {
-    likely if n <= str_table.cmp_cut[0] {
-        @tail
-        return str_table.cmp[0](a, b, n)
-    }
-
-    if n <= str_table.cmp_cut[1] {
-        @tail
-        return str_table.cmp[1](a, b, n)
-    }
-
-    @tail
-    return str_table.cmp[2](a, b, n)
-}
-
-@inline
-pub fn call_chr(s: *const u8, c: u8, n: usize) -> *void {
-    likely if n <= str_table.chr_cut[0] {
-        @tail
-        return str_table.chr[0](s, c, n)
-    }
-
-    if n <= str_table.chr_cut[1] {
-        @tail
-        return str_table.chr[1](s, c, n)
-    }
-
-    @tail
-    return str_table.chr[2](s, c, n)
-}
+%end
 
 // shared helpers
 @inline

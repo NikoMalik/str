@@ -75,60 +75,6 @@ pub fn memcmp_evex(pa: *const void, pb: *const void, n: usize) -> i32 {
 }
 
 @returns(dst)
-pub fn memcpy_evex(dst: *void, src: *const void, n: usize) -> *void {
-    let d: *u8 = dst
-    let s: *const u8 = src
-
-    if n <= 32 {
-        copy_small(d, s, n)
-    } else if n <= 64 {
-        let x = v32.load(s)
-        let y = v32.load(s + n - 32)
-        store(d, x)
-        store(d + n - 32, y)
-    } else if n <= 128 {
-        simd_copy_128(d, s, n)
-    } else if n <= 256 {
-        simd_copy_256(d, s, n)
-    } else if n <= 512 {
-        simd_copy_512(d, s, n)
-    } else {
-        return call_copy_no(d, s, n)
-    }
-
-    return dst
-}
-
-@returns(dst)
-pub fn memmove_evex(dst: *void, src: *const void, n: usize) -> *void {
-    let d: *u8 = dst
-    let s: *const u8 = src
-
-    if n <= 32 {
-        copy_small(d, s, n)
-    } else if n <= 64 {
-        let x = v32.load(s)
-        let y = v32.load(s + n - 32)
-        store(d, x)
-        store(d + n - 32, y)
-    } else if n <= 128 {
-        simd_copy_128(d, s, n)
-    } else if n <= 256 {
-        simd_copy_256(d, s, n)
-    } else if n <= 512 {
-        simd_copy_512(d, s, n)
-    } else if overlap_back(d, s, n) {
-        return call_copy_ob(d, s, n)
-    } else if overlap_forth(d, s, n) {
-        return call_copy_of(d, s, n)
-    } else {
-        return call_copy_no(d, s, n)
-    }
-
-    return dst
-}
-
-@returns(dst)
 pub fn memset_evex(dst: *void, c: i32, n: usize) -> *void {
     let d: *u8 = dst
 

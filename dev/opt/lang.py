@@ -7,6 +7,7 @@ from pathlib import Path
 from . import ctype as T
 from .builtins import BUILTINS
 from .ast import Decl, Expr, Init, Stmt, Unit, cast, const, decay
+from .pp import preprocess
 from .source import Error, Token, literal
 
 _TOKEN = re.compile(
@@ -58,21 +59,30 @@ ISA_CONF = {
 UNIT_STEMS = {'sse2', 'sse42', 'avx2', 'evex', 'evex512', 'dispatch', 'derived'}
 
 
-def lex_sk(text, path='<string>'):
+def lex_sk_lines(source_lines):
+    if not source_lines:
+        return []
+    text = '\n'.join(sl.text for sl in source_lines)
     tokens = []
-    line, col, pos = 1, 1, 0
+    line_idx, col, pos = 0, 1, 0
+    n_lines = len(source_lines)
     while pos < len(text):
+        sl = source_lines[line_idx if line_idx < n_lines else n_lines - 1]
         m = _TOKEN.match(text, pos)
         if m is None:
-            Token('', text[pos], str(path), line, col).error('unrecognized character %r' % text[pos])
+            Token('', text[pos], sl.path, sl.line, col, sl.context).error('unrecognized character %r' % text[pos])
         kind, value = m.lastgroup, m.group()
         if kind not in ('space', 'newline', 'comment'):
-            tokens.append(Token(kind, value, str(path), line, col))
+            tokens.append(Token(kind, value, sl.path, sl.line, col, sl.context))
         count = value.count('\n')
-        line += count
+        line_idx += count
         col = len(value.rsplit('\n', 1)[-1]) + 1 if count else col + len(value)
         pos = m.end()
     return tokens
+
+
+def lex_sk(text, path='<string>'):
+    return lex_sk_lines(preprocess(text, path=str(path)))
 
 
 def parse_number(token):
@@ -109,7 +119,8 @@ class SKParser:
     def __init__(self, path, defines=None, includes=None, isa='sse2'):
         self.path = Path(path).resolve()
         self.unit_isa = isa if isa in ISA_CONF else 'sse2'
-        self.defines = set(k for k, v in (defines or {}).items() if str(v) not in ('0', ''))
+        self._raw_defines = dict(defines or {})
+        self.defines = set(k for k, v in self._raw_defines.items() if str(v) not in ('0', ''))
         self.includes = [Path(p).absolute() for p in (includes or ())]
         self.dependencies = {self.path}
         self.current_file = self.path
@@ -264,7 +275,12 @@ class SKParser:
         paths.sort(key=rank)
         for p in paths:
             self.dependencies.add(p)
-        sources = [(p, [*lex_sk(p.read_text(), str(p)), Token('eof', '', str(p))]) for p in paths]
+        def load_tokens(p, text=None):
+            src_text = p.read_text() if text is None else text
+            slines = preprocess(src_text, path=str(p), defines=self._raw_defines, unit=self.unit_isa)
+            return [*lex_sk_lines(slines), Token('eof', '', str(p))]
+
+        sources = [(p, load_tokens(p)) for p in paths]
         has_configs = any(p.stem == 'configs' for p, _ in sources)
         owned = {self.path}
         if self.path.stem == 'dispatch':
@@ -279,7 +295,7 @@ class SKParser:
                 import rules
                 cfg_path = (pkg_dir / 'configs.sk').resolve()
                 text = rules.make(pkg_dir)
-                sources.append((cfg_path, [*lex_sk(text, str(cfg_path)), Token('eof', '', str(cfg_path))]))
+                sources.append((cfg_path, load_tokens(cfg_path, text)))
                 owned.add(cfg_path)
                 has_configs = True
         return sources, owned, has_configs
@@ -439,7 +455,7 @@ class SKParser:
             self.current_file, self.tokens, self.i = fpath, toks, start
             self.parse_global(storage, attrs, readonly)
 
-        # Pass 2B: owned / matching @isa function bodies + demand-loaded shared helpers.
+        # Pass 2B: owned / matching @target function bodies + demand-loaded shared helpers.
         while self.work_bodies:
             fpath, toks, body_idx, decl, target_isa, opt_w, req_tok_groups = self.work_bodies.pop(0)
             self.current_file, self.tokens, self.i = fpath, toks, body_idx
@@ -492,27 +508,21 @@ class SKParser:
                 hi = const(self.expr())
                 self.expect(')')
                 attrs['kernel'] = (fam, lo, hi)
-            elif name.text == 'isa':
+            elif name.text == 'target':
                 self.expect('(')
-                isa_list = []
-                if not self.take(')'):
-                    while True:
-                        iname = self.ident()
-                        if iname.text not in ISA_CONF:
-                            iname.error('unknown ISA %r in @isa' % iname.text)
-                        opt_w = None
-                        if self.take(':'):
-                            if self.token.text == 'W' and self.tokens[self.i + 1].text == '=':
-                                self.i += 2
-                            we = self.expr()
-                            opt_w = const(we)
-                            if opt_w not in (16, 32, 64):
-                                we.token.error('@isa width must be 16, 32, or 64')
-                        isa_list.append((iname.text, opt_w))
-                        if self.take(')'):
-                            break
-                        self.expect(',')
-                attrs['isa_list'] = isa_list
+                iname = self.ident()
+                if iname.text not in ISA_CONF:
+                    iname.error('unknown ISA %r in @target' % iname.text)
+                opt_w = None
+                if self.take(':'):
+                    if self.token.text == 'W' and self.tokens[self.i + 1].text == '=':
+                        self.i += 2
+                    we = self.expr()
+                    opt_w = const(we)
+                    if opt_w not in (16, 32, 64):
+                        we.token.error('@target width must be 16, 32, or 64')
+                self.expect(')')
+                attrs['target'] = (iname.text, opt_w)
             elif name.text == 'requires':
                 self.expect('(')
                 start = self.i
@@ -728,30 +738,26 @@ class SKParser:
         return conds, disjoint, param_aligns
 
     def _pass1_fn(self, fpath, toks, start, attrs, storage, is_pub, is_internal, is_owned):
-        isa_list = attrs.pop('isa_list', None)
-        if isa_list:
+        target = attrs.pop('target', None)
+        if target:
+            target_isa, opt_w = target
             saved_isa = (self.active_isa, self.active_w)
-            for target_isa, opt_w in isa_list:
-                self.i = start
-                self.set_active_isa(target_isa, opt_w)
-                sub_attrs = dict(attrs)
-                if 'requires_toks' in attrs:
-                    sub_attrs['requires_toks'] = list(attrs['requires_toks'])
-                fn_name, fn_ty, name, params, fn_attrs, req_tok_groups, has_body = self._parse_fn_sig(sub_attrs, isa_suffix=target_isa)
-                want_body = (self.path.stem == target_isa) or (self.path.stem not in UNIT_STEMS and target_isa == self.unit_isa)
-                if has_body and want_body:
-                    d = self.bind(Decl(fn_name, fn_ty, name, storage, fn_attrs, params))
-                    if d not in self.declarations:
-                        self.declarations.append(d)
-                    d.params = params
-                    self.parsed_bodies.add(d)
-                    self.work_bodies.append((fpath, toks, self.i, d, target_isa, opt_w, req_tok_groups))
-                else:
-                    ext_storage = (storage - {'static', 'inline'}) | {'extern'}
-                    d = self.bind(Decl(fn_name, fn_ty, name, frozenset(ext_storage), fn_attrs, params))
-                    if d not in self.declarations:
-                        self.declarations.append(d)
-            self.set_active_isa(saved_isa[0])
+            self.set_active_isa(target_isa, opt_w)
+            fn_name, fn_ty, name, params, fn_attrs, req_tok_groups, has_body = self._parse_fn_sig(attrs)
+            want_body = (self.path.stem == target_isa) or (self.path.stem not in UNIT_STEMS and target_isa == self.unit_isa)
+            if has_body and want_body:
+                d = self.bind(Decl(fn_name, fn_ty, name, storage, fn_attrs, params))
+                if d not in self.declarations:
+                    self.declarations.append(d)
+                d.params = params
+                self.parsed_bodies.add(d)
+                self.work_bodies.append((fpath, toks, self.i, d, target_isa, opt_w, req_tok_groups))
+            else:
+                ext_storage = (storage - {'static', 'inline'}) | {'extern'}
+                d = self.bind(Decl(fn_name, fn_ty, name, frozenset(ext_storage), fn_attrs, params))
+                if d not in self.declarations:
+                    self.declarations.append(d)
+            self.set_active_isa(saved_isa[0], saved_isa[1])
             return
 
         if attrs.get('spec'):
@@ -811,11 +817,9 @@ class SKParser:
         else:
             self.lazy_bodies[d] = (fpath, toks, self.i, req_tok_groups)
 
-    def _parse_fn_sig(self, attrs, isa_suffix=None):
+    def _parse_fn_sig(self, attrs):
         name = self.ident()
         fn_name = name.text
-        if isa_suffix and not fn_name.endswith('_' + isa_suffix):
-            fn_name = fn_name + '_' + isa_suffix
         self.expect('(')
         params = []
         if not self.take(')'):

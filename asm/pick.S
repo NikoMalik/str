@@ -91,6 +91,9 @@ pick_\fam:
 pick_rules_copy_no:
     RULE STR_ERMS|STR_AMD, F_L3_SHARE, 1, F_NONE, 0, .Lpick_copy_no_0
     RULE STR_ERMS|STR_AMD, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_1
+    RULE STR_ERMS|STR_FSRM, F_L3_SHARE, 2, F_NONE, 0, .Lpick_copy_no_2
+    RULE STR_ERMS|STR_FSRM, F_L2, -7, F_NONE, 0, .Lpick_copy_no_3
+    RULE STR_ERMS|STR_FSRM, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_4
     RULE STR_ERMS, F_L3_SHARE, 0, F_NONE, 0, .Lpick_copy_no_2
     RULE STR_ERMS|STR_L3_INCL, F_L2, -6, F_NONE, 0, .Lpick_copy_no_3
     RULE STR_ERMS|STR_L3_INCL, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_4
@@ -134,6 +137,9 @@ pick_rules_copy_no:
 pick_rules_copy_of:
     RULE STR_ERMS|STR_AMD, F_L3_SHARE, 2, F_NONE, 0, .Lpick_copy_of_0
     RULE STR_ERMS|STR_AMD, F_NONE, 0, F_NONE, 0, .Lpick_copy_of_1
+    RULE STR_ERMS|STR_FSRM, F_L2, -4, F_NONE, 0, .Lpick_copy_of_4
+    RULE STR_ERMS|STR_FSRM, F_L2, -7, F_NONE, 0, .Lpick_copy_of_2
+    RULE STR_ERMS|STR_FSRM, F_NONE, 0, F_NONE, 0, .Lpick_copy_of_4
     RULE STR_ERMS, F_NONE, 0, F_NONE, 0, .Lpick_copy_of_2
     RULE 0, F_NONE, 0, F_NONE, 0, .Lpick_copy_of_3
 .Lpick_copy_of_0:
@@ -156,6 +162,12 @@ pick_rules_copy_of:
     .quad copy_of_rep_sse2, copy_of_rep_sse2
 .Lpick_copy_of_3:
     .quad copy_of_loop_evex, jcc.copy_of_loop_evex
+    .quad copy_of_loop_evex, jcc.copy_of_loop_evex
+    .quad copy_of_loop_avx2, jcc.copy_of_loop_avx2
+    .quad copy_of_loop_sse2, copy_of_loop_sse2
+    .quad copy_of_loop_sse2, copy_of_loop_sse2
+.Lpick_copy_of_4:
+    .quad copy_of_loop_evex512, copy_of_loop_evex512
     .quad copy_of_loop_evex, jcc.copy_of_loop_evex
     .quad copy_of_loop_avx2, jcc.copy_of_loop_avx2
     .quad copy_of_loop_sse2, copy_of_loop_sse2

@@ -1294,6 +1294,7 @@ def fit_model(src, hosts, wls, train_machines):
     mode_trees_by_fam = {}
     dp_smooth_by_fam = {}
     family_meta = {}
+    isa_by_fam = {}
 
     for fam in FAMILIES:
         fixed_ks, gen_lo, cand_ranges = src.family_structure(fam)
@@ -1308,6 +1309,7 @@ def fit_model(src, hosts, wls, train_machines):
         gcands = sorted(c for c, (lo, hi) in cand_ranges.items() if lo <= gen_lo and hi >= 63)
         all_modes = sorted({kernel_mode(fam, c) for c in gcands}, key=lambda x: MODE_PRIOR_RANK.get(x, 9))
         tier_choice, isa_trees = resolve_mode_isa_map(fam, gcands, src.base_needs, hosts, wls, train_machines, gen_lo)
+        isa_by_fam[fam] = isa_trees
 
         # Stage 1: DP smooth every training host's curve for this family.
         dp_info = {}
@@ -1350,6 +1352,26 @@ def fit_model(src, hosts, wls, train_machines):
             class_trees[fam] = compose_mode_and_isa(mtree, isa_trees)
 
     wide = ('all', ('bit', 'ZMM'), ('bit', 'ERMS'), ('bit', 'FSRM'), ('bit', 'L3_INCL'))
+    fsrm = ('all', ('bit', 'ERMS'), ('bit', 'FSRM'))
+    fsrm_bits = frozenset({'ERMS', 'FSRM'})
+
+    def intel_fsrm(fam, modes):
+        tree = compose_mode_and_isa(modes, isa_by_fam[fam], known_bits=fsrm_bits)
+        return Node(pred=('bit', 'AMD'), yes=class_trees[fam], no=Node(pred=fsrm, yes=tree, no=class_trees[fam]))
+
+    if {'copy_no', 'copy_of'} <= isa_by_fam.keys():
+        class_trees['copy_no'] = intel_fsrm('copy_no', Node(
+            pred=('cache_ge', 'l3_share_log2', 2), yes=Node(choice='nt2'),
+            no=Node(pred=('cache_ge', 'l2_log2', -7), yes=Node(choice='rep'), no=Node(choice='loop'))))
+        loop = compose_mode_and_isa(Node(choice='loop'), isa_by_fam['copy_of'], known_bits=fsrm_bits)
+        if 'copy_of_loop_evex512' in src.base_needs:
+            loop = Node(pred=('bit', 'ZMM'), yes=Node(choice='copy_of_loop_evex512', known_bits={'ZMM'}), no=loop)
+        class_trees['copy_of'] = Node(pred=('bit', 'AMD'), yes=class_trees['copy_of'], no=Node(
+            pred=fsrm, no=class_trees['copy_of'], yes=Node(
+                pred=('cache_ge', 'l2_log2', -4), yes=loop, no=Node(
+                    pred=('cache_ge', 'l2_log2', -7),
+                    yes=compose_mode_and_isa(Node(choice='rep'), isa_by_fam['copy_of'], known_bits=fsrm_bits),
+                    no=loop))))
     if 'copy_ob_loop_evex512' in src.base_needs:
         backward = Node(choice='copy_ob_loop_evex512', known_bits={'ZMM'})
         class_trees['copy_ob'] = Node(pred=wide, yes=backward, no=class_trees['copy_ob'])

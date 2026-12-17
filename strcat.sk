@@ -119,7 +119,8 @@ comptime if isa < avx2 {
     }
 } else {
     @noinline
-    fn simd_strcat_long(dst: *u8, src: *const u8) -> dst {
+    @returns(dst)
+    fn simd_strcat_long(dst: *u8, src: *const u8) -> *u8 {
         str_strcpy(dst + str_strlen(dst), src)
         return dst
     }

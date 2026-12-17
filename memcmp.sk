@@ -62,20 +62,17 @@ fn ne_mask64(a: *const u8, b: *const u8) -> u64 {
 
 @inline
 fn cmp_vec(a: *const u8, b: *const u8, off: usize, out: *i32) -> bool {
+    var m: mask
+
     comptime if isa.EVEX {
-        let m = vec.load(a + off) != vec.load(b + off)
-
-        if m.any() {
-            *out = byte_diff(a, b, off + m.first())
-            return true
-        }
+        m = vec.load(a + off) != vec.load(b + off)
     } else {
-        let m = (vec.load(a + off) == vec.load(b + off)).clear()
+        m = (vec.load(a + off) == vec.load(b + off)).clear()
+    }
 
-        if m.any() {
-            *out = byte_diff(a, b, off + m.first())
-            return true
-        }
+    if m.any() {
+        *out = byte_diff(a, b, off + m.first())
+        return true
     }
 
     return false

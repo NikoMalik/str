@@ -3,15 +3,28 @@ const PAGE_MASK: usize = PAGE_SIZE - 1
 const STR_REGIMES: usize = 3
 const STR_CUTS: usize = 2
 
+comptime if isa.EVEX {
+    type H32 = v32
+} else {
+    type H32 = pack<2, v16>
+}
+
 comptime if isa.BYTES == 16 {
     type H64 = pack4
 } else if isa.BYTES == 32 {
     type H64 = pack2
     type H128 = pack4
+    type H256 = pack<8, v32>
 } else {
     type H64 = vec
     type H128 = pack2
+    type H256 = pack4
 }
+
+type copy_fn = fn(d: *u8, s: *const u8, n: usize) -> *void
+type fill_fn = fn(d: *u8, c: i32, n: usize) -> *void
+type cmp_fn = fn(a: *const u8, b: *const u8, n: usize) -> i32
+type chr_fn = fn(s: *const u8, c: u8, n: usize) -> *void
 
 struct str_table {
     memcpy: fn(*void, *const void, usize) -> *void,
@@ -34,12 +47,12 @@ struct str_table {
     strspn_2: fn(from: *const u8, s: *const u8, c0: u8, c1: u8) -> usize,
     strcspn_1: fn(from: *const u8, s: *const u8, c: u8) -> usize,
     strcspn_2: fn(from: *const u8, s: *const u8, c0: u8, c1: u8) -> usize,
-    copy_no: [STR_REGIMES]fn(d: *u8, s: *const u8, n: usize) -> *void,
-    copy_of: [STR_REGIMES]fn(d: *u8, s: *const u8, n: usize) -> *void,
-    copy_ob: [STR_REGIMES]fn(d: *u8, s: *const u8, n: usize) -> *void,
-    fill: [STR_REGIMES]fn(d: *u8, c: i32, n: usize) -> *void,
-    cmp: [STR_REGIMES]fn(a: *const u8, b: *const u8, n: usize) -> i32,
-    chr: [STR_REGIMES]fn(s: *const u8, c: u8, n: usize) -> *void,
+    copy_no: [STR_REGIMES]copy_fn,
+    copy_of: [STR_REGIMES]copy_fn,
+    copy_ob: [STR_REGIMES]copy_fn,
+    fill: [STR_REGIMES]fill_fn,
+    cmp: [STR_REGIMES]cmp_fn,
+    chr: [STR_REGIMES]chr_fn,
     copy_no_cut: [STR_CUTS]usize,
     copy_of_cut: [STR_CUTS]usize,
     copy_ob_cut: [STR_CUTS]usize,
@@ -67,7 +80,6 @@ pub fn call_regime(comptime A: type, comptime B: type, comptime R: type,
     return fns[2](a, b, n)
 }
 
-// shared helpers
 @inline
 pub fn page_left(p: *const void) -> usize {
     return PAGE_SIZE - (usize(p) & PAGE_MASK)
@@ -107,13 +119,6 @@ pub fn copy_pair(comptime T: type, d: *u8, s: *const u8, n: usize) {
 }
 
 @inline
-pub fn fill_pair(comptime T: type, d: *u8, c: i32, n: usize) {
-    let p = T.splat(i8(c))
-    store(d, p)
-    store(d + n - T.BYTES, p)
-}
-
-@inline
 pub fn copy_small(d: *u8, s: *const u8, n: usize) {
     if n >= 8 {
         likely if n >= 16 {
@@ -131,11 +136,6 @@ pub fn copy_small(d: *u8, s: *const u8, n: usize) {
     } else if n {
         d[0] = s[0]
     }
-}
-
-@inline
-pub fn copy_33_64(d: *u8, s: *const u8, n: usize) {
-    copy_pair(pack<2, v16>, d, s, n)
 }
 
 @inline
@@ -173,50 +173,6 @@ pub fn copy_cstr_mask(d: *u8, s: *const u8, v: v16, m: u32, comptime wide: bool)
 pub fn low_mask(comptime T: type, n: usize) -> mask<T.BYTES> {
     let all: mask<T.BYTES> = T.MASK_ALL
     return all.keep_low(n)
-}
-
-@inline
-pub fn mstore_fill(comptime T: type, d: *u8, v: T, n: usize) {
-    likely if in_page(d, T.BYTES) {
-        mstore(d, low_mask(T, n), v)
-    } else {
-        mstore(d + n - T.BYTES, ~low_mask(T, T.BYTES - n), v)
-    }
-}
-
-@inline
-pub fn mstore_copy(comptime T: type, d: *u8, s: *const u8, n: usize) {
-    likely if in_page(d, T.BYTES) {
-        let k = low_mask(T, n)
-        mstore(d, k, T.mload(s, k))
-    } else {
-        let k = ~low_mask(T, T.BYTES - n)
-        mstore(d + n - T.BYTES, k, T.mload(s + n - T.BYTES, k))
-    }
-}
-
-@inline
-pub fn mstore_prefix(comptime T: type, d: *u8, s: *const u8, v: T, n: usize) {
-    likely if in_page(d, T.BYTES) {
-        mstore(d, low_mask(T, n), v)
-    } else {
-        let k = ~low_mask(T, T.BYTES - n)
-        mstore(d + n - T.BYTES, k, T.mload(s + n - T.BYTES, k))
-    }
-}
-
-@inline
-pub fn page_eq(s: *const u8, v: vec) -> mask {
-    likely if in_page(s, isa.BYTES) {
-        return vec.load(s) == v
-    }
-
-    return (vec.loada(align_down(s, isa.BYTES)) == v).after(usize(s) & (isa.BYTES - 1))
-}
-
-@inline
-pub fn page_zero(s: *const u8) -> mask {
-    return page_eq(s, vec.zero())
 }
 
 @inline

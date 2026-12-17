@@ -66,8 +66,8 @@ struct str_bundle {
     strcspn_1: fn(from: *const u8, s: *const u8, c: u8) -> usize,
     strcspn_2: fn(from: *const u8, s: *const u8, c0: u8, c1: u8) -> usize,
     scan_tables: usize,
-    cmp_fixed: fn(a: *const u8, b: *const u8, n: usize) -> i32,
-    chr_fixed: fn(s: *const u8, c: u8, n: usize) -> *void,
+    cmp_fixed: cmp_fn,
+    chr_fixed: chr_fn,
 }
 
 struct str_config {
@@ -82,16 +82,11 @@ struct str_kernel {
     from: u32,
     to: u32,
     family: u32,
-    copy: fn(d: *u8, s: *const u8, n: usize) -> *void,
-    fill: fn(d: *u8, c: i32, n: usize) -> *void,
-    cmp: fn(a: *const u8, b: *const u8, n: usize) -> i32,
-    chr: fn(s: *const u8, c: u8, n: usize) -> *void,
+    copy: copy_fn,
+    fill: fill_fn,
+    cmp: cmp_fn,
+    chr: chr_fn,
 }
-
-type copy_fn = fn(d: *u8, s: *const u8, n: usize) -> *void
-type fill_fn = fn(d: *u8, c: i32, n: usize) -> *void
-type cmp_fn = fn(a: *const u8, b: *const u8, n: usize) -> i32
-type chr_fn = fn(s: *const u8, c: u8, n: usize) -> *void
 
 @inline
 fn bit(word: u32, i: u32) -> bool {
@@ -340,11 +335,7 @@ fn l3_share_kb_of(c: *const str_cpuid) -> u32 {
         }
     }
 
-    if kb < c.l2_kb {
-        kb = c.l2_kb
-    }
-
-    return kb
+    return max(kb, c.l2_kb)
 }
 
 @internal

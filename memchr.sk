@@ -1,11 +1,6 @@
 // memchr, chr size-class kernels, and shared bounded byte-scan helper across all ISAs.
 
 @inline
-fn eq_mask16(a: v16, b: v16) -> u32 {
-    return a.eq(b).movemask()
-}
-
-@inline
 fn simd_found_before(r: *const u8, end: *const u8) -> *void {
     return select(r < end, r, null)
 }
@@ -209,10 +204,10 @@ comptime if isa < avx2 {
         var a = align_down(s + 32, 16)
 
         while (usize(a) & 63) && end - a >= 16 {
-            let m = eq_mask16(v16.loada(a), v)
+            let m = v16.loada(a) == v
 
-            if m {
-                return a + ctz(m)
+            if m.any() {
+                return a + m.first()
             }
 
             a += 16
@@ -235,59 +230,21 @@ comptime if isa < avx2 {
         }
 
         while end - a >= 16 {
-            let m = eq_mask16(v16.loada(a), v)
+            let m = v16.loada(a) == v
 
-            if m {
-                return a + ctz(m)
+            if m.any() {
+                return a + m.first()
             }
 
             a += 16
         }
 
         if a < end {
-            let m = eq_mask16(v16.load(end - 16), v) >> (16 - (end - a))
+            let m = (v16.load(end - 16) == v).after(16 - (end - a))
 
-            if m {
-                return a + ctz(m)
+            if m.any() {
+                return a + m.first()
             }
-        }
-
-        return null
-    }
-} else if isa == avx2 {
-    @kernel(chr, 4..63)
-    pub fn chr_loop(s: *const u8, c: u8, n_in: usize) -> *void {
-        let lim = min(n_in, PTRDIFF_MAX)
-        let v = v32.splat(i8(c))
-        let end = s + lim
-        var a = align_down(s + 32, 32)
-
-        while (usize(a) & 127) && a < end {
-            let m = v32.loada(a).eq(v).movemask()
-
-            if m {
-                return simd_found_before(a + usize(ctz(m)), end)
-            }
-
-            a += 32
-        }
-
-        while a < end {
-            let e = pack4.loada(a).eq(v)
-
-            if e.or_reduce().movemask() {
-                comptime for j in 0..3 {
-                    let m = e[j].movemask()
-
-                    if m {
-                        return simd_found_before(a + (j * 32 + usize(ctz(m))), end)
-                    }
-                }
-
-                return simd_found_before(a + (96 + usize(ctz(e[3].movemask()))), end)
-            }
-
-            a += 128
         }
 
         return null
@@ -298,18 +255,24 @@ comptime if isa < avx2 {
         let n = min(n_in, PTRDIFF_MAX)
         let v = vec.splat(i8(c))
         let end = s + n
-        let from = align_down(s + 32, 16)
-        var a = align_down(from, isa.BYTES)
-        var m = (vec.loada(a) == v).clear_low(from - a)
+        var a: *const u8
 
-        if m.any() {
-            return simd_found_before(a + m.first(), end)
+        comptime if isa == avx2 {
+            a = align_down(s + 32, 32)
+        } else {
+            let from = align_down(s + 32, 16)
+            a = align_down(from, isa.BYTES)
+            let m0 = (vec.loada(a) == v).clear_low(from - a)
+
+            if m0.any() {
+                return simd_found_before(a + m0.first(), end)
+            }
+
+            a += isa.BYTES
         }
 
-        a += isa.BYTES
-
         while (usize(a) & (isa.PACK4_BYTES - 1)) && a < end {
-            m = vec.loada(a) == v
+            let m = vec.loada(a) == v
 
             if m.any() {
                 return simd_found_before(a + m.first(), end)
@@ -319,10 +282,26 @@ comptime if isa < avx2 {
         }
 
         while a < end {
-            let x = pack4.loada(a) ^ v
+            comptime if isa == avx2 {
+                let e = pack4.loada(a).eq(v)
 
-            if x.any_zero() {
-                return simd_found_before(a + x.first_zero(), end)
+                if e.or_reduce().movemask() {
+                    comptime for j in 0..3 {
+                        let m = e[j].movemask()
+
+                        if m {
+                            return simd_found_before(a + (j * 32 + usize(ctz(m))), end)
+                        }
+                    }
+
+                    return simd_found_before(a + (96 + usize(ctz(e[3].movemask()))), end)
+                }
+            } else {
+                let x = pack4.loada(a) ^ v
+
+                if x.any_zero() {
+                    return simd_found_before(a + x.first_zero(), end)
+                }
             }
 
             a += isa.PACK4_BYTES

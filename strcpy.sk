@@ -1,5 +1,42 @@
 // strcpy across SSE2, AVX2, EVEX-256, and EVEX-512.
 
+@inline
+fn strcpy_page16(d: *u8, s: *const u8) -> *u8 {
+    let a = align_down(s, 16)
+    let m = zero_mask16(v16.loada(a)) >> (usize(s) & 15)
+
+    if m {
+        copy_small(d, s, usize(ctz(m)) + 1)
+        return d
+    }
+
+    @tail
+    return str_table.strcpy_long(d, s, a + 16)
+}
+
+comptime if isa.EVEX {
+    @inline
+    fn mstore_copy(comptime T: type, d: *u8, s: *const u8, n: usize) {
+        likely if in_page(d, T.BYTES) {
+            let k = low_mask(T, n)
+            mstore(d, k, T.mload(s, k))
+        } else {
+            let k = ~low_mask(T, T.BYTES - n)
+            mstore(d + n - T.BYTES, k, T.mload(s + n - T.BYTES, k))
+        }
+    }
+
+    @inline
+    fn mstore_prefix(comptime T: type, d: *u8, s: *const u8, v: T, n: usize) {
+        likely if in_page(d, T.BYTES) {
+            mstore(d, low_mask(T, n), v)
+        } else {
+            let k = ~low_mask(T, T.BYTES - n)
+            mstore(d + n - T.BYTES, k, T.mload(s + n - T.BYTES, k))
+        }
+    }
+}
+
 comptime if isa < avx2 {
     @returns(d)
     pub fn strcpy_long(d: *u8, s: *const u8, pa: *const u8) -> *void {
@@ -259,21 +296,12 @@ comptime if isa < avx2 {
 comptime if isa < avx2 {
     @returns(dst)
     pub fn strcpy(dst: *u8, src: *const u8) -> *u8 {
-        let a = align_down(src, 16)
-        let m = zero_mask16(v16.loada(a)) >> (usize(src) & 15)
-
-        if m {
-            copy_small(dst, src, usize(ctz(m)) + 1)
-            return dst
-        }
-
-        @tail
-        return str_table.strcpy_long(dst, src, a + 16)
+        return strcpy_page16(dst, src)
     }
 } else if isa == avx2 {
-    @inline
+    @noinline
     @returns(d)
-    fn strcpy_wide_body(d: *u8, s: *const u8) -> *u8 {
+    fn strcpy_wide(d: *u8, s: *const u8) -> *u8 {
         var a = align_down(s, 32) + 32
         var y = v32.loada(a)
         var m = y.eq(0).movemask()
@@ -284,10 +312,7 @@ comptime if isa < avx2 {
             if n <= 32 {
                 copy_small(d, s, n)
             } else {
-                let head = v32.load(s)
-                let tail = v32.load(s + n - 32)
-                store(d, head)
-                store(d + n - 32, tail)
+                copy_pair(v32, d, s, n)
             }
 
             return d
@@ -312,12 +337,6 @@ comptime if isa < avx2 {
 
         @tail
         return str_table.strcpy_long(d, s, a + 32)
-    }
-
-    @noinline
-    @returns(d)
-    fn strcpy_wide(d: *u8, s: *const u8) -> *u8 {
-        return strcpy_wide_body(d, s)
     }
 
     @inline
@@ -377,16 +396,7 @@ comptime if isa < avx2 {
     @noinline
     @returns(d)
     fn simd_strcpy_long_tail(d: *u8, s: *const u8) -> *void {
-        let a = align_down(s, 16)
-        let m = zero_mask16(v16.loada(a)) >> (usize(s) & 15)
-
-        if m {
-            copy_small(d, s, usize(ctz(m)) + 1)
-            return d
-        }
-
-        @tail
-        return str_table.strcpy_long(d, s, a + 16)
+        return strcpy_page16(d, s)
     }
 
     @returns(dst)

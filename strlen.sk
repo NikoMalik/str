@@ -32,6 +32,15 @@ pub fn strlen_tail(a: *const u8, s: *const u8) -> usize {
     }
 }
 
+@inline
+fn page_zero(s: *const u8) -> mask {
+    likely if in_page(s, isa.BYTES) {
+        return vec.load(s) == 0
+    }
+
+    return (vec.loada(align_down(s, isa.BYTES)) == 0).after(usize(s) & (isa.BYTES - 1))
+}
+
 pub fn strlen(s: *const u8) -> usize {
     var m = page_zero(s)
 

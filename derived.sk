@@ -30,7 +30,7 @@ pub fn str_mempcpy(d: *void, s: *const void, n: usize) -> *void {
     }
 
     if n <= 64 {
-        copy_33_64(d, s, n)
+        copy_pair(H32, d, s, n)
         return (*u8)(d) + n
     }
 

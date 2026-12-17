@@ -1,5 +1,44 @@
 // memcmp and cmp size-class kernels across SSE2, AVX2, EVEX-256, and EVEX-512.
 
+@inline
+fn ne_mask16(a: v16, b: v16) -> u32 {
+    return a.eq(b).movemask() ^ 0xffffu32
+}
+
+@inline
+fn memcmp_answer(a: *const u8, b: *const u8, m: u64, n: usize) -> i32 {
+    return byte_diff(a, b, usize(ctz(m | (1u64 << (n - 1)))))
+}
+
+@inline
+fn memcmp_answer2(a: *const u8, b: *const u8, lo: u64, hi: u64, n: usize) -> i32 {
+    let lo_i = usize(ctz(lo | (1u64 << 63)))
+    let hi_i = n - 64 + usize(ctz(hi | (1u64 << 63)))
+    return byte_diff(a, b, select(lo, lo_i, hi_i))
+}
+
+@inline
+fn memcmp_le16(a: *const u8, b: *const u8, n: usize) -> i32 {
+    if both_in_page(a, b, 16) {
+        return memcmp_answer(a, b, u64(ne_mask16(v16.load(a), v16.load(b))), n)
+    }
+
+    for var i: usize = 0; i < n; i += 1 {
+        if a[i] != b[i] {
+            return byte_diff(a, b, i)
+        }
+    }
+
+    return 0
+}
+
+@inline
+fn memcmp_17_32(a: *const u8, b: *const u8, n: usize) -> i32 {
+    let m = u64(ne_mask16(v16.load(a), v16.load(b))) |
+            (u64(ne_mask16(v16.load(a + n - 16), v16.load(b + n - 16))) << (n - 16))
+    return memcmp_answer(a, b, m, n)
+}
+
 comptime if isa < evex512 {
     @inline
     fn ne_mask32(a: *const u8, b: *const u8) -> u64 {
@@ -23,15 +62,15 @@ fn ne_mask64(a: *const u8, b: *const u8) -> u64 {
 
 @inline
 fn cmp_vec(a: *const u8, b: *const u8, off: usize, out: *i32) -> bool {
-    comptime if isa == avx2 {
-        let m = v32.load(a + off).eq(v32.load(b + off)).movemask() + 1
+    comptime if isa.EVEX {
+        let m = vec.load(a + off) != vec.load(b + off)
 
-        if m {
-            *out = byte_diff(a, b, off + usize(ctz(m)))
+        if m.any() {
+            *out = byte_diff(a, b, off + m.first())
             return true
         }
     } else {
-        let m = vec.load(a + off) != vec.load(b + off)
+        let m = (vec.load(a + off) == vec.load(b + off)).clear()
 
         if m.any() {
             *out = byte_diff(a, b, off + m.first())
@@ -42,37 +81,42 @@ fn cmp_vec(a: *const u8, b: *const u8, off: usize, out: *i32) -> bool {
     return false
 }
 
-comptime if isa == avx2 {
-    @inline
-    fn load_v32(p: *const u8, comptime aligned: bool) -> v32 {
-        comptime if aligned {
-            return v32.loada(p)
-        } else {
-            return v32.load(p)
-        }
+@inline
+fn load_pack4(p: *const u8, comptime aligned: bool) -> pack4 {
+    comptime if aligned {
+        return pack4.loada(p)
+    } else {
+        return pack4.load(p)
     }
+}
 
+comptime if isa >= avx2 {
     @inline
-    fn cmp_avx2_4(pa: *const u8, pb: *const u8, comptime aligned: bool, out: *i32) -> bool {
-        let e0 = load_v32(pa, aligned).eq(v32.load(pb))
-        let e1 = load_v32(pa + 32, aligned).eq(v32.load(pb + 32))
-        let e2 = load_v32(pa + 64, aligned).eq(v32.load(pb + 64))
-        let e3 = load_v32(pa + 96, aligned).eq(v32.load(pb + 96))
-        let e = pack4(e0, e1, e2, e3)
-        let m = ((e0 & e1) & (e2 & e3)).movemask() + 1
+    fn cmp_pack4(a: *const u8, b: *const u8, off: usize, comptime aligned: bool, out: *i32) -> bool {
+        comptime if isa == avx2 {
+            let e = load_pack4(a + off, aligned).eq(pack4.load(b + off))
+            let m = e.and_reduce().movemask() + 1
 
-        if m {
-            comptime for j in 0..3 {
-                let mj = e[j].movemask() + 1
+            if m {
+                comptime for j in 0..3 {
+                    let mj = e[j].movemask() + 1
 
-                if mj {
-                    *out = byte_diff(pa, pb, j * 32 + usize(ctz(mj)))
-                    return true
+                    if mj {
+                        *out = byte_diff(a, b, off + j * 32 + usize(ctz(mj)))
+                        return true
+                    }
                 }
-            }
 
-            *out = byte_diff(pa, pb, 96 + usize(ctz(m)))
-            return true
+                *out = byte_diff(a, b, off + 96 + usize(ctz(m)))
+                return true
+            }
+        } else {
+            let x = load_pack4(a + off, aligned) ^ pack4.load(b + off)
+
+            if x.any_nonzero() {
+                *out = byte_diff(a, b, off + x.first_nonzero())
+                return true
+            }
         }
 
         return false
@@ -91,38 +135,6 @@ pub fn cmp_loop(a: *const u8, b: *const u8, n: usize) -> i32 {
         }
 
         if cmp_vec(a, b, n - 16, &diff) {
-            return diff
-        }
-
-        return 0
-    } else if isa == avx2 {
-        let ta = a + (n - 128)
-        let tb = b + (n - 128)
-
-        if n <= 256 {
-            if cmp_vec(a, b, 64, &diff) {
-                return diff
-            }
-
-            if cmp_vec(a, b, 96, &diff) {
-                return diff
-            }
-        } else {
-            let i: usize = 64 - (usize(a) & 31)
-            var pa = a + i
-            var pb = b + i
-
-            while pa < ta {
-                if cmp_avx2_4(pa, pb, true, &diff) {
-                    return diff
-                }
-
-                pa += 128
-                pb += 128
-            }
-        }
-
-        if cmp_avx2_4(ta, tb, false, &diff) {
             return diff
         }
 
@@ -150,19 +162,14 @@ pub fn cmp_loop(a: *const u8, b: *const u8, n: usize) -> i32 {
             }
         } else {
             for var i: usize = 64 - (usize(a) & (isa.BYTES - 1)); i + isa.PACK4_BYTES < n; i += isa.PACK4_BYTES {
-                let x = pack4.loada(a + i) ^ pack4.load(b + i)
-
-                if x.any_nonzero() {
-                    return byte_diff(a, b, i + x.first_nonzero())
+                if cmp_pack4(a, b, i, true, &diff) {
+                    return diff
                 }
             }
         }
 
-        let tail = n - isa.PACK4_BYTES
-        let x = pack4.load(a + tail) ^ pack4.load(b + tail)
-
-        if x.any_nonzero() {
-            return byte_diff(a, b, tail + x.first_nonzero())
+        if cmp_pack4(a, b, n - isa.PACK4_BYTES, false, &diff) {
+            return diff
         }
 
         return 0
@@ -180,7 +187,7 @@ pub fn memcmp(pa: *const void, pb: *const void, n: usize) -> i32 {
                 return 0
             }
 
-            let k = low_mask64(n)
+            let k = low_mask(v64, n)
             return memcmp_answer(a, b, v64.mload(a, k).ne_mask(v64.mload(b, k), k), n)
         }
 
@@ -220,5 +227,5 @@ pub fn memcmp(pa: *const void, pb: *const void, n: usize) -> i32 {
         return byte_diff(a, b, usize(ctz(lo)))
     }
 
-    return call_cmp(a, b, n)
+    return call_regime(*const u8, *const u8, i32, str_table.cmp, str_table.cmp_cut, a, b, n)
 }

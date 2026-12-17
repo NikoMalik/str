@@ -1,19 +1,209 @@
-// memchr and chr size-class kernels across SSE2, AVX2, EVEX-256, and EVEX-512.
+// memchr, chr size-class kernels, and shared bounded byte-scan helper across all ISAs.
+
+@inline
+fn eq_mask16(a: v16, b: v16) -> u32 {
+    return a.eq(b).movemask()
+}
 
 @inline
 fn simd_found_before(r: *const u8, end: *const u8) -> *void {
     return select(r < end, r, null)
 }
 
+@inline
+fn scan_hit(comptime R: type, comptime is_chr: bool, s: *const u8, i: usize, n: usize) -> R {
+    comptime if is_chr {
+        return select(i < n, s + i, null)
+    } else {
+        return min(i, n)
+    }
+}
+
+@inline
+fn scan_miss(comptime R: type, comptime is_chr: bool, n: usize) -> R {
+    comptime if is_chr {
+        return null
+    } else {
+        return n
+    }
+}
+
+@inline
+fn scan_eq(x: vec, v: vec, comptime is_chr: bool) -> mask {
+    comptime if is_chr {
+        return x == v
+    } else {
+        return x == 0
+    }
+}
+
+@inline
+pub fn find_byte_bounded(comptime R: type, comptime is_chr: bool, s: *const u8, c: u8, n: usize) -> R {
+    if !n {
+        return scan_miss(R, is_chr, 0)
+    }
+
+    let v = vec.splat(i8(c))
+    let left = page_left(s)
+
+    comptime if isa < avx2 {
+        if left >= 16 {
+            let m = scan_eq(v16.load(s), v, is_chr)
+
+            if m.any() {
+                return scan_hit(R, is_chr, s, m.first(), n)
+            }
+
+            if n <= 16 {
+                return scan_miss(R, is_chr, n)
+            }
+        } else {
+            let m = scan_eq(v16.loada(align_down(s, 16)), v, is_chr).after(usize(s) & 15)
+
+            if m.any() {
+                return scan_hit(R, is_chr, s, m.first(), n)
+            }
+
+            if n <= left {
+                return scan_miss(R, is_chr, n)
+            }
+        }
+
+        let a = align_down(s, 16) + 16
+        let m = scan_eq(v16.loada(a), v, is_chr)
+
+        if m.any() {
+            return scan_hit(R, is_chr, s, usize(a - s) + m.first(), n)
+        }
+
+        if usize(a - s) + 16 >= n {
+            return scan_miss(R, is_chr, n)
+        }
+
+        comptime if is_chr {
+            return call_regime(*const u8, u8, *void, str_table.chr, str_table.chr_cut, s, c, n)
+        } else {
+            @tail
+            return str_table.strnlen_large(s, s, n)
+        }
+    } else {
+        var m: mask
+        var a: *const u8
+
+        likely if left >= isa.BYTES {
+            m = scan_eq(vec.load(s), v, is_chr)
+
+            comptime if is_chr {
+                likely if n <= isa.BYTES {
+                    let bm = m.keep_low(n)
+                    let hit = s + usize(tzcnt(bm.bits()))
+                    return select(bm.any(), hit, null)
+                }
+
+                if m.any() {
+                    return s + m.first()
+                }
+            } else {
+                if n < isa.BYTES {
+                    return usize(tzcnt(u64(m.bits()) | (1u64 << n)))
+                }
+
+                likely if m.any() {
+                    return m.first()
+                }
+
+                if n == isa.BYTES {
+                    return isa.BYTES
+                }
+            }
+
+            a = align_down(s, isa.BYTES) + isa.BYTES
+        } else {
+            m = scan_eq(vec.loada(align_down(s, isa.BYTES)), v, is_chr).after(usize(s) & (isa.BYTES - 1))
+
+            if m.any() {
+                return scan_hit(R, is_chr, s, m.first(), n)
+            }
+
+            if n <= left {
+                return scan_miss(R, is_chr, n)
+            }
+
+            m = scan_eq(vec.loada(s + left), v, is_chr)
+
+            if m.any() {
+                return scan_hit(R, is_chr, s, left + m.first(), n)
+            }
+
+            if n <= left + isa.BYTES {
+                return scan_miss(R, is_chr, n)
+            }
+
+            a = s + left + isa.BYTES
+        }
+
+        comptime if is_chr {
+            var rem = n - usize(a - s)
+            let steps: usize = 128 / isa.BYTES
+
+            for var k: usize = 0; k < steps; k += 1 {
+                m = vec.loada(a) == v
+
+                if m.any() {
+                    let i = m.first()
+                    return select(i < rem, a + i, null)
+                }
+
+                if rem <= isa.BYTES {
+                    return null
+                }
+
+                a += isa.BYTES
+                rem -= isa.BYTES
+            }
+
+            return call_regime(*const u8, u8, *void, str_table.chr, str_table.chr_cut, a - 32, c, rem + 32)
+        } else {
+            let off = usize(a - s)
+
+            likely if n - off > isa.PACK4_BYTES {
+                for k in 0..4 {
+                    m = vec.loada(a) == 0
+
+                    if m.any() {
+                        return usize(a - s) + m.first()
+                    }
+
+                    a += isa.BYTES
+                }
+
+                @tail
+                return str_table.strnlen_large(s, a - 32, n)
+            }
+
+            for k in 0..4 {
+                m = vec.loada(a) == 0
+
+                if m.any() {
+                    return min(usize(a - s) + m.first(), n)
+                }
+
+                if usize(a - s) + isa.BYTES >= n {
+                    return n
+                }
+
+                a += isa.BYTES
+            }
+
+            return n
+        }
+    }
+}
+
 comptime if isa < avx2 {
     @kernel(chr, 4..63)
     pub fn chr_loop(s: *const u8, c: u8, n_in: usize) -> *void {
-        var n = n_in
-
-        if n > PTRDIFF_MAX {
-            n = PTRDIFF_MAX
-        }
-
+        let n = min(n_in, PTRDIFF_MAX)
         let v = v16.splat(i8(c))
         let end = s + n
         var a = align_down(s + 32, 16)
@@ -31,14 +221,13 @@ comptime if isa < avx2 {
         let last = a + (usize(end - a) & ~63usize)
 
         while a != last {
-            let lo = v16.loada(a).eq(v) | v16.loada(a + 16).eq(v)
-            let hi = v16.loada(a + 32).eq(v) | v16.loada(a + 48).eq(v)
+            let e = pack4.loada(a).eq(v)
 
-            if (lo | hi).movemask() {
-                let m = u64(eq_mask16(v16.loada(a), v)) |
-                        (u64(eq_mask16(v16.loada(a + 16), v)) << 16) |
-                        (u64(eq_mask16(v16.loada(a + 32), v)) << 32) |
-                        (u64(eq_mask16(v16.loada(a + 48), v)) << 48)
+            if e.or_reduce().movemask() {
+                let m = u64(e[0].movemask()) |
+                        (u64(e[1].movemask()) << 16) |
+                        (u64(e[2].movemask()) << 32) |
+                        (u64(e[3].movemask()) << 48)
                 return a + ctz(m)
             }
 
@@ -67,13 +256,8 @@ comptime if isa < avx2 {
     }
 } else if isa == avx2 {
     @kernel(chr, 4..63)
-    pub fn chr_loop(s: *const u8, c: u8, n: usize) -> *void {
-        var lim = n
-
-        if lim > PTRDIFF_MAX {
-            lim = PTRDIFF_MAX
-        }
-
+    pub fn chr_loop(s: *const u8, c: u8, n_in: usize) -> *void {
+        let lim = min(n_in, PTRDIFF_MAX)
         let v = v32.splat(i8(c))
         let end = s + lim
         var a = align_down(s + 32, 32)
@@ -82,21 +266,16 @@ comptime if isa < avx2 {
             let m = v32.loada(a).eq(v).movemask()
 
             if m {
-                let r = a + usize(ctz(m))
-                return select(r < end, r, null)
+                return simd_found_before(a + usize(ctz(m)), end)
             }
 
             a += 32
         }
 
         while a < end {
-            let e0 = v32.loada(a).eq(v)
-            let e1 = v32.loada(a + 32).eq(v)
-            let e2 = v32.loada(a + 64).eq(v)
-            let e3 = v32.loada(a + 96).eq(v)
-            let e = pack4(e0, e1, e2, e3)
+            let e = pack4.loada(a).eq(v)
 
-            if ((e0 | e1) | (e2 | e3)).movemask() {
+            if e.or_reduce().movemask() {
                 comptime for j in 0..3 {
                     let m = e[j].movemask()
 
@@ -105,7 +284,7 @@ comptime if isa < avx2 {
                     }
                 }
 
-                return simd_found_before(a + (96 + usize(ctz(e3.movemask()))), end)
+                return simd_found_before(a + (96 + usize(ctz(e[3].movemask()))), end)
             }
 
             a += 128
@@ -116,12 +295,7 @@ comptime if isa < avx2 {
 } else {
     @kernel(chr, 4..63)
     pub fn chr_loop(s: *const u8, c: u8, n_in: usize) -> *void {
-        var n = n_in
-
-        if n > PTRDIFF_MAX {
-            n = PTRDIFF_MAX
-        }
-
+        let n = min(n_in, PTRDIFF_MAX)
         let v = vec.splat(i8(c))
         let end = s + n
         let from = align_down(s + 32, 16)
@@ -158,129 +332,6 @@ comptime if isa < avx2 {
     }
 }
 
-comptime if isa < avx2 {
-    pub fn memchr(p: *const void, c: i32, n: usize) -> *void {
-        let s: *const u8 = p
-        let v = v16.splat(i8(c))
-
-        if !n {
-            return null
-        }
-
-        let left = page_left(s)
-
-        if left >= 16 {
-            let m = eq_mask16(v16.load(s), v)
-
-            if m {
-                let i = usize(ctz(m))
-                return select(i < n, (s + i), null)
-            }
-
-            if n <= 16 {
-                return null
-            }
-        } else {
-            let m = eq_mask16(v16.loada(align_down(s, 16)), v) >> (usize(s) & 15)
-
-            if m {
-                let i = usize(ctz(m))
-                return select(i < n, (s + i), null)
-            }
-
-            if n <= left {
-                return null
-            }
-        }
-
-        let a = align_down(s, 16) + 16
-        let m = eq_mask16(v16.loada(a), v)
-
-        if m {
-            let i = usize(a - s) + usize(ctz(m))
-            return select(i < n, (s + i), null)
-        }
-
-        if usize(a - s) + 16 >= n {
-            return null
-        }
-
-        return call_chr(s, u8(c), n)
-    }
-} else {
-    pub fn memchr(p: *const void, c: i32, n: usize) -> *void {
-        let s: *const u8 = p
-        let v = vec.splat(i8(c))
-        var m: mask
-
-        if !n {
-            return null
-        }
-
-        let left = page_left(s)
-        var a: *const u8
-
-        likely if left >= isa.BYTES {
-            m = vec.load(s) == v
-
-            likely if n <= isa.BYTES {
-                let bm = m.keep_low(n)
-                let hit = s + usize(tzcnt(bm.bits()))
-                return select(bm.any(), hit, null)
-            }
-
-            if m.any() {
-                return s + m.first()
-            }
-
-            a = align_down(s, isa.BYTES) + isa.BYTES
-        } else {
-            m = (vec.loada(align_down(s, isa.BYTES)) == v).after(usize(s) & (isa.BYTES - 1))
-
-            if m.any() {
-                let i = m.first()
-                return select(i < n, (s + i), null)
-            }
-
-            if n <= left {
-                return null
-            }
-
-            m = vec.loada(s + left) == v
-
-            if m.any() {
-                let i = left + m.first()
-                return select(i < n, (s + i), null)
-            }
-
-            if n <= left + isa.BYTES {
-                return null
-            }
-
-            a = s + left + isa.BYTES
-        }
-
-        var rem = n - usize(a - s)
-        let steps: usize = 128 / isa.BYTES
-
-        for var k: usize = 0; k < steps; k += 1 {
-            m = vec.loada(a) == v
-
-            if m.any() {
-                let i = m.first()
-                return select(i < rem, (a + i), null)
-            }
-
-            if rem <= isa.BYTES {
-                return null
-            }
-
-            a += isa.BYTES
-            rem -= isa.BYTES
-        }
-
-        let from = a - 32
-        let rest = rem + 32
-        return call_chr(from, u8(c), rest)
-    }
+pub fn memchr(p: *const void, c: i32, n: usize) -> *void {
+    return find_byte_bounded(*void, true, p, u8(c), n)
 }

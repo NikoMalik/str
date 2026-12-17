@@ -7,33 +7,6 @@ comptime if isa < avx2 {
         return dst
     }
 } else if isa == avx2 {
-    @inline
-    fn copy_mask32(d: *u8, s: *const u8, v: v16, m: u32) {
-        let len = usize(ctz(m))
-
-        likely if m & 0xffffu32 {
-            likely if m & 0xffu32 {
-                if m & 7u32 {
-                    d[0] = u8(v.low32())
-                    d[len >> 1] = s[len >> 1]
-                    d[len] = 0
-                } else {
-                    let t = u32.load(s + len - 3)
-                    u32.store(d, v)
-                    store(d + len - 3, t)
-                }
-            } else {
-                let t = u64.load(s + len - 7)
-                u64.store(d, v)
-                store(d + len - 7, t)
-            }
-        } else {
-            let t = v16.load(s + len - 15)
-            store(d, v)
-            store(d + len - 15, t)
-        }
-    }
-
     @noinline
     @returns(dst)
     fn strcat_copy_long(dst: *u8, e: *u8, s: *const u8, a: *const u8) -> *u8 {
@@ -116,7 +89,7 @@ comptime if isa < avx2 {
 
         copy:
             likely if ms {
-                copy_mask32(e, s, x0.lo128(), ms)
+                copy_cstr_mask(e, s, x0.lo128(), ms, true)
                 return dst
             }
 

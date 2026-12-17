@@ -3,6 +3,16 @@ const PAGE_MASK: usize = PAGE_SIZE - 1
 const STR_REGIMES: usize = 3
 const STR_CUTS: usize = 2
 
+comptime if isa.BYTES == 16 {
+    type H64 = pack4
+} else if isa.BYTES == 32 {
+    type H64 = pack2
+    type H128 = pack4
+} else {
+    type H64 = vec
+    type H128 = pack2
+}
+
 struct str_table {
     memcpy: fn(*void, *const void, usize) -> *void,
     memmove: fn(*void, *const void, usize) -> *void,
@@ -40,105 +50,32 @@ struct str_table {
 }
 
 @inline
-pub fn call_copy_no(d: *u8, s: *const u8, n: usize) -> *void {
-    likely if n <= str_table.copy_no_cut[0] {
+pub fn call_regime(comptime A: type, comptime B: type, comptime R: type,
+                   fns: *const fn(A, B, usize) -> R, cuts: *const usize,
+                   a: A, b: B, n: usize) -> R {
+    likely if n <= cuts[0] {
         @tail
-        return str_table.copy_no[0](d, s, n)
+        return fns[0](a, b, n)
     }
 
-    if n <= str_table.copy_no_cut[1] {
+    if n <= cuts[1] {
         @tail
-        return str_table.copy_no[1](d, s, n)
-    }
-
-    @tail
-    return str_table.copy_no[2](d, s, n)
-}
-
-@inline
-pub fn call_copy_of(d: *u8, s: *const u8, n: usize) -> *void {
-    likely if n <= str_table.copy_of_cut[0] {
-        @tail
-        return str_table.copy_of[0](d, s, n)
-    }
-
-    if n <= str_table.copy_of_cut[1] {
-        @tail
-        return str_table.copy_of[1](d, s, n)
+        return fns[1](a, b, n)
     }
 
     @tail
-    return str_table.copy_of[2](d, s, n)
-}
-
-@inline
-pub fn call_copy_ob(d: *u8, s: *const u8, n: usize) -> *void {
-    likely if n <= str_table.copy_ob_cut[0] {
-        @tail
-        return str_table.copy_ob[0](d, s, n)
-    }
-
-    if n <= str_table.copy_ob_cut[1] {
-        @tail
-        return str_table.copy_ob[1](d, s, n)
-    }
-
-    @tail
-    return str_table.copy_ob[2](d, s, n)
-}
-
-@inline
-pub fn call_fill(d: *u8, c: i32, n: usize) -> *void {
-    likely if n <= str_table.fill_cut[0] {
-        @tail
-        return str_table.fill[0](d, c, n)
-    }
-
-    if n <= str_table.fill_cut[1] {
-        @tail
-        return str_table.fill[1](d, c, n)
-    }
-
-    @tail
-    return str_table.fill[2](d, c, n)
-}
-
-@inline
-pub fn call_cmp(a: *const u8, b: *const u8, n: usize) -> i32 {
-    likely if n <= str_table.cmp_cut[0] {
-        @tail
-        return str_table.cmp[0](a, b, n)
-    }
-
-    if n <= str_table.cmp_cut[1] {
-        @tail
-        return str_table.cmp[1](a, b, n)
-    }
-
-    @tail
-    return str_table.cmp[2](a, b, n)
-}
-
-@inline
-pub fn call_chr(s: *const u8, c: u8, n: usize) -> *void {
-    likely if n <= str_table.chr_cut[0] {
-        @tail
-        return str_table.chr[0](s, c, n)
-    }
-
-    if n <= str_table.chr_cut[1] {
-        @tail
-        return str_table.chr[1](s, c, n)
-    }
-
-    @tail
-    return str_table.chr[2](s, c, n)
+    return fns[2](a, b, n)
 }
 
 // shared helpers
 @inline
 pub fn page_left(p: *const void) -> usize {
     return PAGE_SIZE - (usize(p) & PAGE_MASK)
+}
+
+@inline
+pub fn in_page(p: *const void, bytes: usize) -> bool {
+    return (usize(p) & PAGE_MASK) <= PAGE_SIZE - bytes
 }
 
 @inline
@@ -152,28 +89,8 @@ pub fn both_in_page(a: *const void, b: *const void, bytes: usize) -> bool {
 }
 
 @inline
-pub fn both_have(a: *const void, b: *const void, bytes: usize) -> bool {
-    return page_left(a) >= bytes && page_left(b) >= bytes
-}
-
-@inline
 pub fn zero_mask16(v: v16) -> u32 {
     return v.eq(0).movemask()
-}
-
-@inline
-pub fn eq_mask16(a: v16, b: v16) -> u32 {
-    return a.eq(b).movemask()
-}
-
-@inline
-pub fn ne_mask16(a: v16, b: v16) -> u32 {
-    return eq_mask16(a, b) ^ 0xffffu32
-}
-
-@inline
-pub fn diff_or_zero_mask16(a: v16, b: v16) -> u32 {
-    return ne_mask16(a, b) | zero_mask16(a)
 }
 
 @inline
@@ -182,46 +99,30 @@ pub fn byte_diff(a: *const u8, b: *const u8, i: usize) -> i32 {
 }
 
 @inline
-pub fn memcmp_answer(a: *const u8, b: *const u8, m: u64, n: usize) -> i32 {
-    return byte_diff(a, b, usize(ctz(m | (1u64 << (n - 1)))))
+pub fn copy_pair(comptime T: type, d: *u8, s: *const u8, n: usize) {
+    let head = T.load(s)
+    let tail = T.load(s + n - T.BYTES)
+    store(d, head)
+    store(d + n - T.BYTES, tail)
 }
 
 @inline
-pub fn memcmp_answer2(a: *const u8, b: *const u8, lo: u64, hi: u64, n: usize) -> i32 {
-    let lo_i = usize(ctz(lo | (1u64 << 63)))
-    let hi_i = n - 64 + usize(ctz(hi | (1u64 << 63)))
-    return byte_diff(a, b, select(lo, lo_i, hi_i))
-}
-
-@inline
-pub fn overlap_back(d: *const void, s: *const void, n: usize) -> bool {
-    return usize(d) - usize(s) < n
-}
-
-@inline
-pub fn overlap_forth(d: *const void, s: *const void, n: usize) -> bool {
-    return usize(s) - usize(d) < n
+pub fn fill_pair(comptime T: type, d: *u8, c: i32, n: usize) {
+    let p = T.splat(i8(c))
+    store(d, p)
+    store(d + n - T.BYTES, p)
 }
 
 @inline
 pub fn copy_small(d: *u8, s: *const u8, n: usize) {
     if n >= 8 {
         likely if n >= 16 {
-            let x = v16.load(s)
-            let y = v16.load(s + n - 16)
-            store(d, x)
-            store(d + n - 16, y)
+            copy_pair(v16, d, s, n)
         } else {
-            let x = u64.load(s)
-            let y = u64.load(s + n - 8)
-            store(d, x)
-            store(d + n - 8, y)
+            copy_pair(u64, d, s, n)
         }
     } else if n >= 4 {
-        let x = u32.load(s)
-        let y = u32.load(s + n - 4)
-        store(d, x)
-        store(d + n - 4, y)
+        copy_pair(u32, d, s, n)
     } else if n >= 2 {
         let x = u16.load(s)
         let y = s[n - 1]
@@ -234,206 +135,95 @@ pub fn copy_small(d: *u8, s: *const u8, n: usize) {
 
 @inline
 pub fn copy_33_64(d: *u8, s: *const u8, n: usize) {
-    let x0 = v16.load(s)
-    let x1 = v16.load(s + 16)
-    let x2 = v16.load(s + n - 32)
-    let x3 = v16.load(s + n - 16)
-    store(d, x0)
-    store(d + 16, x1)
-    store(d + n - 32, x2)
-    store(d + n - 16, x3)
+    copy_pair(pack<2, v16>, d, s, n)
 }
 
 @inline
-pub fn fill_small(d: *u8, c: i32, n: usize) {
-    if n >= 8 {
-        likely if n >= 16 {
-            let v = v16.splat(i8(c))
-            store(d, v)
-            store(d + n - 16, v)
+pub fn copy_cstr_mask(d: *u8, s: *const u8, v: v16, m: u32, comptime wide: bool) {
+    let len = usize(ctz(m))
+
+    comptime if wide {
+        likely if m & 0xffffu32 {
+            copy_cstr_mask(d, s, v, m, false)
         } else {
-            let w = u64(u8(c)) * 0x0101_0101_0101_0101u64
-            store(d, w)
-            store(d + n - 8, w)
+            let t = v16.load(s + len - 15)
+            store(d, v)
+            store(d + len - 15, t)
         }
-    } else if n >= 4 {
-        let w = u32(u8(c)) * 0x0101_0101u32
-        store(d, w)
-        store(d + n - 4, w)
-    } else if n {
-        let b = u8(c)
-        d[0] = b
-        d[n >> 1] = b
-        d[n - 1] = b
-    }
-}
-
-@inline
-pub fn fill_33_64(d: *u8, v: v16, n: usize) {
-    store(d, v)
-    store(d + 16, v)
-    store(d + n - 32, v)
-    store(d + n - 16, v)
-}
-
-@inline
-pub fn memcmp_le16(a: *const u8, b: *const u8, n: usize) -> i32 {
-    if both_in_page(a, b, 16) {
-        return memcmp_answer(a, b, u64(ne_mask16(v16.load(a), v16.load(b))), n)
-    }
-
-    for var i: usize = 0; i < n; i += 1 {
-        if a[i] != b[i] {
-            return byte_diff(a, b, i)
+    } else {
+        likely if m & 0xffu32 {
+            if m & 7u32 {
+                d[0] = u8(v.low32())
+                d[len >> 1] = s[len >> 1]
+                d[len] = 0
+            } else {
+                let t = u32.load(s + len - 3)
+                u32.store(d, v)
+                store(d + len - 3, t)
+            }
+        } else {
+            let t = u64.load(s + len - 7)
+            u64.store(d, v)
+            store(d + len - 7, t)
         }
     }
-
-    return 0
 }
 
 @inline
-pub fn memcmp_17_32(a: *const u8, b: *const u8, n: usize) -> i32 {
-    let m = u64(ne_mask16(v16.load(a), v16.load(b))) |
-            (u64(ne_mask16(v16.load(a + n - 16), v16.load(b + n - 16))) << (n - 16))
-    return memcmp_answer(a, b, m, n)
+pub fn low_mask(comptime T: type, n: usize) -> mask<T.BYTES> {
+    let all: mask<T.BYTES> = T.MASK_ALL
+    return all.keep_low(n)
 }
 
 @inline
-pub fn strcmp_block16(pa: **const u8, pb: **const u8, result: *i32) -> bool {
-    let a = *pa
-    let b = *pb
-
-    if !both_in_page(a, b, 16) {
-        return false
+pub fn mstore_fill(comptime T: type, d: *u8, v: T, n: usize) {
+    likely if in_page(d, T.BYTES) {
+        mstore(d, low_mask(T, n), v)
+    } else {
+        mstore(d + n - T.BYTES, ~low_mask(T, T.BYTES - n), v)
     }
-
-    let m = diff_or_zero_mask16(v16.load(a), v16.load(b))
-
-    if m {
-        *result = byte_diff(a, b, usize(ctz(m)))
-        return true
-    }
-
-    *pa = a + 16
-    *pb = b + 16
-    return false
 }
 
 @inline
-pub fn strcmp_to_page_end(pa: **const u8, pb: **const u8, result: *i32) -> bool {
-    let a = *pa
-    let b = *pb
-    var n = page_left(a)
-    let k = page_left(b)
-
-    if n > k {
-        n = k
+pub fn mstore_copy(comptime T: type, d: *u8, s: *const u8, n: usize) {
+    likely if in_page(d, T.BYTES) {
+        let k = low_mask(T, n)
+        mstore(d, k, T.mload(s, k))
+    } else {
+        let k = ~low_mask(T, T.BYTES - n)
+        mstore(d + n - T.BYTES, k, T.mload(s + n - T.BYTES, k))
     }
-
-    var i: usize = 0
-
-    while i + 8 <= n {
-        let x = u64.load(a + i)
-        let y = u64.load(b + i)
-        let stop = ((x - 0x0101_0101_0101_0101u64) & ~x & 0x8080_8080_8080_8080u64) | (x ^ y)
-
-        if stop {
-            let j = i + usize(ctz(stop)) / 8
-            *result = byte_diff(a, b, j)
-            return true
-        }
-
-        i += 8
-    }
-
-    while i < n {
-        if a[i] != b[i] {
-            *result = byte_diff(a, b, i)
-            return true
-        }
-
-        if !a[i] {
-            *result = 0
-            return true
-        }
-
-        i += 1
-    }
-
-    *pa = a + n
-    *pb = b + n
-    return false
 }
 
 @inline
-pub fn strlen_prefix64(s: *const u8, next: **const u8) -> usize {
-    var a = align_down(s, 16)
-    var m = zero_mask16(v16.loada(a)) >> (usize(s) & 15)
-
-    if m {
-        return usize(ctz(m))
+pub fn mstore_prefix(comptime T: type, d: *u8, s: *const u8, v: T, n: usize) {
+    likely if in_page(d, T.BYTES) {
+        mstore(d, low_mask(T, n), v)
+    } else {
+        let k = ~low_mask(T, T.BYTES - n)
+        mstore(d + n - T.BYTES, k, T.mload(s + n - T.BYTES, k))
     }
-
-    for k in 1..4 {
-        a += 16
-        m = zero_mask16(v16.loada(a))
-
-        if m {
-            return usize(a - s) + usize(ctz(m))
-        }
-    }
-
-    *next = a + 16
-    return SIZE_MAX
 }
 
 @inline
-pub fn strcpy_long16(d: *u8, s: *const u8) -> *void {
-    var a = align_down(s, 16) + 16
-    var next = v16.loada(a)
-    var m = zero_mask16(next)
-
-    if m {
-        copy_small(d, s, usize(a - s) + usize(ctz(m)) + 1)
-        return pin(d)
+pub fn page_eq(s: *const u8, v: vec) -> mask {
+    likely if in_page(s, isa.BYTES) {
+        return vec.load(s) == v
     }
 
-    store(d, v16.load(s))
-    var off = usize(a - s)
-
-    loop {
-        let blk = next
-        a += 16
-        next = v16.loada(a)
-        m = zero_mask16(next)
-        store(d + off, blk)
-        off += 16
-
-        if m {
-            break
-        }
-    }
-
-    let nul = a + ctz(m)
-    store(d + (nul - s) - 15, v16.load(nul - 15))
-    return pin(d)
+    return (vec.loada(align_down(s, isa.BYTES)) == v).after(usize(s) & (isa.BYTES - 1))
 }
 
 @inline
-pub fn low_mask64(n: usize) -> m64 {
-    return bzhi(~0u64, u32(n))
-}
-
-@inline
-pub fn window_out(p: *const void) -> bool {
-    return (usize(p) & 4095) > 4096 - 64
+pub fn page_zero(s: *const u8) -> mask {
+    return page_eq(s, vec.zero())
 }
 
 @inline
 pub fn store_cstr_head(d: *u8, s: *const u8, v: vec, m: mask) {
     let k = m.through_first()
 
-    likely if (usize(d) & PAGE_MASK) <= PAGE_SIZE - vec.BYTES {
+    likely if in_page(d, vec.BYTES) {
         mstore(d, k, v)
     } else {
         let n = m.first() + 1

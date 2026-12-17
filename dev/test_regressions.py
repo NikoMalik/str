@@ -1157,6 +1157,105 @@ comptime if isa.EVEX {
         self.assertEqual(syms[0x2000], 'strspn_2_evex512')
         self.assertEqual(syms[0x3000], 'str_memcpy')
 
+    def test_comptime_type_and_algebra(self):
+        from opt import codegen, lang as opt_lang, module as opt_module, pipeline, source as opt_source
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            (tdir / 'common.sk').write_text("""@inline
+pub fn copy_pair(comptime T: type, d: *u8, s: *const u8, n: usize) {
+    let h = T.load(s)
+    let t = T.load(s + n - T.BYTES)
+    store(d, h)
+    store(d + n - T.BYTES, t)
+}
+
+@inline
+pub fn load_p4(p: *const u8, comptime aligned: bool) -> pack4 {
+    comptime if aligned {
+        return pack4.loada(p)
+    } else {
+        return pack4.load(p)
+    }
+}
+
+@inline
+pub fn low_m(comptime T: type, n: usize) -> mask<T.BYTES> {
+    let all: mask<T.BYTES> = T.MASK_ALL
+    return all.keep_low(n)
+}
+
+@inline
+pub fn type_tag(comptime T: type) -> usize {
+    comptime if T == v32 {
+        return 32
+    } else if T == v64 {
+        return 64
+    } else {
+        return T.BYTES
+    }
+}
+""")
+            (tdir / 'alg.sk').write_text("""pub fn demo_copy(d: *u8, s: *const u8, n: usize) -> usize {
+    copy_pair(u64, d, s, min(n, 16usize))
+    copy_pair(vec, d, s, max(n, isa.BYTES))
+    return type_tag(vec) + type_tag(u32)
+}
+
+pub fn demo_pack(a: *const u8, b: *const u8, c: i8) -> usize {
+    comptime if isa < evex {
+        let eq_ab = load_p4(a, true).eq(load_p4(b, false))
+        let eq_c = load_p4(a, true).eq(vec.splat(c))
+        let ma = eq_ab.and_reduce()
+        let mo = eq_c.or_reduce()
+        let m = (ma == mo).clear()
+
+        if m.any() {
+            return m.first()
+        }
+    } else {
+        let x = load_p4(a, true) ^ load_p4(b, false)
+        let ma = x.or_reduce()
+        let mo = x.min_reduce()
+        let m = (ma == mo).clear()
+
+        if m.any() {
+            return m.first()
+        }
+
+        comptime if isa == evex512 {
+            let k = low_m(v64, 17usize)
+            return usize(k.bits())
+        }
+    }
+
+    return 0
+}
+""")
+            for isa in ('sse2', 'avx2', 'evex512'):
+                m = opt_module.Module(tdir, isa, {}, unit=isa)
+                pipeline.optimize(m)
+                for fn in m.emitted():
+                    mf, code, _ = codegen.compile_function(fn, isa)
+                    verify_codegen([(isa, isa, fn, False, 0, code, mf, ())])
+
+        # Type comparison error diagnostic: < on types must fail cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'bad_ty_cmp.sk'
+            p.write_text("""@inline
+fn f(comptime T: type) -> usize {
+    comptime if T < v32 {
+        return 1
+    }
+    return 0
+}
+pub fn g() -> usize {
+    return f(v16)
+}
+""")
+            with self.assertRaisesRegex(opt_source.Error, 'invalid type comparison'):
+                opt_lang.parse_file(p, isa='sse2')
+
 
 if __name__ == '__main__':
     unittest.main()

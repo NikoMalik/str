@@ -80,11 +80,6 @@ fn cspn_stop(set: v16, text: v16) -> u32 {
 }
 
 @inline
-fn load_set_second16(set: *const u8, out: *v16) -> bool {
-    return load_set16(set + 16, out)
-}
-
-@inline
 fn spn2_misses(set1: v16, set2: v16, text: v16) -> u32 {
     return set1.cmpistrm(text, SPN_MASK_MODE).low32() &
            set2.cmpistrm(text, SPN_MASK_MODE).low32()
@@ -107,17 +102,21 @@ fn cspn2_index(set1: v16, set2: v16, text: v16) -> u32 {
 }
 
 @inline
-fn mask_1(v: vec, needle: vec, comptime is_cspn: bool) -> mask {
+fn pair_index(set1: v16, set2: v16, text: v16, comptime is_cspn: bool) -> u32 {
     comptime if is_cspn {
-        return (v == needle) | (v == 0)
+        return cspn2_index(set1, set2, text)
     } else {
-        return v != needle
+        return ctz(spn2_misses(set1, set2, text) | (1u32 << 16))
     }
 }
 
 @inline
-fn mask_2(v: vec, n0: vec, n1: vec, comptime is_cspn: bool) -> mask {
-    comptime if is_cspn {
+fn mask_small(v: vec, n0: vec, n1: vec, comptime k: i32, comptime is_cspn: bool) -> mask {
+    comptime if k == 1 && is_cspn {
+        return (v == n0) | (v == 0)
+    } else if k == 1 {
+        return v != n0
+    } else if is_cspn {
         return (v == n0) | (v == n1) | (v == 0)
     } else {
         return ~((v == n0) | (v == n1))
@@ -125,31 +124,11 @@ fn mask_2(v: vec, n0: vec, n1: vec, comptime is_cspn: bool) -> mask {
 }
 
 @inline
-fn scan_1(from: *const u8, s: *const u8, c: u8, comptime is_cspn: bool) -> usize {
-    let needle = vec.splat(i8(c))
-    var a = align_down(from, isa.BYTES)
-    var m = mask_1(vec.loada(a), needle, is_cspn).after(from - a)
-
-    if m.any() {
-        return usize(from - s) + m.first()
-    }
-
-    loop {
-        a += isa.BYTES
-        m = mask_1(vec.loada(a), needle, is_cspn)
-
-        if m.any() {
-            return usize(a - s) + m.first()
-        }
-    }
-}
-
-@inline
-fn scan_2(from: *const u8, s: *const u8, c0: u8, c1: u8, comptime is_cspn: bool) -> usize {
+fn scan_small(from: *const u8, s: *const u8, c0: u8, c1: u8, comptime k: i32, comptime is_cspn: bool) -> usize {
     let n0 = vec.splat(i8(c0))
     let n1 = vec.splat(i8(c1))
     var a = align_down(from, isa.BYTES)
-    var m = mask_2(vec.loada(a), n0, n1, is_cspn).after(from - a)
+    var m = mask_small(vec.loada(a), n0, n1, k, is_cspn).after(from - a)
 
     if m.any() {
         return usize(from - s) + m.first()
@@ -157,7 +136,7 @@ fn scan_2(from: *const u8, s: *const u8, c0: u8, c1: u8, comptime is_cspn: bool)
 
     loop {
         a += isa.BYTES
-        m = mask_2(vec.loada(a), n0, n1, is_cspn)
+        m = mask_small(vec.loada(a), n0, n1, k, is_cspn)
 
         if m.any() {
             return usize(a - s) + m.first()
@@ -167,58 +146,79 @@ fn scan_2(from: *const u8, s: *const u8, c0: u8, c1: u8, comptime is_cspn: bool)
 
 @requires(from >= s)
 pub fn strcspn_1(from: *const u8, s: *const u8, c: u8) -> usize {
-    return scan_1(from, s, c, true)
+    return scan_small(from, s, c, 0u8, 1, true)
 }
 
 @requires(from >= s)
 pub fn strcspn_2(from: *const u8, s: *const u8, c0: u8, c1: u8) -> usize {
-    return scan_2(from, s, c0, c1, true)
+    return scan_small(from, s, c0, c1, 2, true)
 }
 
 @requires(from >= s)
 pub fn strspn_1(from: *const u8, s: *const u8, c: u8) -> usize {
-    return scan_1(from, s, c, false)
+    return scan_small(from, s, c, 0u8, 1, false)
 }
 
 @requires(from >= s)
 pub fn strspn_2(from: *const u8, s: *const u8, c0: u8, c1: u8) -> usize {
-    return scan_2(from, s, c0, c1, false)
+    return scan_small(from, s, c0, c1, 2, false)
 }
 
 @inline
-fn table_build(table: *u8, set_in: *const u8) {
-    let zero = v16.zero()
+fn dispatch_1(from: *const u8, s: *const u8, c: u8, comptime is_cspn: bool) -> usize {
+    comptime if is_cspn {
+        @tail
+        return str_table.strcspn_1(from, s, c)
+    } else {
+        @tail
+        return str_table.strspn_1(from, s, c)
+    }
+}
+
+@inline
+fn dispatch_2(from: *const u8, s: *const u8, c0: u8, c1: u8, comptime is_cspn: bool) -> usize {
+    comptime if is_cspn {
+        @tail
+        return str_table.strcspn_2(from, s, c0, c1)
+    } else {
+        @tail
+        return str_table.strspn_2(from, s, c0, c1)
+    }
+}
+
+// Duality: table[b] == 1 iff b is a stop byte (for both strspn and strcspn).
+@inline
+fn table_scan(s: *const u8, set_in: *const u8, comptime is_cspn: bool) -> usize {
+    var table: [256]u8
+    var init: v16
+    var mark: u8
+
+    comptime if is_cspn {
+        init = v16.zero()
+        mark = 1u8
+    } else {
+        init = v16.splat(1i8)
+        mark = 0u8
+    }
 
     for var i = 0; i < 256; i += 16 {
-        store(table + i, zero)
+        store(table + i, init)
     }
 
     var set = set_in
 
     while *set {
-        table[*set] = 1
+        table[*set] = mark
         set += 1
     }
-}
-
-@inline
-fn table_scan(s: *const u8, set: *const u8, comptime is_cspn: bool) -> usize {
-    var table: [256]u8
-    table_build(table, set)
 
     comptime if is_cspn {
         table[0] = 1
     }
 
     comptime for i in 0..4 {
-        comptime if is_cspn {
-            if table[s[i]] {
-                return i
-            }
-        } else {
-            if !table[s[i]] {
-                return i
-            }
+        if table[s[i]] {
+            return i
         }
     }
 
@@ -228,39 +228,21 @@ fn table_scan(s: *const u8, set: *const u8, comptime is_cspn: bool) -> usize {
     var c2: u32
     var c3: u32
 
-    comptime if is_cspn {
-        do {
-            p += 4
-            c0 = u32(table[p[0]])
-            c1 = u32(table[p[1]])
-            c2 = u32(table[p[2]])
-            c3 = u32(table[p[3]])
-        } while !(c0 | c1 | c2 | c3)
+    do {
+        p += 4
+        c0 = u32(table[p[0]])
+        c1 = u32(table[p[1]])
+        c2 = u32(table[p[2]])
+        c3 = u32(table[p[3]])
+    } while !(c0 | c1 | c2 | c3)
 
-        let count = usize(p - s)
+    let count = usize(p - s)
 
-        if c0 | c1 {
-            return count + 1 - usize(c0)
-        }
-
-        return count + 3 - usize(c2)
-    } else {
-        do {
-            p += 4
-            c0 = u32(table[p[0]])
-            c1 = u32(table[p[1]])
-            c2 = u32(table[p[2]])
-            c3 = u32(table[p[3]])
-        } while c0 & c1 & c2 & c3
-
-        let count = usize(p - s)
-
-        if !(c0 & c1) {
-            return count + usize(c0)
-        }
-
-        return count + 2 + usize(c2)
+    if c0 | c1 {
+        return count + 1 - usize(c0)
     }
+
+    return count + 3 - usize(c2)
 }
 
 fn strspn_table(s: *const u8, set: *const u8) -> usize {
@@ -271,209 +253,7 @@ fn strcspn_table(s: *const u8, set: *const u8) -> usize {
     return table_scan(s, set, true)
 }
 
-comptime if isa == sse2 {
-    @inline
-    fn sse2_scan(s: *const u8, set: *const u8, comptime is_cspn: bool) -> usize {
-        unlikely if !set[0] {
-            comptime if is_cspn {
-                @tail
-                return str_strlen(s)
-            } else {
-                return 0
-            }
-        }
-
-        if !set[1] {
-            comptime if is_cspn {
-                @tail
-                return str_table.strcspn_1(s, s, set[0])
-            } else {
-                @tail
-                return str_table.strspn_1(s, s, set[0])
-            }
-        }
-
-        if !set[2] {
-            comptime if is_cspn {
-                @tail
-                return str_table.strcspn_2(s, s, set[0], set[1])
-            } else {
-                @tail
-                return str_table.strspn_2(s, s, set[0], set[1])
-            }
-        }
-
-        comptime if is_cspn {
-            @tail
-            return strcspn_table(s, set)
-        } else {
-            @tail
-            return strspn_table(s, set)
-        }
-    }
-
-    pub fn strspn(s: *const u8, set: *const u8) -> usize {
-        return sse2_scan(s, set, false)
-    }
-
-    pub fn strcspn(s: *const u8, set: *const u8) -> usize {
-        return sse2_scan(s, set, true)
-    }
-} else if isa == sse42 {
-    @inline
-    fn pcmpistri_scan(s: *const u8, set: v16, comptime is_cspn: bool) -> usize {
-        let (head, valid) = load_head16(s)
-        var i: u32
-
-        comptime if is_cspn {
-            i = cspn_index(set, head)
-        } else {
-            i = set.cmpistri(head, SPN_MODE)
-        }
-
-        if i < valid {
-            return usize(i)
-        }
-
-        var p = after_head(s, valid)
-        let z = zero_mask16(set)
-        let w = set.low32()
-
-        if z & 2 {
-            comptime if is_cspn {
-                @tail
-                return str_table.strcspn_1(p, s, u8(w))
-            } else {
-                @tail
-                return str_table.strspn_1(p, s, u8(w))
-            }
-        }
-
-        if z & 4 {
-            comptime if is_cspn {
-                @tail
-                return str_table.strcspn_2(p, s, u8(w), u8(w >> 8))
-            } else {
-                @tail
-                return str_table.strspn_2(p, s, u8(w), u8(w >> 8))
-            }
-        }
-
-        loop {
-            comptime if is_cspn {
-                i = cspn_index(set, v16.loada(p))
-            } else {
-                i = set.cmpistri(v16.loada(p), SPN_MODE)
-            }
-
-            if i < 16 {
-                return usize(p - s) + usize(i)
-            }
-
-            p += 16
-        }
-    }
-
-    fn strspn_pcmpistri(s: *const u8, set: v16) -> usize {
-        return pcmpistri_scan(s, set, false)
-    }
-
-    fn strspn_pcmpistrm32(s: *const u8, set1: v16, set2: v16) -> usize {
-        let (head, valid) = load_head16(s)
-        var m = spn2_misses(set1, set2, head)
-
-        if m && ctz(m) < valid {
-            return usize(ctz(m))
-        }
-
-        var p = after_head(s, valid)
-
-        loop {
-            m = spn2_misses(set1, set2, v16.loada(p))
-
-            if m {
-                return usize(p - s) + usize(ctz(m))
-            }
-
-            p += 16
-        }
-    }
-
-    @inline
-    fn strcspn_pcmpistrm32(s: *const u8, set1: v16, set2: v16) -> usize {
-        let (head, valid) = load_head16(s)
-        var i = cspn2_index(set1, set2, head)
-
-        if i < valid {
-            return usize(i)
-        }
-
-        var p = after_head(s, valid)
-
-        loop {
-            i = cspn2_index(set1, set2, v16.loada(p))
-
-            if i < 16 {
-                return usize(p - s) + usize(i)
-            }
-
-            p += 16
-        }
-    }
-
-    @inline
-    fn sse42_scan(s: *const u8, set: *const u8, comptime is_cspn: bool) -> usize {
-        var set1: v16
-        var set2: v16
-
-        unlikely if !set[0] {
-            comptime if is_cspn {
-                @tail
-                return str_strlen(s)
-            } else {
-                return 0
-            }
-        }
-
-        if load_set16(set, &set1) {
-            comptime if is_cspn {
-                return pcmpistri_scan(s, set1, true)
-            } else {
-                return strspn_pcmpistri(s, set1)
-            }
-        }
-
-        set1 = v16.load(set)
-
-        if load_set_second16(set, &set2) {
-            comptime if is_cspn {
-                return strcspn_pcmpistrm32(s, set1, set2)
-            } else {
-                return strspn_pcmpistrm32(s, set1, set2)
-            }
-        }
-
-        comptime if is_cspn {
-            @tail
-            return strcspn_table(s, set)
-        } else {
-            @tail
-            return strspn_table(s, set)
-        }
-    }
-
-    pub fn strspn(s: *const u8, set: *const u8) -> usize {
-        return sse42_scan(s, set, false)
-    }
-
-    pub fn strcspn(s: *const u8, set: *const u8) -> usize {
-        return sse42_scan(s, set, true)
-    }
-
-    pub fn strcspn_flags(s: *const u8, set: *const u8) -> usize {
-        return sse42_scan(s, set, true)
-    }
-} else {
+comptime if isa >= avx2 {
     @inline
     fn truffle_bits() -> v32 {
         return v16.bytes(1, 2, 4, 8, 16, 32, 64, -128, 0, 0, 0, 0, 0, 0, 0, 0).broadcast256()
@@ -582,24 +362,69 @@ comptime if isa == sse2 {
         @tail
         return truffle_scan(from, s, low, high, members)
     }
+}
 
+comptime if isa == sse2 {
+    @inline
+    fn sse2_scan(s: *const u8, set: *const u8, comptime is_cspn: bool) -> usize {
+        unlikely if !set[0] {
+            comptime if is_cspn {
+                @tail
+                return str_strlen(s)
+            } else {
+                return 0
+            }
+        }
+
+        if !set[1] {
+            return dispatch_1(s, s, set[0], is_cspn)
+        }
+
+        if !set[2] {
+            return dispatch_2(s, s, set[0], set[1], is_cspn)
+        }
+
+        comptime if is_cspn {
+            @tail
+            return strcspn_table(s, set)
+        } else {
+            @tail
+            return strspn_table(s, set)
+        }
+    }
+
+    pub fn strspn(s: *const u8, set: *const u8) -> usize {
+        return sse2_scan(s, set, false)
+    }
+
+    pub fn strcspn(s: *const u8, set: *const u8) -> usize {
+        return sse2_scan(s, set, true)
+    }
+} else {
     const PCMPISTRM_PAIR_BLOCKS: i32 = 4
 
     @inline
-    fn set_scan(s: *const u8, set: *const u8, members: bool) -> usize {
+    fn pcmp_set_scan(s: *const u8, set: *const u8, comptime is_cspn: bool) -> usize {
+        unlikely if !set[0] {
+            comptime if is_cspn {
+                @tail
+                return str_strlen(s)
+            } else {
+                return 0
+            }
+        }
+
         var set1: v16
         var set2: v16
-        var from = s
 
         if load_set16(set, &set1) {
             let (x_head, valid) = load_head16(s)
-            var x = x_head
             var idx: u32
 
-            if members {
-                idx = cspn_index(set1, x)
+            comptime if is_cspn {
+                idx = cspn_index(set1, x_head)
             } else {
-                idx = set1.cmpistri(x, SPN_MODE)
+                idx = set1.cmpistri(x_head, SPN_MODE)
             }
 
             let z = zero_mask16(set1)
@@ -608,131 +433,130 @@ comptime if isa == sse2 {
                 return usize(idx)
             }
 
-            from = after_head(s, valid)
+            var from = after_head(s, valid)
 
             if z & 6 {
                 let w = set1.low32()
 
                 if z & 2 {
-                    if members {
-                        @tail
-                        return str_table.strcspn_1(from, s, u8(w))
-                    }
-
-                    @tail
-                    return str_table.strspn_1(from, s, u8(w))
+                    return dispatch_1(from, s, u8(w), is_cspn)
                 }
 
-                if members {
-                    @tail
-                    return str_table.strcspn_2(from, s, u8(w), u8(w >> 8))
+                return dispatch_2(from, s, u8(w), u8(w >> 8), is_cspn)
+            }
+
+            comptime if isa == sse42 {
+                loop {
+                    let x = v16.loada(from)
+
+                    comptime if is_cspn {
+                        idx = cspn_index(set1, x)
+                    } else {
+                        idx = set1.cmpistri(x, SPN_MODE)
+                    }
+
+                    if idx < 16 {
+                        return usize(from - s) + usize(idx)
+                    }
+
+                    from += 16
+                }
+            } else {
+                var blocks = str_table.scan_tables / 16
+
+                while blocks {
+                    let x = v16.loada(from)
+
+                    comptime if is_cspn {
+                        if !set1.cmpistra(x, CSPN_MODE) {
+                            return usize(from - s) + usize(cspn_stop(set1, x))
+                        }
+                    } else {
+                        if set1.cmpistrc(x, SPN_MODE) {
+                            return usize(from - s) + usize(set1.cmpistri(x, SPN_MODE))
+                        }
+                    }
+
+                    blocks -= 1
+                    from += 16
+                }
+
+                var cnt: usize = 16
+
+                if z {
+                    cnt = usize(ctz(z))
                 }
 
                 @tail
-                return str_table.strspn_2(from, s, u8(w), u8(w >> 8))
+                return truffle_scan32(from, s, set1, v16.zero(), cnt, is_cspn)
             }
-
-            var blocks = str_table.scan_tables / 16
-
-            while blocks {
-                x = v16.loada(from)
-
-                if members {
-                    if !set1.cmpistra(x, CSPN_MODE) {
-                        return usize(from - s) + usize(cspn_stop(set1, x))
-                    }
-                } else {
-                    if set1.cmpistrc(x, SPN_MODE) {
-                        return usize(from - s) + usize(set1.cmpistri(x, SPN_MODE))
-                    }
-                }
-
-                blocks -= 1
-                from += 16
-            }
-
-            var cnt: usize = 16
-
-            if z {
-                cnt = usize(ctz(z))
-            }
-
-            @tail
-            return truffle_scan32(from, s, set1, v16.zero(), cnt, members)
         }
 
-        if load_set_second16(set, &set2) {
+        if load_set16(set + 16, &set2) {
             set1 = v16.load(set)
             let (x_head, valid) = load_head16(s)
-            var x = x_head
-            var idx: u32
-
-            if members {
-                idx = cspn2_index(set1, set2, x)
-            } else {
-                idx = ctz(spn2_misses(set1, set2, x) | (1u32 << 16))
-            }
+            var idx = pair_index(set1, set2, x_head, is_cspn)
 
             if usize(idx) < valid {
                 return usize(idx)
             }
 
-            from = after_head(s, valid)
+            var from = after_head(s, valid)
 
-            for k in 0..PCMPISTRM_PAIR_BLOCKS {
-                x = v16.loada(from)
+            comptime if isa == sse42 {
+                loop {
+                    idx = pair_index(set1, set2, v16.loada(from), is_cspn)
 
-                if members {
-                    idx = cspn2_index(set1, set2, x)
-                } else {
-                    idx = ctz(spn2_misses(set1, set2, x) | (1u32 << 16))
+                    if idx < 16 {
+                        return usize(from - s) + usize(idx)
+                    }
+
+                    from += 16
+                }
+            } else {
+                for k in 0..PCMPISTRM_PAIR_BLOCKS {
+                    idx = pair_index(set1, set2, v16.loada(from), is_cspn)
+
+                    if idx < 16 {
+                        return usize(from - s) + usize(idx)
+                    }
+
+                    from += 16
                 }
 
-                if idx < 16 {
-                    return usize(from - s) + usize(idx)
+                let z = zero_mask16(set2)
+                var cnt: usize = 16
+
+                if z {
+                    cnt = usize(ctz(z))
                 }
 
-                from += 16
+                @tail
+                return truffle_scan32(from, s, set1, set2, 16 + cnt, is_cspn)
             }
+        }
 
-            let z = zero_mask16(set2)
-            var cnt: usize = 16
-
-            if z {
-                cnt = usize(ctz(z))
-            }
-
+        comptime if isa == sse42 && is_cspn {
             @tail
-            return truffle_scan32(from, s, set1, set2, 16 + cnt, members)
-        }
-
-        @tail
-        return truffle_scan_long(from, s, set, members)
-    }
-
-    @inline
-    fn cspn_avx2(str: *const u8, reject: *const u8) -> usize {
-        unlikely if !reject[0] {
+            return strcspn_table(s, set)
+        } else if isa == sse42 {
             @tail
-            return str_strlen(str)
+            return strspn_table(s, set)
+        } else {
+            @tail
+            return truffle_scan_long(s, s, set, is_cspn)
         }
-
-        return set_scan(str, reject, true)
     }
 
-    pub fn strcspn(str: *const u8, reject: *const u8) -> usize {
-        return cspn_avx2(str, reject)
+    pub fn strspn(s: *const u8, set: *const u8) -> usize {
+        return pcmp_set_scan(s, set, false)
     }
 
-    pub fn strcspn_flags(str: *const u8, reject: *const u8) -> usize {
-        return cspn_avx2(str, reject)
+    pub fn strcspn(s: *const u8, set: *const u8) -> usize {
+        return pcmp_set_scan(s, set, true)
     }
 
-    pub fn strspn(str: *const u8, accept: *const u8) -> usize {
-        unlikely if !accept[0] {
-            return 0
-        }
-
-        return set_scan(str, accept, false)
+    pub fn strcspn_flags(s: *const u8, set: *const u8) -> usize {
+        return pcmp_set_scan(s, set, true)
     }
 }

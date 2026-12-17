@@ -1,5 +1,29 @@
 // memset and fill size-class kernels across SSE2, REP, AVX2, EVEX-256, and EVEX-512.
 
+@inline
+fn fill_small(d: *u8, c: i32, n: usize) {
+    if n >= 8 {
+        likely if n >= 16 {
+            let v = v16.splat(i8(c))
+            store(d, v)
+            store(d + n - 16, v)
+        } else {
+            let w = u64(u8(c)) * 0x0101_0101_0101_0101u64
+            store(d, w)
+            store(d + n - 8, w)
+        }
+    } else if n >= 4 {
+        let w = u32(u8(c)) * 0x0101_0101u32
+        store(d, w)
+        store(d + n - 4, w)
+    } else if n {
+        let b = u8(c)
+        d[0] = b
+        d[n >> 1] = b
+        d[n - 1] = b
+    }
+}
+
 @kernel(fill, 9..63)
 @returns(d)
 pub fn fill_rep(d: *u8, c: i32, n: usize) -> *void {
@@ -10,40 +34,17 @@ pub fn fill_rep(d: *u8, c: i32, n: usize) -> *void {
 @inline
 fn fill_loop_body(d: *u8, v: vec, n: usize) -> *void {
     let p4 = pack4.splat(v)
+    store(d, p4)
+    let end = d + n - pack4.BYTES
+    var dp: *u8 = align_down(d + pack4.BYTES, vec.BYTES)
 
-    comptime if isa < avx2 {
-        store(d, v)
-        let skew = 16 - (usize(d) & 15)
-        var dp = d + skew
-        var left = n - skew
-
-        while left >= 64 {
-            storea(dp, p4)
-            dp += 64
-            left -= 64
-        }
-
-        while left >= 16 {
-            storea(dp, v)
-            dp += 16
-            left -= 16
-        }
-
-        store(d + n - 16, v)
-    } else {
-        store(d, p4)
-        let end = d + n - pack4.BYTES
-        var dp: *u8 = align_down(d + pack4.BYTES, vec.BYTES)
-
-        @unroll(1)
-        while dp < end {
-            storea(dp, p4)
-            dp += pack4.BYTES
-        }
-
-        store(end, p4)
+    @unroll(1)
+    while dp < end {
+        storea(dp, p4)
+        dp += pack4.BYTES
     }
 
+    store(end, p4)
     return d
 }
 
@@ -56,18 +57,12 @@ pub fn fill_loop(d: *u8, c: i32, n: usize) -> *void {
 @kernel(fill, 9..63)
 @returns(d)
 pub fn fill_nt(d: *u8, c: i32, n: usize) -> *void {
-    let p4 = pack4.splat(i8(c))
+    let v = vec.splat(i8(c))
+    let p4 = pack4.splat(v)
     let end = d + n - isa.PACK4_BYTES
     var p: *u8 = align_down(d, 64) + 64
 
-    comptime if isa.BYTES == 16 {
-        store(d, p4)
-    } else if isa.BYTES == 32 {
-        store(d, p4[0])
-        store(d + 32, p4[0])
-    } else {
-        store(d, p4[0])
-    }
+    store(d, H64.splat(v))
 
     @unroll(1)
     while p < end {
@@ -90,39 +85,24 @@ pub fn memset(dst: *void, c: i32, n: usize) -> *void {
                 return dst
             }
 
-            let v = v64.splat(i8(c))
-
-            likely if !window_out(d) {
-                mstore(d, low_mask64(n), v)
-            } else {
-                mstore(d + n - 64, ~low_mask64(64 - n), v)
-            }
-
+            mstore_fill(v64, d, v64.splat(i8(c)), n)
             return dst
         }
 
         if n <= 128 {
-            let v = v64.splat(i8(c))
-            store(d, v)
-            store(d + n - 64, v)
+            fill_pair(H64, d, c, n)
             return dst
         }
 
         if n <= 256 {
-            let p2 = pack2.splat(v64.splat(i8(c)))
-            store(d, p2)
-            store(d + n - 128, p2)
+            fill_pair(H128, d, c, n)
             return dst
         }
 
         if n <= 512 {
-            let p4 = pack4.splat(v64.splat(i8(c)))
-            store(d, p4)
-            store(d + n - 256, p4)
+            fill_pair(pack4, d, c, n)
             return dst
         }
-
-        return call_fill(d, c, n)
     } else {
         if n <= 32 {
             fill_small(d, c, n)
@@ -131,14 +111,12 @@ pub fn memset(dst: *void, c: i32, n: usize) -> *void {
 
         comptime if isa < avx2 {
             if n <= 64 {
-                fill_33_64(d, v16.splat(i8(c)), n)
+                fill_pair(pack2, d, c, n)
                 return dst
             }
 
             if n <= 128 {
-                let p4 = pack4.splat(i8(c))
-                store(d, p4)
-                store(d + n - 64, p4)
+                fill_pair(H64, d, c, n)
                 return dst
             }
 
@@ -160,14 +138,12 @@ pub fn memset(dst: *void, c: i32, n: usize) -> *void {
             }
 
             if n <= 256 {
-                let p4 = pack4.splat(v32.splat(i8(c)))
-                store(d, p4)
-                store(d + n - 128, p4)
+                fill_pair(H128, d, c, n)
                 return dst
             }
 
             if n <= 512 {
-                let p4 = pack4.splat(v32.splat(i8(c)))
+                let p4 = pack4.splat(i8(c))
                 store(d, p4)
                 store(d + 128, p4)
                 store(d + n - 256, p4)
@@ -175,7 +151,7 @@ pub fn memset(dst: *void, c: i32, n: usize) -> *void {
                 return dst
             }
         }
-
-        return call_fill(d, c, n)
     }
+
+    return call_regime(*u8, i32, *void, str_table.fill, str_table.fill_cut, d, c, n)
 }

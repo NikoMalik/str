@@ -2,17 +2,40 @@
 
 comptime if isa < avx2 {
     @returns(d)
-    pub fn strcpy_long(d: *u8, s: *const u8, a: *const u8) -> *void {
-        return strcpy_long16(d, s)
+    pub fn strcpy_long(d: *u8, s: *const u8, pa: *const u8) -> *void {
+        var a = align_down(s, 16) + 16
+        var next = v16.loada(a)
+        var m = zero_mask16(next)
+
+        if m {
+            copy_small(d, s, usize(a - s) + usize(ctz(m)) + 1)
+            return pin(d)
+        }
+
+        store(d, v16.load(s))
+        var off = usize(a - s)
+
+        loop {
+            let blk = next
+            a += 16
+            next = v16.loada(a)
+            m = zero_mask16(next)
+            store(d + off, blk)
+            off += 16
+
+            if m {
+                break
+            }
+        }
+
+        let nul = a + ctz(m)
+        store(d + (nul - s) - 15, v16.load(nul - 15))
+        return pin(d)
     }
 } else if isa.BYTES == 32 {
     @inline
     fn zmask32(x: v32) -> m32 {
-        comptime if isa == avx2 {
-            return x.eq(0).movemask()
-        } else {
-            return x.zero_mask()
-        }
+        return (x == 0).bits()
     }
 
     @returns(d)
@@ -74,11 +97,11 @@ comptime if isa < avx2 {
 
         comptime if isa == avx2 {
             var px = pack4.loada(a)
-            m = px[0].min_u8(px[1]).min_u8(px[2].min_u8(px[3])).eq(0).movemask()
+            m = px.min_reduce().eq(0).movemask()
 
             while !m {
                 let py = pack4.loada(a + 128)
-                m = py[0].min_u8(py[1]).min_u8(py[2].min_u8(py[3])).eq(0).movemask()
+                m = py.min_reduce().eq(0).movemask()
                 store(d + off, px)
                 a += 128
                 off += 128
@@ -89,7 +112,7 @@ comptime if isa < avx2 {
                 }
 
                 px = pack4.loada(a + 128)
-                m = px[0].min_u8(px[1]).min_u8(px[2].min_u8(px[3])).eq(0).movemask()
+                m = px.min_reduce().eq(0).movemask()
                 store(d + off, py)
                 a += 128
                 off += 128
@@ -141,25 +164,11 @@ comptime if isa < avx2 {
     }
 } else {
     @inline
-    fn copy_le64(d: *u8, s: *const u8, n: usize) {
-        likely if !window_out(d) {
-            let k = low_mask64(n)
-            mstore(d, k, v64.mload(s, k))
-        } else {
-            let k = ~low_mask64(64 - n)
-            mstore(d + n - 64, k, v64.mload(s + n - 64, k))
-        }
-    }
-
-    @inline
     fn copy_le128(d: *u8, s: *const u8, n: usize) {
         if n <= 64 {
-            copy_le64(d, s, n)
+            mstore_copy(v64, d, s, n)
         } else {
-            let x = v64.load(s)
-            let y = v64.load(s + n - 64)
-            store(d, x)
-            store(d + n - 64, y)
+            copy_pair(v64, d, s, n)
         }
     }
 
@@ -312,27 +321,6 @@ comptime if isa < avx2 {
     }
 
     @inline
-    fn copy_mask16(d: *u8, s: *const u8, v: v16, m: u32) {
-        let len = usize(ctz(m))
-
-        likely if m & 0xffu32 {
-            if m & 7u32 {
-                d[0] = u8(v.low32())
-                d[len >> 1] = s[len >> 1]
-                d[len] = 0
-            } else {
-                let t = u32.load(s + len - 3)
-                u32.store(d, v)
-                store(d + len - 3, t)
-            }
-        } else {
-            let t = u64.load(s + len - 7)
-            u64.store(d, v)
-            store(d + len - 7, t)
-        }
-    }
-
-    @inline
     fn strcpy_tiny(d: *u8, s: *const u8) -> bool {
         let left = page_left(s)
 
@@ -341,7 +329,7 @@ comptime if isa < avx2 {
             let m = zero_mask16(x0)
 
             likely if m {
-                copy_mask16(d, s, x0, m)
+                copy_cstr_mask(d, s, x0, m, false)
                 return true
             }
 
@@ -443,7 +431,7 @@ comptime if isa < avx2 {
                 let m = u32(v.zero_mask())
 
                 if m {
-                    store_prefix(d, s, v, usize(ctz(m)) + 1)
+                    mstore_prefix(v16, d, s, v, usize(ctz(m)) + 1)
                     return dst
                 }
             }

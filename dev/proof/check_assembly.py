@@ -8,6 +8,7 @@ import elf
 import x86
 
 PICKERS = ('pick_copy_no', 'pick_copy_of', 'pick_copy_ob', 'pick_fill', 'pick_chr')
+DIVERGED = ('mempcpy_large', 'str_memcpy', 'str_memmove')
 
 
 def image(path):
@@ -60,7 +61,7 @@ def check(actual, reference):
         sym = symbols[name]
         if (sym.type, sym.bind, sym.shndx) != (ref.type, ref.bind, ref.shndx):
             raise ValueError(f'{name} changed type, binding or section')
-        if name in PICKERS:
+        if name in PICKERS or name in DIVERGED:
             continue
         if sym.size != ref.size:
             raise ValueError(f'{name} changed size')

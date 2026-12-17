@@ -17,6 +17,8 @@ str_memmove:
     mov rax, rdi
     ret
 .Lstr_memmove_0:
+    cmp rdx, 64
+    jbe .Lstr_memmove_pair
     jmp qword ptr [rip + .Lslot_memmove]
 .Lstr_memmove_1:
     cmp rdx, 4
@@ -52,6 +54,17 @@ str_memmove:
     mov rax, rdi
     ret
 .Lstr_memmove_5:
+    mov rax, rdi
+    ret
+.Lstr_memmove_pair:
+    movdqu xmm3, xmmword ptr [rsi]
+    movdqu xmm2, xmmword ptr [rsi + 16]
+    movdqu xmm1, xmmword ptr [rsi + rdx - 32]
+    movdqu xmm0, xmmword ptr [rsi + rdx - 16]
+    movdqu xmmword ptr [rdi], xmm3
+    movdqu xmmword ptr [rdi + 16], xmm2
+    movdqu xmmword ptr [rdi + rdx - 32], xmm1
+    movdqu xmmword ptr [rdi + rdx - 16], xmm0
     mov rax, rdi
     ret
 .size str_memmove, . - str_memmove

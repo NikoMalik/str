@@ -37,7 +37,7 @@ str_explicit_bzero:
 mempcpy_large:
     push rbx
     mov rbx, rdx
-    call .Llocal_str_memcpy
+    call qword ptr [rip + .Lslot_memcpy]
     lea rax, [rax + rbx]
     pop rbx
     ret

@@ -682,6 +682,8 @@ copy_of_rep_evex512:
 
 .subsection 148
 .balign 64, 0xcc
+.type copy_no_loop_evex512, @function
+copy_no_loop_evex512:
 .type copy_of_loop_evex512, @function
 copy_of_loop_evex512:
     mov eax, edi
@@ -722,6 +724,7 @@ copy_of_loop_evex512:
     mov rax, rdi
     ret
 .size copy_of_loop_evex512, . - copy_of_loop_evex512
+.size copy_no_loop_evex512, . - copy_no_loop_evex512
 
 .subsection 149
 .balign 64, 0xcc

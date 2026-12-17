@@ -93,7 +93,7 @@ pick_rules_copy_no:
     RULE STR_ERMS|STR_AMD, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_1
     RULE STR_ERMS|STR_FSRM, F_L3_SHARE, 2, F_NONE, 0, .Lpick_copy_no_2
     RULE STR_ERMS|STR_FSRM, F_L2, -7, F_NONE, 0, .Lpick_copy_no_3
-    RULE STR_ERMS|STR_FSRM, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_4
+    RULE STR_ERMS|STR_FSRM, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_5
     RULE STR_ERMS, F_L3_SHARE, 0, F_NONE, 0, .Lpick_copy_no_2
     RULE STR_ERMS|STR_L3_INCL, F_L2, -6, F_NONE, 0, .Lpick_copy_no_3
     RULE STR_ERMS|STR_L3_INCL, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_4
@@ -129,6 +129,12 @@ pick_rules_copy_no:
     .quad copy_no_rep_sse2, copy_no_rep_sse2
 .Lpick_copy_no_4:
     .quad copy_no_loop_evex, jcc.copy_no_loop_evex
+    .quad copy_no_loop_evex, jcc.copy_no_loop_evex
+    .quad copy_no_loop_avx2, jcc.copy_no_loop_avx2
+    .quad copy_no_loop_sse2, copy_no_loop_sse2
+    .quad copy_no_loop_sse2, copy_no_loop_sse2
+.Lpick_copy_no_5:
+    .quad copy_no_loop_evex512, copy_no_loop_evex512
     .quad copy_no_loop_evex, jcc.copy_no_loop_evex
     .quad copy_no_loop_avx2, jcc.copy_no_loop_avx2
     .quad copy_no_loop_sse2, copy_no_loop_sse2

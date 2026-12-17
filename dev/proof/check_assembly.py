@@ -47,7 +47,7 @@ def instructions(text, fn, symbols):
 def check(actual, reference):
     sections, symbols = image(actual)
     expected, exports = image(reference)
-    if sections.keys() != expected.keys() or symbols.keys() != exports.keys() | {'pick_walk'}:
+    if sections.keys() != expected.keys() or symbols.keys() != exports.keys() | {'pick_walk', 'copy_no_loop_evex512'}:
         raise ValueError('unexpected sections or symbols')
     for name, ref in expected.items():
         sec = sections[name]

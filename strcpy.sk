@@ -19,7 +19,17 @@ pub fn strcpy(dst: *u8, src: *const u8) -> *u8 {
     @tail
     return str_table.strcpy_long(dst, src, a + 16)
 }
-%elif isa == avx2
+%else
+%if isa.BYTES == 32
+@inline
+fn zmask32(x: v32) -> m32 {
+    %if isa == avx2
+    return x.eq(0).movemask()
+    %else
+    return x.zero_mask()
+    %end
+}
+
 @returns(d)
 pub fn strcpy_long(d: *u8, s: *const u8, pa: *const u8) -> *void {
     var a = pa
@@ -36,7 +46,7 @@ pub fn strcpy_long(d: *u8, s: *const u8, pa: *const u8) -> *void {
     }
 
     var x = v32.loada(a)
-    var m = x.eq(0).movemask()
+    var m: m32 = zmask32(x)
 
     if m {
         let n = usize(a - s) + usize(ctz(m)) + 1
@@ -70,92 +80,200 @@ pub fn strcpy_long(d: *u8, s: *const u8, pa: *const u8) -> *void {
         }
 
         x = v32.loada(a)
-        m = x.eq(0).movemask()
+        m = zmask32(x)
 
         if m {
             goto last
         }
     }
 
-    var x0 = v32.loada(a)
-    var x1 = v32.loada(a + 32)
-    var x2 = v32.loada(a + 64)
-    var x3 = v32.loada(a + 96)
+    %if isa == avx2
+    %for j in range(4)
+    var x{{j}} = v32.loada(a + {{j * 32}})
+    %end
     m = x0.min_u8(x1).min_u8(x2.min_u8(x3)).eq(0).movemask()
 
     while !m {
-        let y0 = v32.loada(a + 128)
-        let y1 = v32.loada(a + 160)
-        let y2 = v32.loada(a + 192)
-        let y3 = v32.loada(a + 224)
+        %for j in range(4)
+        let y{{j}} = v32.loada(a + {{128 + j * 32}})
+        %end
         m = y0.min_u8(y1).min_u8(y2.min_u8(y3)).eq(0).movemask()
-        store(d + off, x0)
-        store(d + off + 32, x1)
-        store(d + off + 64, x2)
-        store(d + off + 96, x3)
+        %for j in range(4)
+        store(d + off + {{j * 32}}, x{{j}})
+        %end
         a += 128
         off += 128
 
         if m {
-            x0 = y0
-            x1 = y1
-            x2 = y2
-            x3 = y3
+            %for j in range(4)
+            x{{j}} = y{{j}}
+            %end
             break
         }
 
-        x0 = v32.loada(a + 128)
-        x1 = v32.loada(a + 160)
-        x2 = v32.loada(a + 192)
-        x3 = v32.loada(a + 224)
+        %for j in range(4)
+        x{{j}} = v32.loada(a + {{128 + j * 32}})
+        %end
         m = x0.min_u8(x1).min_u8(x2.min_u8(x3)).eq(0).movemask()
-        store(d + off, y0)
-        store(d + off + 32, y1)
-        store(d + off + 64, y2)
-        store(d + off + 96, y3)
+        %for j in range(4)
+        store(d + off + {{j * 32}}, y{{j}})
+        %end
         a += 128
         off += 128
     }
 
     {
-        var m0 = x0.eq(0).movemask()
+        %for j in range(3)
+        let m{{j}} = x{{j}}.eq(0).movemask()
 
-        if m0 {
-            m = m0
+        if m{{j}} {
+            m = m{{j}}
             goto last
         }
 
-        store(d + off, x0)
+        store(d + off, x{{j}})
         a += 32
         off += 32
-        m0 = x1.eq(0).movemask()
-
-        if m0 {
-            m = m0
-            goto last
-        }
-
-        store(d + off, x1)
-        a += 32
-        off += 32
-        m0 = x2.eq(0).movemask()
-
-        if m0 {
-            m = m0
-            goto last
-        }
-
-        store(d + off, x2)
-        a += 32
-        off += 32
+        %end
     }
+    %else
+    loop {
+        let p4 = pack4.loada(a)
+
+        if p4.any_zero() {
+            %for j in range(3)
+            m = p4[{{j}}].zero_mask()
+
+            if m {
+                goto last
+            }
+
+            store(d + off, p4[{{j}}])
+            a += 32
+            off += 32
+            %end
+            m = p4[3].zero_mask()
+            goto last
+        }
+
+        store(d + off, p4)
+        a += 128
+        off += 128
+    }
+    %end
 
 last:
     let nul = a + ctz(m)
     store(d + (nul - s) - 31, v32.load(nul - 31))
     return d
 }
+%else
+@inline
+fn copy_le64(d: *u8, s: *const u8, n: usize) {
+    likely if !window_out(d) {
+        let k = low_mask64(n)
+        mstore(d, k, v64.mload(s, k))
+    } else {
+        let k = ~low_mask64(64 - n)
+        mstore(d + n - 64, k, v64.mload(s + n - 64, k))
+    }
+}
 
+@inline
+fn copy_le128(d: *u8, s: *const u8, n: usize) {
+    if n <= 64 {
+        copy_le64(d, s, n)
+    } else {
+        let x = v64.load(s)
+        let y = v64.load(s + n - 64)
+        store(d, x)
+        store(d + n - 64, y)
+    }
+}
+
+@returns(d)
+pub fn strcpy_long(d: *u8, s: *const u8, known: *const u8) -> *void {
+    var a = align_down(known, 64)
+    var x = v64.loada(a)
+    var m: m64 = x.zero_mask() >> (known - a)
+
+    if m {
+        let n = usize(known - s) + usize(ctz(m)) + 1
+
+        if n <= 128 {
+            copy_le128(d, s, n)
+        } else {
+            store(d, v64.load(s))
+            store(d + 64, v64.load(s + 64))
+            store(d + n - 64, v64.load(s + n - 64))
+        }
+
+        return d
+    }
+
+    if a < s {
+        a += 64
+        x = v64.loada(a)
+        m = x.zero_mask()
+
+        if m {
+            copy_le128(d, s, usize(a - s) + usize(ctz(m)) + 1)
+            return d
+        }
+
+        store(d, v64.load(s))
+    } else {
+        for var off: usize = 0; off < usize(a - s); off += 64 {
+            store(d + off, v64.load(s + off))
+        }
+    }
+
+    store(d + (a - s), x)
+    a += 64
+
+    while usize(a) & 255 {
+        x = v64.loada(a)
+        m = x.zero_mask()
+
+        if m {
+            goto last
+        }
+
+        store(d + (a - s), x)
+        a += 64
+    }
+
+    loop {
+        let p4 = pack4.loada(a)
+
+        if p4.any_zero() {
+            let o = d + (a - s)
+            %for j in range(3)
+            m = p4[{{j}}].zero_mask()
+
+            if m {
+                goto last
+            }
+
+            store(o + {{j * 64}}, p4[{{j}}])
+            a += 64
+            %end
+            m = p4[3].zero_mask()
+            goto last
+        }
+
+        store(d + (a - s), p4)
+        a += 256
+    }
+
+last:
+    let nul = a + ctz(m)
+    store(d + (nul - s) - 63, v64.load(nul - 63))
+    return d
+}
+%end
+
+%if isa == avx2
 @inline
 @returns(d)
 fn strcpy_wide_body(d: *u8, s: *const u8) -> *u8 {
@@ -343,228 +461,6 @@ pub fn strcpy(dst: *u8, src: *const u8) -> *u8 {
 
     @tail
     return simd_strcpy_long_tail(d, s)
-}
-
-%if isa == evex
-@returns(d)
-pub fn strcpy_long(d: *u8, s: *const u8, pa: *const u8) -> *void {
-    var a = pa
-
-    if usize(a) & 31 {
-        let m16 = zero_mask16(v16.loada(a))
-
-        if m16 {
-            copy_small(d, s, usize(a - s) + usize(ctz(m16)) + 1)
-            return d
-        }
-
-        a += 16
-    }
-
-    var x = v32.loada(a)
-    var m: m32 = x.zero_mask()
-
-    if m {
-        let n = usize(a - s) + usize(ctz(m)) + 1
-
-        if n <= 32 {
-            copy_small(d, s, n)
-        } else {
-            for var off: usize = 0; off + 32 < n; off += 32 {
-                store(d + off, v32.load(s + off))
-            }
-
-            store(d + n - 32, v32.load(s + n - 32))
-        }
-
-        return d
-    }
-
-    for var off: usize = 0; off < usize(a - s); off += 32 {
-        store(d + off, v32.load(s + off))
-    }
-
-    var off = usize(a - s)
-
-    loop {
-        store(d + off, x)
-        a += 32
-        off += 32
-
-        if !(usize(a) & 127) {
-            break
-        }
-
-        x = v32.loada(a)
-        m = x.zero_mask()
-
-        if m {
-            goto last
-        }
-    }
-
-    loop {
-        let p4 = pack4.loada(a)
-
-        if p4.any_zero() {
-            m = p4[0].zero_mask()
-
-            if m {
-                goto last
-            }
-
-            store(d + off, p4[0])
-            a += 32
-            off += 32
-            m = p4[1].zero_mask()
-
-            if m {
-                goto last
-            }
-
-            store(d + off, p4[1])
-            a += 32
-            off += 32
-            m = p4[2].zero_mask()
-
-            if m {
-                goto last
-            }
-
-            store(d + off, p4[2])
-            a += 32
-            off += 32
-            m = p4[3].zero_mask()
-            goto last
-        }
-
-        store(d + off, p4)
-        a += 128
-        off += 128
-    }
-
-last:
-    let nul = a + ctz(m)
-    store(d + (nul - s) - 31, v32.load(nul - 31))
-    return d
-}
-%else
-@inline
-fn copy_le64(d: *u8, s: *const u8, n: usize) {
-    likely if !window_out(d) {
-        let k = low_mask64(n)
-        mstore(d, k, v64.mload(s, k))
-    } else {
-        let k = ~low_mask64(64 - n)
-        mstore(d + n - 64, k, v64.mload(s + n - 64, k))
-    }
-}
-
-@inline
-fn copy_le128(d: *u8, s: *const u8, n: usize) {
-    if n <= 64 {
-        copy_le64(d, s, n)
-    } else {
-        let x = v64.load(s)
-        let y = v64.load(s + n - 64)
-        store(d, x)
-        store(d + n - 64, y)
-    }
-}
-
-@returns(d)
-pub fn strcpy_long(d: *u8, s: *const u8, known: *const u8) -> *void {
-    var a = align_down(known, 64)
-    var x = v64.loada(a)
-    var m: m64 = x.zero_mask() >> (known - a)
-
-    if m {
-        let n = usize(known - s) + usize(ctz(m)) + 1
-
-        if n <= 128 {
-            copy_le128(d, s, n)
-        } else {
-            store(d, v64.load(s))
-            store(d + 64, v64.load(s + 64))
-            store(d + n - 64, v64.load(s + n - 64))
-        }
-
-        return d
-    }
-
-    if a < s {
-        a += 64
-        x = v64.loada(a)
-        m = x.zero_mask()
-
-        if m {
-            copy_le128(d, s, usize(a - s) + usize(ctz(m)) + 1)
-            return d
-        }
-
-        store(d, v64.load(s))
-    } else {
-        for var off: usize = 0; off < usize(a - s); off += 64 {
-            store(d + off, v64.load(s + off))
-        }
-    }
-
-    store(d + (a - s), x)
-    a += 64
-
-    while usize(a) & 255 {
-        x = v64.loada(a)
-        m = x.zero_mask()
-
-        if m {
-            goto last
-        }
-
-        store(d + (a - s), x)
-        a += 64
-    }
-
-    loop {
-        let p4 = pack4.loada(a)
-
-        if p4.any_zero() {
-            let o = d + (a - s)
-            m = p4[0].zero_mask()
-
-            if m {
-                goto last
-            }
-
-            store(o, p4[0])
-            a += 64
-            m = p4[1].zero_mask()
-
-            if m {
-                goto last
-            }
-
-            store(o + 64, p4[1])
-            a += 64
-            m = p4[2].zero_mask()
-
-            if m {
-                goto last
-            }
-
-            store(o + 128, p4[2])
-            a += 64
-            m = p4[3].zero_mask()
-            goto last
-        }
-
-        store(d + (a - s), p4)
-        a += 256
-    }
-
-last:
-    let nul = a + ctz(m)
-    store(d + (nul - s) - 63, v64.load(nul - 63))
-    return d
 }
 %end
 %end

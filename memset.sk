@@ -7,19 +7,17 @@ pub fn fill_rep(d: *u8, c: i32, n: usize) -> *void {
     return d
 }
 
-%if isa < avx2
 @inline
-fn fill_loop_body(d: *u8, v: v16, n: usize) -> *void {
+fn fill_loop_body(d: *u8, v: vec, n: usize) -> *void {
+    let p4 = pack4.splat(v)
+    %if isa < avx2
     store(d, v)
     let skew = 16 - (usize(d) & 15)
     var dp = d + skew
     var left = n - skew
 
     while left >= 64 {
-        storea(dp, v)
-        storea(dp + 16, v)
-        storea(dp + 32, v)
-        storea(dp + 48, v)
+        storea(dp, p4)
         dp += 64
         left -= 64
     }
@@ -31,73 +29,7 @@ fn fill_loop_body(d: *u8, v: v16, n: usize) -> *void {
     }
 
     store(d + n - 16, v)
-    return d
-}
-
-@kernel(fill, 9..63)
-@returns(d)
-pub fn fill_loop(d: *u8, c: i32, n: usize) -> *void {
-    return fill_loop_body(d, v16.splat(i8(c)), n)
-}
-
-@kernel(fill, 9..63)
-@returns(d)
-pub fn fill_nt(d: *u8, c: i32, n: usize) -> *void {
-    let v = v16.splat(i8(c))
-    let end = d + n - 64
-    var p: *u8 = align_down(d, 64) + 64
-    store(d, v)
-    store(d + 16, v)
-    store(d + 32, v)
-    store(d + 48, v)
-
-    @unroll(1)
-    while p < end {
-        stream(p, v)
-        stream(p + 16, v)
-        stream(p + 32, v)
-        stream(p + 48, v)
-        p += 64
-    }
-
-    sfence()
-    store(end, v)
-    store(end + 16, v)
-    store(end + 32, v)
-    store(end + 48, v)
-    return d
-}
-
-@returns(dst)
-pub fn memset(dst: *void, c: i32, n: usize) -> *void {
-    let d: *u8 = dst
-
-    if n <= 32 {
-        fill_small(d, c, n)
-    } else if n <= 64 {
-        fill_33_64(d, v16.splat(i8(c)), n)
-    } else if n <= 128 {
-        let v = v16.splat(i8(c))
-        store(d, v)
-        store(d + 16, v)
-        store(d + 32, v)
-        store(d + 48, v)
-        store(d + n - 64, v)
-        store(d + n - 48, v)
-        store(d + n - 32, v)
-        store(d + n - 16, v)
-    } else if n <= 512 {
-        return fill_loop_body(d, v16.splat(i8(c)), n)
-    } else {
-        return call_fill(d, c, n)
-    }
-
-    return dst
-}
-%else
-@inline
-fn simd_fill_loop(d: *u8, v: vec, n: usize) -> *void {
-    let p4 = pack4.splat(v)
+    %else
     store(d, p4)
     let end = d + n - pack4.BYTES
     var dp: *u8 = align_down(d + pack4.BYTES, vec.BYTES)
@@ -109,78 +41,47 @@ fn simd_fill_loop(d: *u8, v: vec, n: usize) -> *void {
     }
 
     store(end, p4)
+    %end
     return d
 }
 
-%if isa == avx2
-@returns(dst)
-pub fn memset(dst: *void, c: i32, n: usize) -> *void {
-    let d: *u8 = dst
+@kernel(fill, 9..63)
+@returns(d)
+pub fn fill_loop(d: *u8, c: i32, n: usize) -> *void {
+    return fill_loop_body(d, vec.splat(i8(c)), n)
+}
 
-    if n <= 32 {
-        fill_small(d, c, n)
-    } else if n <= 128 {
-        let v = v32.splat(i8(c))
-        store(d, v)
-        store(d + n - 32, v)
+@kernel(fill, 9..63)
+@returns(d)
+pub fn fill_nt(d: *u8, c: i32, n: usize) -> *void {
+    let p4 = pack4.splat(i8(c))
+    let end = d + n - {{isa.PACK4_BYTES}}
+    var p: *u8 = align_down(d, 64) + 64
+    %if isa.BYTES == 16
+    store(d, p4)
+    %else
+    store(d, p4[0])
+    %if isa.BYTES == 32
+    store(d + 32, p4[0])
+    %end
+    %end
 
-        if n > 64 {
-            store(d + 32, v)
-            store(d + n - 64, v)
-        }
-    } else if n <= 256 {
-        let p4 = pack4.splat(v32.splat(i8(c)))
-        store(d, p4)
-        store(d + n - 128, p4)
-    } else if n <= 512 {
-        let p4 = pack4.splat(v32.splat(i8(c)))
-        store(d, p4)
-        store(d + 128, p4)
-        store(d + n - 256, p4)
-        store(d + n - 128, p4)
-    } else {
-        return call_fill(d, c, n)
+    @unroll(1)
+    while p < end {
+        stream(p, p4)
+        p += {{isa.PACK4_BYTES}}
     }
 
-    return dst
+    sfence()
+    store(end, p4)
+    return d
 }
-%elif isa == evex
+
 @returns(dst)
 pub fn memset(dst: *void, c: i32, n: usize) -> *void {
     let d: *u8 = dst
 
-    if n <= 32 {
-        fill_small(d, c, n)
-    } else if n <= 128 {
-        let v = v32.splat(i8(c))
-        store(d, v)
-        store(d + n - 32, v)
-
-        if n > 64 {
-            store(d + 32, v)
-            store(d + n - 64, v)
-        }
-    } else if n <= 256 {
-        let p4 = pack4.splat(v32.splat(i8(c)))
-        store(d, p4)
-        store(d + n - 128, p4)
-    } else if n <= 512 {
-        let p4 = pack4.splat(v32.splat(i8(c)))
-        store(d, p4)
-        store(d + 128, p4)
-        store(d + n - 256, p4)
-        store(d + n - 128, p4)
-    } else {
-        return call_fill(d, c, n)
-    }
-
-    return dst
-}
-%else
-@returns(dst)
-pub fn memset(dst: *void, c: i32, n: usize) -> *void {
-    let d: *u8 = dst
-
+    %if isa == evex512
     if n <= 64 {
         unlikely if !n {
             return dst
@@ -219,34 +120,43 @@ pub fn memset(dst: *void, c: i32, n: usize) -> *void {
     }
 
     return call_fill(d, c, n)
-}
-%end
+    %else
+    if n <= 32 {
+        fill_small(d, c, n)
+    %if isa < avx2
+    } else if n <= 64 {
+        fill_33_64(d, v16.splat(i8(c)), n)
+    } else if n <= 128 {
+        let p4 = pack4.splat(i8(c))
+        store(d, p4)
+        store(d + n - 64, p4)
+    } else if n <= 512 {
+        return fill_loop_body(d, v16.splat(i8(c)), n)
+    %else
+    } else if n <= 128 {
+        let v = v32.splat(i8(c))
+        store(d, v)
+        store(d + n - 32, v)
 
-@kernel(fill, 9..63)
-@returns(d)
-pub fn fill_loop(d: *u8, c: i32, n: usize) -> *void {
-    return simd_fill_loop(d, vec.splat(i8(c)), n)
-}
-
-@kernel(fill, 9..63)
-@returns(d)
-pub fn fill_nt(d: *u8, c: i32, n: usize) -> *void {
-    let p4 = pack4.splat(i8(c))
-    let end = d + n - {{isa.PACK4_BYTES}}
-    var p: *u8 = align_down(d, 64) + 64
-    store(d, p4[0])
-    %if isa.BYTES == 32
-    store(d + 32, p4[0])
+        if n > 64 {
+            store(d + 32, v)
+            store(d + n - 64, v)
+        }
+    } else if n <= 256 {
+        let p4 = pack4.splat(v32.splat(i8(c)))
+        store(d, p4)
+        store(d + n - 128, p4)
+    } else if n <= 512 {
+        let p4 = pack4.splat(v32.splat(i8(c)))
+        store(d, p4)
+        store(d + 128, p4)
+        store(d + n - 256, p4)
+        store(d + n - 128, p4)
     %end
-
-    @unroll(1)
-    while p < end {
-        stream(p, p4)
-        p += {{isa.PACK4_BYTES}}
+    } else {
+        return call_fill(d, c, n)
     }
 
-    sfence()
-    store(end, p4)
-    return d
+    return dst
+    %end
 }
-%end

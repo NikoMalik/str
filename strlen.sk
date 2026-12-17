@@ -298,6 +298,8 @@ pub fn strnlen(s: *const u8, n: usize) -> usize {
 
 %if isa < evex512
 @requires(from >= s)
+%end
+
 @cold
 pub fn strnlen_large(s: *const u8, from: *const u8, n_in: usize) -> usize {
     var n = n_in
@@ -307,7 +309,27 @@ pub fn strnlen_large(s: *const u8, from: *const u8, n_in: usize) -> usize {
     }
 
     let end = s + n
+    %if isa < evex512
     var a = align_down(from + 32, {{isa.BYTES}})
+    %else
+    let start = align_down(from + 32, 32)
+    var a = align_down(start, 64)
+
+    if start > a {
+        let first = (v64.loada(a) == 0).after(start - a)
+
+        if first.any() {
+            let i = usize(start - s) + first.first()
+            return select(i < n, i, n)
+        }
+
+        a += 64
+
+        if a >= end {
+            return n
+        }
+    }
+    %end
 
     while (usize(a) & ({{isa.PACK4_BYTES}} - 1)) && end - a >= {{isa.BYTES}} {
         let m = vec.loada(a) == 0
@@ -340,83 +362,22 @@ pub fn strnlen_large(s: *const u8, from: *const u8, n_in: usize) -> usize {
     }
 
     if a < end {
+        %if isa < evex512
         let m = (vec.load(end - {{isa.BYTES}}) == 0).after({{isa.BYTES}} - (end - a))
 
         if m.any() {
             return usize(a - s) + m.first()
         }
-    }
-
-    return n
-}
-%else
-@cold
-pub fn strnlen_large(s: *const u8, from: *const u8, n_in: usize) -> usize {
-    var n = n_in
-
-    if n > PTRDIFF_MAX {
-        n = PTRDIFF_MAX
-    }
-
-    let end = s + n
-    let start = align_down(from + 32, 32)
-    var a = align_down(start, 64)
-
-    if start > a {
-        let first = (v64.loada(a) == 0).after(start - a)
-
-        if first.any() {
-            let i = usize(start - s) + first.first()
-            return select(i < n, i, n)
-        }
-
-        a += 64
-
-        if a >= end {
-            return n
-        }
-    }
-
-    while (usize(a) & 255) && end - a >= 64 {
-        let m = v64.loada(a) == 0
-
-        if m.any() {
-            return usize(a - s) + m.first()
-        }
-
-        a += 64
-    }
-
-    while end - a >= 256 {
-        let x = pack4.loada(a)
-
-        if x.any_zero() {
-            return usize(a - s) + x.first_zero()
-        }
-
-        a += 256
-    }
-
-    while end - a >= 64 {
-        let m = v64.loada(a) == 0
-
-        if m.any() {
-            return usize(a - s) + m.first()
-        }
-
-        a += 64
-    }
-
-    if a < end {
+        %else
         let m = v64.loada(a) == 0
 
         if m.any() {
             let i = usize(a - s) + m.first()
             return select(i < n, i, n)
         }
+        %end
     }
 
     return n
 }
-%end
 %end

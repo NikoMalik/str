@@ -146,29 +146,15 @@ pub fn chr_loop(s: *const u8, c: u8, n: usize) -> *void {
         let e3 = v32.loada(a + 96).eq(v)
 
         if ((e0 | e1) | (e2 | e3)).movemask() {
-            var m = e0.movemask()
+            %for off, reg in ((0, 'e0'), (32, 'e1'), (64, 'e2'))
+            let m{{off}} = {{reg}}.movemask()
 
-            if m {
-                let r = a + usize(ctz(m))
-                return select(r < end, r, null)
+            if m{{off}} {
+                return simd_found_before(a + ({{off}} + usize(ctz(m{{off}}))), end)
             }
+            %end
 
-            m = e1.movemask()
-
-            if m {
-                let r = a + (32 + usize(ctz(m)))
-                return select(r < end, r, null)
-            }
-
-            m = e2.movemask()
-
-            if m {
-                let r = a + (64 + usize(ctz(m)))
-                return select(r < end, r, null)
-            }
-
-            let r = a + (96 + usize(ctz(e3.movemask())))
-            return select(r < end, r, null)
+            return simd_found_before(a + (96 + usize(ctz(e3.movemask()))), end)
         }
 
         a += 128

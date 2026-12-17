@@ -151,69 +151,22 @@ fn table_build(table: *u8, set_in: *const u8) {
     }
 }
 
-fn strspn_table(s: *const u8, set: *const u8) -> usize {
+%for name, nul_stop, hit, loop_cond, pair_hit, pair_off, rest_off in (
+    ('strspn_table',  False, '!table', 'c0 & c1 & c2 & c3',    '!(c0 & c1)', 'usize(c0)',     '2 + usize(c2)'),
+    ('strcspn_table', True,  'table',  '!(c0 | c1 | c2 | c3)', 'c0 | c1',    '1 - usize(c0)', '3 - usize(c2)'),
+)
+fn {{name}}(s: *const u8, set: *const u8) -> usize {
     var table: [256]u8
     table_build(table, set)
-
-    if !table[s[0]] {
-        return 0
-    }
-
-    if !table[s[1]] {
-        return 1
-    }
-
-    if !table[s[2]] {
-        return 2
-    }
-
-    if !table[s[3]] {
-        return 3
-    }
-
-    var p = align_down(s, 4)
-    var c0: u32
-    var c1: u32
-    var c2: u32
-    var c3: u32
-
-    do {
-        p += 4
-        c0 = u32(table[p[0]])
-        c1 = u32(table[p[1]])
-        c2 = u32(table[p[2]])
-        c3 = u32(table[p[3]])
-    } while c0 & c1 & c2 & c3
-
-    let count = usize(p - s)
-
-    if !(c0 & c1) {
-        return count + usize(c0)
-    }
-
-    return count + 2 + usize(c2)
-}
-
-fn strcspn_table(s: *const u8, set: *const u8) -> usize {
-    var table: [256]u8
-    table_build(table, set)
+    %if nul_stop
     table[0] = 1
+    %end
 
-    if table[s[0]] {
-        return 0
+    %for i in range(4)
+    if {{hit}}[s[{{i}}]] {
+        return {{i}}
     }
-
-    if table[s[1]] {
-        return 1
-    }
-
-    if table[s[2]] {
-        return 2
-    }
-
-    if table[s[3]] {
-        return 3
-    }
+    %end
 
     var p = align_down(s, 4)
     var c0: u32
@@ -223,64 +176,57 @@ fn strcspn_table(s: *const u8, set: *const u8) -> usize {
 
     do {
         p += 4
-        c0 = u32(table[p[0]])
-        c1 = u32(table[p[1]])
-        c2 = u32(table[p[2]])
-        c3 = u32(table[p[3]])
-    } while !(c0 | c1 | c2 | c3)
+        %for i in range(4)
+        c{{i}} = u32(table[p[{{i}}]])
+        %end
+    } while {{loop_cond}}
 
     let count = usize(p - s)
 
-    if c0 | c1 {
-        return count + 1 - usize(c0)
+    if {{pair_hit}} {
+        return count + {{pair_off}}
     }
 
-    return count + 3 - usize(c2)
+    return count + {{rest_off}}
 }
+%end
 
 %if isa == sse2
-pub fn strspn(s: *const u8, set: *const u8) -> usize {
+%for name, empty_ret in (
+    ('strspn',  'return 0'),
+    ('strcspn', '@tail\n        return str_strlen(s)'),
+)
+pub fn {{name}}(s: *const u8, set: *const u8) -> usize {
     unlikely if !set[0] {
-        return 0
+        {{empty_ret}}
     }
 
     if !set[1] {
         @tail
-        return str_table.strspn_1(s, s, set[0])
+        return str_table.{{name}}_1(s, s, set[0])
     }
 
     if !set[2] {
         @tail
-        return str_table.strspn_2(s, s, set[0], set[1])
+        return str_table.{{name}}_2(s, s, set[0], set[1])
     }
 
     @tail
-    return strspn_table(s, set)
+    return {{name}}_table(s, set)
 }
-
-pub fn strcspn(s: *const u8, set: *const u8) -> usize {
-    unlikely if !set[0] {
-        @tail
-        return str_strlen(s)
-    }
-
-    if !set[1] {
-        @tail
-        return str_table.strcspn_1(s, s, set[0])
-    }
-
-    if !set[2] {
-        @tail
-        return str_table.strcspn_2(s, s, set[0], set[1])
-    }
-
-    @tail
-    return strcspn_table(s, set)
-}
+%end
 %elif isa == sse42
-fn strspn_pcmpistri(s: *const u8, set: v16) -> usize {
+%for name, attr, idx_expr in (
+    ('strspn',  '',        'set.cmpistri({v}, SPN_MODE)'),
+    ('strcspn', '@inline', 'cspn_index(set, {v})'),
+)
+%if attr
+{{attr}}
+%end
+
+fn {{name}}_pcmpistri(s: *const u8, set: v16) -> usize {
     let (head, valid) = load_head16(s)
-    var i = set.cmpistri(head, SPN_MODE)
+    var i = {{idx_expr.replace('{v}', 'head')}}
 
     if i < valid {
         return usize(i)
@@ -292,16 +238,16 @@ fn strspn_pcmpistri(s: *const u8, set: v16) -> usize {
 
     if z & 2 {
         @tail
-        return str_table.strspn_1(p, s, u8(w))
+        return str_table.{{name}}_1(p, s, u8(w))
     }
 
     if z & 4 {
         @tail
-        return str_table.strspn_2(p, s, u8(w), u8(w >> 8))
+        return str_table.{{name}}_2(p, s, u8(w), u8(w >> 8))
     }
 
     loop {
-        i = set.cmpistri(v16.loada(p), SPN_MODE)
+        i = {{idx_expr.replace('{v}', 'v16.loada(p)')}}
 
         if i < 16 {
             return usize(p - s) + usize(i)
@@ -310,40 +256,7 @@ fn strspn_pcmpistri(s: *const u8, set: v16) -> usize {
         p += 16
     }
 }
-
-@inline
-fn strcspn_pcmpistri(s: *const u8, set: v16) -> usize {
-    let (head, valid) = load_head16(s)
-    var i = cspn_index(set, head)
-
-    if i < valid {
-        return usize(i)
-    }
-
-    var p = after_head(s, valid)
-    let z = zero_mask16(set)
-    let w = set.low32()
-
-    if z & 2 {
-        @tail
-        return str_table.strcspn_1(p, s, u8(w))
-    }
-
-    if z & 4 {
-        @tail
-        return str_table.strcspn_2(p, s, u8(w), u8(w >> 8))
-    }
-
-    loop {
-        i = cspn_index(set, v16.loada(p))
-
-        if i < 16 {
-            return usize(p - s) + usize(i)
-        }
-
-        p += 16
-    }
-}
+%end
 
 fn strspn_pcmpistrm32(s: *const u8, set1: v16, set2: v16) -> usize {
     let (head, valid) = load_head16(s)
@@ -388,51 +301,32 @@ fn strcspn_pcmpistrm32(s: *const u8, set1: v16, set2: v16) -> usize {
     }
 }
 
-pub fn strspn(s: *const u8, set: *const u8) -> usize {
+%for sig, base, empty_ret in (
+    ('pub fn strspn', 'strspn',  'return 0'),
+    ('@inline\nfn cspn_sse42', 'strcspn', '@tail\n        return str_strlen(s)'),
+)
+{{sig}}(s: *const u8, set: *const u8) -> usize {
     var set1: v16
     var set2: v16
 
     unlikely if !set[0] {
-        return 0
+        {{empty_ret}}
     }
 
     if load_set16(set, &set1) {
-        return strspn_pcmpistri(s, set1)
+        return {{base}}_pcmpistri(s, set1)
     }
 
     set1 = v16.load(set)
 
     if load_set_second16(set, &set2) {
-        return strspn_pcmpistrm32(s, set1, set2)
+        return {{base}}_pcmpistrm32(s, set1, set2)
     }
 
     @tail
-    return strspn_table(s, set)
+    return {{base}}_table(s, set)
 }
-
-@inline
-fn cspn_sse42(s: *const u8, set: *const u8) -> usize {
-    var set1: v16
-    var set2: v16
-
-    unlikely if !set[0] {
-        @tail
-        return str_strlen(s)
-    }
-
-    if load_set16(set, &set1) {
-        return strcspn_pcmpistri(s, set1)
-    }
-
-    set1 = v16.load(set)
-
-    if load_set_second16(set, &set2) {
-        return strcspn_pcmpistrm32(s, set1, set2)
-    }
-
-    @tail
-    return strcspn_table(s, set)
-}
+%end
 
 pub fn strcspn(s: *const u8, set: *const u8) -> usize {
     return cspn_sse42(s, set)

@@ -1,15 +1,5 @@
 // strcmp across SSE2, AVX2, EVEX-256, and EVEX-512.
 
-@inline
-fn simd_low_mask(n: usize) -> mask {
-    return mask(vec.MASK_ALL).keep_low(n)
-}
-
-@inline
-fn simd_stop_mask(x: vec, y: vec) -> mask {
-    return ~x.eq_mask(y, x.nonzero_mask())
-}
-
 %if isa < avx2
 pub fn strcmp_tail(a_in: *const u8, b_in: *const u8) -> i32 {
     var a = a_in
@@ -77,23 +67,13 @@ pub fn strcmp_tail(pa: *const u8, pb: *const u8) -> i32 {
                 let m = s0.min_u8(s1).min_u8(s2.min_u8(s3)).eq(0).movemask()
 
                 if m {
-                    var m0 = s0.eq(0).movemask()
+                    %for off, reg in ((0, 's0'), (32, 's1'), (64, 's2'))
+                    let m{{off}} = {{reg}}.eq(0).movemask()
 
-                    if m0 {
-                        return byte_diff(a, b, usize(ctz(m0)))
+                    if m{{off}} {
+                        return byte_diff(a, b, {{off}} + usize(ctz(m{{off}})))
                     }
-
-                    m0 = s1.eq(0).movemask()
-
-                    if m0 {
-                        return byte_diff(a, b, 32 + usize(ctz(m0)))
-                    }
-
-                    m0 = s2.eq(0).movemask()
-
-                    if m0 {
-                        return byte_diff(a, b, 64 + usize(ctz(m0)))
-                    }
+                    %end
 
                     return byte_diff(a, b, 96 + usize(ctz(m)))
                 }
@@ -129,23 +109,13 @@ pub fn strcmp(left: *const u8, right: *const u8) -> i32 {
         }
 
         if both_in_page(a, b, 128) {
-            m = same_and_nonzero(v32.load(a + 32), v32.load(b + 32)).movemask() + 1
+            %for off in (32, 64, 96)
+            m = same_and_nonzero(v32.load(a + {{off}}), v32.load(b + {{off}})).movemask() + 1
 
             if m {
-                return byte_diff(a, b, 32 + usize(ctz(m)))
+                return byte_diff(a, b, {{off}} + usize(ctz(m)))
             }
-
-            m = same_and_nonzero(v32.load(a + 64), v32.load(b + 64)).movemask() + 1
-
-            if m {
-                return byte_diff(a, b, 64 + usize(ctz(m)))
-            }
-
-            m = same_and_nonzero(v32.load(a + 96), v32.load(b + 96)).movemask() + 1
-
-            if m {
-                return byte_diff(a, b, 96 + usize(ctz(m)))
-            }
+            %end
 
             let next = align_down(a + 128, 32)
             b += next - a
@@ -166,6 +136,16 @@ pub fn strcmp(left: *const u8, right: *const u8) -> i32 {
     return str_table.strcmp_tail(a, b)
 }
 %else
+@inline
+fn simd_low_mask(n: usize) -> mask {
+    return mask(vec.MASK_ALL).keep_low(n)
+}
+
+@inline
+fn simd_stop_mask(x: vec, y: vec) -> mask {
+    return ~x.eq_mask(y, x.nonzero_mask())
+}
+
 pub fn strcmp(left: *const u8, right: *const u8) -> i32 {
     var a = left
     var b = right
@@ -232,19 +212,13 @@ pub fn strcmp_tail(a_in: *const u8, b_in: *const u8) -> i32 {
 
     %if isa.BYTES == 64
     if page_left(a) >= 128 && page_left(b) >= 128 {
-        var x0 = vec.load(a)
-        var m = simd_stop_mask(x0, vec.load(b))
+        %for off in (0, 64)
+        let m{{off}} = simd_stop_mask(vec.load(a + {{off}}), vec.load(b + {{off}}))
 
-        if m {
-            return byte_diff(a, b, usize(ctz(m)))
+        if m{{off}} {
+            return byte_diff(a, b, {{off}} + usize(ctz(m{{off}})))
         }
-
-        x0 = vec.load(a + 64)
-        m = simd_stop_mask(x0, vec.load(b + 64))
-
-        if m {
-            return byte_diff(a, b, 64 + usize(ctz(m)))
-        }
+        %end
 
         let step = usize(align_down(a, 64) + 128 - a)
         a += step
@@ -274,23 +248,13 @@ pub fn strcmp_tail(a_in: *const u8, b_in: *const u8) -> i32 {
                     let k = d.zero_mask(lo.nonzero_mask()) + 1
 
                     if k {
-                        var m = d0.zero_mask(x[0].nonzero_mask()) + 1
+                        %for j in range(3)
+                        let m{{j}} = d{{j}}.zero_mask(x[{{j}}].nonzero_mask()) + 1
 
-                        if m {
-                            return byte_diff(a, b, usize(ctz(m)))
+                        if m{{j}} {
+                            return byte_diff(a, b, {{j * isa.BYTES}} + usize(ctz(m{{j}})))
                         }
-
-                        m = d1.zero_mask(x[1].nonzero_mask()) + 1
-
-                        if m {
-                            return byte_diff(a, b, {{isa.BYTES}} + usize(ctz(m)))
-                        }
-
-                        m = d2.zero_mask(x[2].nonzero_mask()) + 1
-
-                        if m {
-                            return byte_diff(a, b, {{2 * isa.BYTES}} + usize(ctz(m)))
-                        }
+                        %end
 
                         return byte_diff(a, b, {{3 * isa.BYTES}} + usize(ctz(d3.zero_mask(x[3].nonzero_mask()) + 1)))
                     }

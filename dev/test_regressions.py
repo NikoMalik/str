@@ -161,6 +161,25 @@ class ProofTest(unittest.TestCase):
                     patch.object(replay, 'emulate', return_value=(replay.const(64, result), after)):
                 self.assertEqual(replay.replay(args, None, oracle), bad)
 
+    def test_dispatch_threshold_is_symbolic_only_inside_the_table(self):
+        from proof import prove
+
+        X, S = prove.X, prove.S
+        base = 0x10000
+        image = SimpleNamespace(symbols={'str_table': base}, object_sizes={'str_table': 16},
+                                section_at=lambda a: SimpleNamespace(flags=3), byte=lambda a: 42)
+        machine = X.Machine(image)
+        st = X.fresh_state(0, [])
+        addr = S.const(64, base + 8)
+        threshold = X.load(machine, st, addr, 8, 0)
+        self.assertFalse(any(S.is_const(b) for b in threshold))
+        self.assertEqual(threshold, X.load(machine, st, addr, 8, 0))
+        self.assertFalse(st.loads)
+        X.load(machine, st, addr, 9, 0)
+        self.assertEqual(st.loads, [(addr, 9, 0, S.TRUE)])
+        st.cmem = (base + 32, bytearray(16))
+        self.assertEqual(X.load(machine, st, addr, 8, 0), [S.const(8, 42)] * 8)
+
     def test_masked_loads_at_page_edges(self):
         from proof import prove
 
@@ -471,6 +490,19 @@ class LabTest(unittest.TestCase):
                 for delta in (-11000, 300, -10000)]
         result = tune.choose_winners(runs, {'strlen': {'b': {}, 'c': {}}})
         self.assertEqual(result['strlen']['chosen'][0], 'c')
+
+    def test_wide_fill_threshold_without_training_samples(self):
+        src = rules.Sources(DEV.parent)
+        trees = rules.fit_model(src, {}, {}, [])['class']
+        bits = frozenset({'SSE42', 'AVX2', 'AVX512', 'ZMM', 'ERMS', 'FSRM', 'L3_INCL'})
+        self.assertTrue(rules.depends_on_k(trees['fill']))
+        self.assertEqual(rules.const_for_bits(trees['copy_ob'], bits), 'copy_ob_loop_evex512')
+
+        for log2 in (21, 24, 28):
+            host = {'bits': bits, 'l3_log2': log2}
+            fns, cuts = rules.compress_regimes(trees['fill'], host, 9)
+            self.assertEqual(cuts[0], 1 << (log2 - 1))
+            self.assertEqual(fns[:2], ['fill_loop_evex512', 'fill_nt_evex512'])
 
     def test_rules_capability_and_fsrm_guards(self):
         hosts = {

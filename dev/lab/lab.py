@@ -54,7 +54,9 @@ def clang_tool(name):
 
 
 def clang_includes():
-    share = Path(os.path.realpath(clang())).parent.parent / 'share/include'
+    share = Path(subprocess.check_output([clang(), '-print-resource-dir'], text=True).strip()) / 'include'
+    if not (share / 'immintrin.h').exists():
+        share = Path(os.path.realpath(clang())).parent.parent / 'share/include'
 
     if not (share / 'immintrin.h').exists():
         raise SystemExit("%s has no immintrin.h: cannot find clang's own headers" % share)
@@ -87,12 +89,13 @@ def text_symbols(obj):
     """Every function of the object by its offset in the one .text the library
     is. The kernels are local symbols: nothing outside names them, so the bench
     cannot link against them, and this is how it has their names."""
-    out = subprocess.run([clang_tool('llvm-readelf'), '--symbols', str(obj)], capture_output=True, text=True, check=True).stdout
+    reader = shutil.which('readelf') or clang_tool('llvm-readelf')
+    out = subprocess.run([reader, '--wide', '--symbols', str(obj)], capture_output=True, text=True, check=True).stdout
     symbols = {}
     for idx, line in enumerate(out.splitlines()):
         parts = line.split()
 
-        if len(parts) >= 8 and parts[3] == 'FUNC' and parts[6] == '1':
+        if len(parts) >= 8 and parts[3] == 'FUNC' and parts[6].isdigit():
             symbols.setdefault(int(parts[1], 16), []).append((parts[4], idx, parts[7]))
 
     def sym_key(item):
@@ -124,23 +127,24 @@ def write_names(path, obj):
 
 def link_static(sysroot, binary, source, archive, flags=()):
     """Link a native bench or dispatch probe with the lab's static libc."""
+    options = ['-O2', '-std=gnu11', '-march=x86-64', '-fno-builtin', '-fno-stack-protector', '-fno-strict-aliasing',
+               '-I', HERE, *flags, '-static']
+    if not sysroot:
+        shell(['cc', *options, source, archive, '-lm', '-o', binary])
+        return
     inc_flags = ['-isystem', clang_includes(), '-isystem', sysroot / 'usr/include']
     extra_hdr = extra_linux_headers(sysroot)
     if extra_hdr is not None:
         inc_flags += ['-isystem', extra_hdr]
     lib = sysroot / 'usr/lib'
-    shell([clang(), '-O2', '-std=gnu11', '-march=x86-64', '-fno-builtin', '-fno-stack-protector', '-fno-strict-aliasing', '-Wall', '-Wextra',
+    shell([clang(), *options, '-Wall', '-Wextra',
            '-Wno-unused-parameter', '-Wno-cast-function-type', '-nostdinc', *inc_flags,
-           '-I', HERE, *flags, '-static', '-nostdlib', '-fuse-ld=lld',
+           '-nostdlib', '-fuse-ld=lld',
            lib / 'crt1.o', lib / 'crti.o', source, HERE / 'stubs.c',
            lib / 'libc.a', lib / 'libm-2.43.a', archive, lib / 'crtn.o', '-o', binary])
 
 
-def build(args):
-    global BUILD
-    BUILD = Path(args.out).resolve() if args.out else BUILD
-    BUILD.mkdir(parents=True, exist_ok=True)
-    sysroot = resolve_sysroot(getattr(args, 'sysroot', ''))
+def build_reference(args):
     archive = BUILD / 'libstr.a'
     print('library: %s' % archive)
     cmd_cc = [sys.executable, ROOT / 'dev/strcc.py', ROOT, '-D', 'STR_TEST', '-o', archive, '--out', BUILD / 'post']
@@ -156,14 +160,34 @@ def build(args):
     if getattr(args, 'variants', ''):
         cmd_cc += ['--variants', str(Path(args.variants).resolve())]
     shell(cmd_cc, stdout=subprocess.DEVNULL)
-    count = write_names(BUILD / 'names.inc', BUILD / 'post/libstr.o')
+    return archive, BUILD / 'post/libstr.o'
+
+
+def build(args):
+    global BUILD
+    BUILD = Path(args.out).resolve() if args.out else BUILD
+    BUILD.mkdir(parents=True, exist_ok=True)
+    sysroot = resolve_sysroot(args.sysroot) if args.sysroot else None
+    flags = ['-I', ROOT, '-I', BUILD, '-DSTR_TEST']
+    if args.reference or args.includes or args.profiles or args.variants:
+        archive, obj = build_reference(args)
+    else:
+        archive = obj = BUILD / 'bench.o'
+        print('library: str.S')
+        shell(['cc', '-c', HERE / 'bench.S', '-o', obj])
+        flags.append('-DSTR_BENCH')
+    count = write_names(BUILD / 'names.inc', obj)
     print('names: %d functions of the library' % count)
     workload = BUILD / 'workload.bin'
 
     if args.workload or not workload.exists():
+        if workload.is_symlink():
+            workload.unlink()
         shell([sys.executable, HERE / 'workload.py', workload])
     binary = BUILD / 'bench'
-    link_static(sysroot, binary, HERE / 'bench.c', archive, ['-I', ROOT, '-I', BUILD, '-D', 'STR_TEST'])
+    if binary.is_symlink():
+        binary.unlink()
+    link_static(sysroot, binary, HERE / 'bench.c', archive, flags)
     print('bench: %s' % binary)
     return 0
 
@@ -454,6 +478,7 @@ def main():
     b.add_argument('--out', default='', help='where the bench and its workload go (default .build/lab)')
     b.add_argument('--sysroot', default='', help='unpacked Arch glibc + linux-api-headers sysroot')
     b.add_argument('-I', dest='includes', action='append', default=[], help='extra module search directory or .sk file for strcc.py')
+    b.add_argument('--reference', action='store_true', help='build the .sk candidates with strcc instead of str.S')
     b.add_argument('--workload', action='store_true', help='generate the workload again')
     b.add_argument('--variants', default='', help='JSON file with extra compiler-profile variants for --tune')
     b.add_argument('--profiles', help='use a separate profiles.json for this build')
@@ -463,7 +488,7 @@ def main():
     r.add_argument('--workers', default=LOCAL_WORKERS)
     r.add_argument('--smt', type=int, default=1, help='load SMT siblings too (1=yes, 0=no)')
     r.add_argument('--parallel', type=int, default=1, help='run slots in parallel across physical cores (1=yes, 0=no)')
-    r.add_argument('--only', default='', help='phases: list, validate, aa, trace, grid, accept, accept-prims, accept-derived')
+    r.add_argument('--only', default='', help='phases: list, validate, aa, trace, accept, accept-prims, accept-derived')
     r.add_argument('--slots', default='')
     r.add_argument('--selftest', action='store_true', help="every tournament of the run becomes the slot's own A/A")
     r.add_argument('--verbose', action='store_true')

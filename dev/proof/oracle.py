@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import argparse
-import os
 import subprocess
 import sys
 import tempfile
@@ -28,11 +27,6 @@ def main():
     nm = lab_mod.clang_tool('llvm-nm')
     objcopy = lab_mod.clang_tool('llvm-objcopy')
     clang = lab_mod.clang()
-    sysroot = lab_mod.resolve_sysroot(args.sysroot)
-    extra_hdr = lab_mod.extra_linux_headers(sysroot)
-    inc_flags = ['-isystem', lab_mod.clang_includes(), '-isystem', sysroot / 'usr/include']
-    if extra_hdr is not None:
-        inc_flags += ['-isystem', extra_hdr]
     out = subprocess.run([nm, '--defined-only', args.libstr], capture_output=True, text=True, check=True).stdout
     names = sorted({f[2] for f in (line.split() for line in out.splitlines()) if len(f) == 3 and f[1] in 'Tt'})
     table = ['#include <stddef.h>', 'struct oracle_fn { const char *name; void *fn; };']
@@ -44,6 +38,14 @@ def main():
         (Path(d) / 'globalize').write_text(''.join(n + '\n' for n in names))
         lib = Path(d) / 'libstr.a'
         subprocess.run([objcopy, '--globalize-symbols=' + str(Path(d) / 'globalize'), args.libstr, lib], check=True)
+        if not args.sysroot:
+            subprocess.run([clang, '-O1', '-fno-builtin', HERE / 'oracle.c', gen, lib, '-o', out_path], check=True)
+            return
+        sysroot = lab_mod.resolve_sysroot(args.sysroot)
+        extra_hdr = lab_mod.extra_linux_headers(sysroot)
+        inc_flags = ['-isystem', lab_mod.clang_includes(), '-isystem', sysroot / 'usr/include']
+        if extra_hdr is not None:
+            inc_flags += ['-isystem', extra_hdr]
         cmd = [str(clang), '-O1', '-std=gnu11', '-fno-builtin', '-fno-stack-protector', '-nostdinc',
                *[str(x) for x in inc_flags], '-static', '-nostdlib', '-fuse-ld=lld',
                str(sysroot / 'usr/lib/crt1.o'), str(sysroot / 'usr/lib/crti.o'),

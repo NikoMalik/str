@@ -7,7 +7,7 @@ aliasing (compare default vs --diverse vs --cold).
 
 Examples:
     dev/lab/invariance.py --hosts local --mode diverse
-    dev/lab/invariance.py --hosts local,lab1,lab2 --mode cold
+    dev/lab/invariance.py --hosts local,box1 --mode cold
 """
 import argparse
 import json

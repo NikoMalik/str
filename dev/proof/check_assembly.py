@@ -1,0 +1,102 @@
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import elf
+import x86
+
+PICKERS = ('pick_copy_no', 'pick_copy_of', 'pick_copy_ob', 'pick_fill', 'pick_chr')
+
+
+def image(path):
+    obj = elf.read(path, executable=True)
+    sections = {s.name: s for s in obj.sections if s.flags & 2}
+    symbols = {s.name: s for s in obj.symbols if s.type in ('STT_FUNC', 'STT_OBJECT')}
+    return sections, symbols
+
+
+def instructions(text, fn, symbols):
+    start = fn.value - text.addr
+    assert 0 <= start < start + fn.size <= len(text.data)
+    targets = {s.value: name for name, s in sorted(symbols.items())}
+    objects = [s for s in symbols.values() if s.type == 'STT_OBJECT']
+    for op in x86.decode(text.data[start:start + fn.size], fn.value):
+        if op['mnemonic'] == 'nop':
+            continue
+        pos = op['offset'] - fn.value
+        raw = op['bytes']
+        target = None
+        for arg in op['ops']:
+            if arg['kind'] == 'NearBranch' and arg['branch'] in targets:
+                target = targets[arg['branch']]
+            elif arg.get('mem', {}).get('rip_rel'):
+                addr = op['offset'] + op['len'] + arg['mem']['disp']
+                target = next(((s.name, addr - s.value) for s in objects if s.value <= addr < s.value + s.size),
+                              targets.get(addr, addr))
+            else:
+                continue
+            field = arg['field_pos'] * 2
+            raw = raw[:field] + raw[field + arg.get('size', 32) // 4:]
+            break
+        yield pos, op['gas'] if op['mnemonic'] == 'vmovq' else raw, target
+
+
+def check(actual, reference):
+    sections, symbols = image(actual)
+    expected, exports = image(reference)
+    if sections.keys() != expected.keys() or symbols.keys() != exports.keys() | {'pick_walk'}:
+        raise ValueError('unexpected sections or symbols')
+    for name, ref in expected.items():
+        sec = sections[name]
+        data = sec.data
+        if name == '.data.rel.ro':
+            data = data[symbols['str_bundles'].value - sec.addr:]
+        if sec.flags != ref.flags or (name not in ('.text', '.relro_padding') and data != ref.data):
+            raise ValueError(f'{name} differs from the reference')
+    checked = set()
+    for name, ref in exports.items():
+        sym = symbols[name]
+        if (sym.type, sym.bind, sym.shndx) != (ref.type, ref.bind, ref.shndx):
+            raise ValueError(f'{name} changed type, binding or section')
+        if name in PICKERS:
+            continue
+        if sym.size != ref.size:
+            raise ValueError(f'{name} changed size')
+        if sym.type == 'STT_OBJECT':
+            section = next(key for key, sec in sections.items() if sec.index == sym.shndx)
+            sec, old = sections[section], expected[section]
+            if sec.addr + sec.size - sym.value != old.addr + old.size - ref.value:
+                raise ValueError(f'{name} moved within {section}')
+            continue
+        shift = sections['.text'].size - expected['.text'].size if ref.value > exports['pick_chr'].value else 0
+        if sym.value != ref.value + shift:
+            raise ValueError(f'{name} moved relative to other functions')
+        if (sym.value, ref.value) in checked:
+            continue
+        if list(instructions(sections['.text'], sym, symbols)) != list(instructions(expected['.text'], ref, exports)):
+            raise ValueError(f'{name} differs from the reference')
+        checked.add((sym.value, ref.value))
+    print(f'checked {len(checked)} function bodies, symbols and data against the linked reference')
+
+
+def check_pickers(obj, reference, tmp):
+    flags = ['--globalize-symbol=' + name for name in PICKERS]
+    subprocess.run(['objcopy', *flags, obj, tmp / 'actual.o'], check=True)
+    subprocess.run(['objcopy', *flags, reference, tmp / 'original.a'], check=True)
+    subprocess.run(['objcopy', '--prefix-symbols=ref_', tmp / 'original.a', tmp / 'ref.a'], check=True)
+    probe = tmp / 'pick'
+    subprocess.run(['cc', '-O2', Path(__file__).with_name('pick.c'), tmp / 'actual.o', tmp / 'ref.a', '-o', probe], check=True)
+    subprocess.run([probe], check=True)
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        obj, reference = sys.argv[1:]
+        actual, ref = tmp / 'actual.elf', tmp / 'reference.elf'
+        for src, dst in ((obj, actual), (reference, ref)):
+            subprocess.run(['ld.lld', '--whole-archive', src, '-e', 'str_dispatch', '-o', dst], check=True)
+        check(actual, ref)
+        check_pickers(obj, reference, tmp)

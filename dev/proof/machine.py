@@ -362,9 +362,11 @@ def load(m, st, addr, n, rip, conds=None):
     sec = m.image.section_at(addr.val) if S.is_const(addr) else None
     if sec is not None and not sec.flags & 1:
         return [const(8, m.image.byte(addr.val + i)) for i in range(n)]
-    if st.cmem is not None and sec is not None and 'str_table' in m.image.symbols:
+    if sec is not None and 'str_table' in m.image.symbols:
         tb = m.image.symbols['str_table']
         if tb <= addr.val and addr.val + n <= tb + m.image.object_sizes.get('str_table', 0):
+            if st.cmem is None:
+                return [var('str_table_%d' % (addr.val - tb + i), 8) for i in range(n)]
             return [const(8, m.image.byte(addr.val + i)) for i in range(n)]
     if st.cmem is not None:
         base, buf = st.cmem
@@ -1377,6 +1379,11 @@ class Machine:
         h = ops[3]['imm'] & 1
         a[16 * h:16 * h + 16] = b
         write_vec(st, ops[0]['reg'], a)
+
+    def i_vinserti32x4(self, st, j, ops):
+        if self._width(ops) != 32 or j.get('op_mask') not in (None, 'none'):
+            raise Unsupported('masked or wide vinserti32x4 at %#x' % st.rip)
+        self.i_vinserti128(st, j, ops)
 
     def _vpbroadcast(self, st, j, ops, e):
         n = self._width(ops[:1])

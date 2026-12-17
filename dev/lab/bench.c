@@ -3055,6 +3055,30 @@ static int add_cand(struct cand *into, int n, const char *name, void *fn) {
     return n + 1;
 }
 
+#ifdef STR_BENCH
+struct {
+    struct str_cpuid cpu;
+    struct str_facts facts;
+} bench_host;
+
+extern const unsigned char str_bundles[][200];
+static struct str_config *str_candidates;
+
+static void load_bundles(void) {
+    _Static_assert(sizeof bench_host == 96, "dispatch stack layout");
+    _Static_assert(offsetof(struct str_config, table.copy_no) + 24 == sizeof str_bundles[0], "bundle layout");
+    str_candidates = calloc(str_ncandidates, sizeof *str_candidates);
+
+    if (!str_candidates) {
+        die("calloc bundles");
+    }
+
+    for (unsigned i = 0; i < str_ncandidates; i++) {
+        memcpy(&str_candidates[i], str_bundles[i], offsetof(struct str_config, table.copy_no));
+    }
+}
+#endif
+
 static int scalar_candidates(unsigned off, unsigned host, struct cand *into) {
     int n = 0;
 
@@ -3264,14 +3288,6 @@ static int check_class(int family, int cls, void *fn, uint64_t *rng) {
     int status = 0;
     waitpid(pid, &status, 0);
     return WIFEXITED(status) && !WEXITSTATUS(status);
-}
-
-/* ---- the host ---- */
-
-static unsigned host_facts(void) {
-    struct str_cpuid c;
-    str_cpuid_read(&c);
-    return str_host_of(&c);
 }
 
 /* ---- the phases ---- */
@@ -4566,11 +4582,8 @@ static const struct lib lib_ours = {
     str_strlcat,  str_strncat, str_strsep,  str_strtok,  str_strtok_r, str_bcmp,   str_bzero,   str_bcopy,
 };
 
-static void report_host(void) {
+static void report_host(struct str_cpuid cp, unsigned hfacts) {
     const struct str_config *config = str_choose();
-    struct str_cpuid cp;
-    str_cpuid_read(&cp);
-    unsigned hfacts = str_host_of(&cp);
     int nsmt = count_smt_cpus();
     int total_loaders = (phys_count - 1) + nsmt;
     out("H facts=0x%x config=%s cpu=%d phys=%d smt=%d loaders=%d parallel=%d calls=%zu iters=%d class_bytes=%d blocks=%zu block_calls=%zu",
@@ -4891,7 +4904,15 @@ int main(int argc, char **argv) {
     pin(measured_cpu);
     load_workload(path);
     str_dispatch();
-    unsigned host = host_facts();
+#ifdef STR_BENCH
+    load_bundles();
+    struct str_cpuid cp = bench_host.cpu;
+    unsigned host = bench_host.facts.bits;
+#else
+    struct str_cpuid cp;
+    str_cpuid_read(&cp);
+    unsigned host = str_host_of(&cp);
+#endif
     init_preset(host);
 
     if (!do_list && !do_validate && !do_trace && !do_accept && !do_accept_prims && !do_accept_derived && !do_accept_cold &&
@@ -4899,7 +4920,7 @@ int main(int argc, char **argv) {
         do_validate = do_trace = do_accept = 1;
     }
 
-    report_host();
+    report_host(cp, host);
     struct busy before;
     busy_read(&before);
 

@@ -348,6 +348,8 @@ class Node:
 
 def eval_pred(pred, host, k=None):
     kind = pred[0]
+    if kind == 'all':
+        return all(eval_pred(term, host, k) for term in pred[1:])
     if kind == 'bit':
         return pred[1] in host['bits']
     if kind == 'k_ge':
@@ -359,6 +361,8 @@ def eval_pred(pred, host, k=None):
 
 def fmt_pred_why(pred):
     kind = pred[0]
+    if kind == 'all':
+        return ' and '.join(fmt_pred_why(term) for term in pred[1:])
     if kind == 'bit':
         return pred[1]
     if kind == 'k_ge':
@@ -370,6 +374,8 @@ def fmt_pred_why(pred):
 
 def fmt_pred_sk(pred):
     kind = pred[0]
+    if kind == 'all':
+        return ' && '.join('(' + fmt_pred_sk(term) + ')' for term in pred[1:])
     if kind == 'bit':
         return 'f.bits & u32(STR_%s)' % pred[1]
     if kind == 'k_ge':
@@ -1343,6 +1349,15 @@ def fit_model(src, hosts, wls, train_machines):
             mode_trees_by_fam[fam] = mtree
             class_trees[fam] = compose_mode_and_isa(mtree, isa_trees)
 
+    wide = ('all', ('bit', 'ZMM'), ('bit', 'ERMS'), ('bit', 'FSRM'), ('bit', 'L3_INCL'))
+    if 'copy_ob_loop_evex512' in src.base_needs:
+        backward = Node(choice='copy_ob_loop_evex512', known_bits={'ZMM'})
+        class_trees['copy_ob'] = Node(pred=wide, yes=backward, no=class_trees['copy_ob'])
+    if 'fill_nt_evex512' in src.base_needs:
+        stream = Node(choice='fill_nt_evex512', known_bits={'ZMM'})
+        large = (*wide, ('cache_ge', 'l3_log2', -1))
+        class_trees['fill'] = Node(pred=large, yes=stream, no=class_trees['fill'])
+
     return {
         'scalar': scalar_trees,
         'param': param_trees,
@@ -1431,12 +1446,18 @@ def bundle_name_of(bits):
     return base
 
 
+def pred_depends_on_k(pred):
+    if pred[0] == 'all':
+        return any(pred_depends_on_k(term) for term in pred[1:])
+    return pred[0] in ('k_ge', 'cache_ge')
+
+
 def const_for_bits(node, bits):
     """If a decision tree depends only on CPU feature bits under bits (independent of k/caches), return its leaf."""
     if node.choice is not None:
         return node.choice
-    if node.pred[0] == 'bit':
-        return const_for_bits(node.yes if node.pred[1] in bits else node.no, bits)
+    if not pred_depends_on_k(node.pred):
+        return const_for_bits(node.yes if eval_pred(node.pred, {'bits': bits}) else node.no, bits)
     y = const_for_bits(node.yes, bits)
     n = const_for_bits(node.no, bits)
     return y if y is not None and y == n else None
@@ -1445,7 +1466,7 @@ def const_for_bits(node, bits):
 def depends_on_k(node):
     if node.choice is not None:
         return False
-    if node.pred[0] in ('k_ge', 'cache_ge'):
+    if pred_depends_on_k(node.pred):
         return True
     return depends_on_k(node.yes) or depends_on_k(node.no)
 
@@ -1588,15 +1609,6 @@ def predict_host(src, model, host):
         for k in range(gen_lo, 64):
             out['%s.%d' % (fam, k)] = model['class'][fam].predict(host, k) + suf
     return out
-
-
-def expected_fleet_slugs(root):
-    """Canonical host slugs registered in dev/lab/run.py HOSTS (for strict canonical fleet checks)."""
-    run_py = Path(root) / 'dev/lab/run.py'
-    if not run_py.exists():
-        return None
-    slugs = re.findall(r"slug='([^']+)'", run_py.read_text())
-    return set(slugs) if slugs else None
 
 
 def validate_run(src, run, host_wls=None):
@@ -1751,7 +1763,7 @@ def validate_fleet(src, runs, hosts, wls, expected_slugs=None):
         extra_h = sorted(got - exp)
         missing_h = sorted(exp - got)
         if extra_h:
-            errors.append('extra host file(s) not in dev/lab/run.py HOSTS: %s' % ', '.join(extra_h))
+            errors.append('extra host file(s) not in the expected hosts: %s' % ', '.join(extra_h))
         if missing_h:
             errors.append('missing fleet file(s) for host(s): %s' % ', '.join(missing_h))
     for r in runs:
@@ -1760,7 +1772,7 @@ def validate_fleet(src, runs, hosts, wls, expected_slugs=None):
         raise ValueError('fleet validation failed:\n  ' + '\n  '.join(errors))
 
 
-def decide(root=ROOT, fleet_dir=None, exclude=(), bootstrap=False, expected_slugs='auto'):
+def decide(root=ROOT, fleet_dir=None, exclude=(), bootstrap=False, expected_slugs=None):
     root = Path(root).resolve()
     src = Sources(root)
     if bootstrap:
@@ -1771,11 +1783,7 @@ def decide(root=ROOT, fleet_dir=None, exclude=(), bootstrap=False, expected_slug
     fdir = Path(fleet_dir).resolve() if fleet_dir else canon
     runs = objective.load_fleet(fdir)
     hosts, wls = objective.machine_wls(runs, src.bits)
-    if expected_slugs == 'auto':
-        exp_slugs = expected_fleet_slugs(root) if fdir == canon else None
-    else:
-        exp_slugs = expected_slugs
-    validate_fleet(src, runs, hosts, wls, expected_slugs=exp_slugs)
+    validate_fleet(src, runs, hosts, wls, expected_slugs=expected_slugs)
     excl = set(exclude)
     unknown = excl - set(hosts)
     if unknown:

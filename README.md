@@ -3,65 +3,99 @@
 [![CI](https://github.com/pg83/str/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pg83/str/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Permissively licensed string and memory functions for x86-64: `memcpy`,
-`memmove`, `memset`, `memcmp`, `memchr`, `strlen`, `strnlen`, `strcpy`,
-`strcat`, `strcmp`, `strspn`, `strcspn`. Written in the project's kernel DSL
-(`.sk` — first-class SIMD vectors/masks, explicit `select`/`pin`/branch hints,
-zero C preprocessor or inline asm), compiled by the project's Python compiler,
-and dispatched once by `cpuid` through one table of primitives. Made of these
-(`derived.sk`): `bcmp`, `bcopy`, `bzero`, `explicit_bzero`, `mempcpy`,
-`strncat`, `strlcpy`, `strlcat`, `strpbrk`, `strsep`, `strtok`, `strtok_r`,
-`memmem`, `strstr`. The archive is one object and takes no name from
-outside (`strdup` and `strndup`, which need `malloc`, are left to the C
-library); meant to be linked into a static libc in place of its string
-routines.
+x86-64 ELF string and memory functions with the System V C ABI, written in
+Intel syntax for the GNU and Clang assemblers
 
-## Build
+## Use in another project
 
-```sh
-./build -j8 libstr             # .build/libstr.a; Python only, no cc in the path
-./build -j8 libstr_wasm2o      # .build/wasm2o/libstr.o: the same code in pizdos's wasm2o convention
-python3 dev/style.py --check
-python3 -m unittest discover -s dev
+Copy `str.S`, the `asm/` directory and `LICENSE` together
+Compile the top-level file once, the files under `asm/` share local symbols
+
+```fish
+cc -c str.S -o libstr.o
+ar rcs libstr.a libstr.o
 ```
 
-The compiler in `dev/strcc.py` and `dev/opt/` builds the `.sk` files as one
-package. Kernels are organized by function family (`memcpy.sk`, `strlen.sk`,
-`strspn.sk`, ...): each is compiled across the ISA units (`sse2`..`evex512`)
-with automatic ISA propagation, `<fn>_<isa>` mangling, and fixed-point ICF
-deduplication of identical machine code. The compiler decodes emitted functions
-to check ISA restrictions and the 32-byte branch boundaries in JCC-padded
-copies. It chooses the entry phase using `auto_phase` in `dev/opt/asm.py`.
-Optional settings in `dev/profiles.json` take precedence over `dev/phases.json`.
+For a single portable source file, expand the includes before copying
 
-`dev/rules.py` fits decision trees to the saved measurements in
-`dev/lab/fleet/` and writes `.build/configs.sk`. At startup, `dispatch.sk`
-uses CPU features to choose one of seven bundles. CPUs that need the same
-functions, parameters and branch padding share a bundle. Cache sizes also
-guide the per-size kernel decisions. See [the lab](dev/lab/README.md) for
-benchmarking and comparing builds.
-
-```sh
-./build -j8 lab                # .build/lab/bench and its workload
-dev/lab/lab.py run --tag t1    # validation, trace, grid, acceptance
-dev/lab/lab.py solve .lab/t1/out.txt
+```fish
+cc -E -P str.S -o libstr.S
+clang -c libstr.S -o libstr.o
 ```
+
+The object has no undefined symbols and needs no CPU flags, Python or
+generated configuration. It starts with an SSE2 table. The ELF constructor
+selects a bundle and size thresholds using CPUID and cache information.
+If the loader skips constructors, call `str_dispatch()` once before starting
+threads. `str_choose()->name` gives the active bundle
+
+The default symbols have the `str_` prefix, for example `str_memcpy`
+and `str_strlen`. See [the C declarations](dev/lab/str_abi.h)
+
+- Memory operations include `memcpy`, `memmove`, `memset`, `memcmp`, `memchr`,
+  `memmem`, `mempcpy`, `bcmp`, `bcopy`, `bzero` and `explicit_bzero`
+- String operations include `strlen`, `strnlen`, `strcmp`, `strcpy`, `strcat`,
+  `strncat`, `strlcpy`, `strlcat`, `strspn`, `strcspn`, `strpbrk`, `strsep`,
+  `strtok`, `strtok_r` and `strstr`
+
+For binary keys and values use the length-based memory operations.
+Lengths use 64-bit `size_t`, including 4294967296 bytes. Zero bytes are data.
+Use `memmove` when the source and destination overlap
+
+## Layout
+
+Each primitive lives in its own file under `asm/` with all its ISA variants.
+The shared copy and fill loops live in `copy.S` and `fill.S`. The two-way
+search for both `memmem` and `strstr` lives in `strstr.S`. The other wrappers
+live in `derived.S`
+
+`dispatch.S` selects the CPU bundle, `pick.S` selects size-dependent loops,
+and `tables.S` contains the dispatch table, bundles and constants.
+Numbered assembler subsections keep the measured function order across
+source files. Padding preserves entry alignment and the JCC workaround
+
+On CPUs with ZMM, ERMS, FSRM and an inclusive L3 cache, backward
+overlapping moves above 512 bytes use 64-byte vectors. Large fills use
+streaming stores above `1 << (l3_log2 - 1)` bytes. For a 12 MiB L3 cache
+the cutoff is 8 MiB, so an 8 MiB fill still uses `rep stosb`
 
 ## Verification
 
-```sh
-python3 dev/lab/check_dispatch.py   # compare compiled decisions with the Python model
-./build proof_check_targets         # check proof symbols and dependencies against the ELF
-./build -j8 prove_symbolic          # IR and machine-code smoke proofs, no native execution
-./build -j8 prove                   # IR proofs, machine-code smoke suite and hardware replay
+```fish
+nix develop
+./build -j4 libstr
+./build proof_large
+./build proof_check_assembly
+./build -j4 prove_symbolic
+python3 dev/proof/report.py --check-smoke
+./build -j4 prove
 ```
 
-The dispatch check uses the host C compiler and falls back to the lab
-toolchain and sysroot when system headers are missing. CI runs the dispatch
-check and `prove_symbolic` with `ld.lld`, Z3 and Bitwuzla. The symbolic
-proofs can check AVX-512 instructions on a host without AVX-512. See the
-[proof guide](dev/proof/README.md) for solver requirements, CPU requirements
-and the optional extended proof graph.
+`libstr` assembles `.build/libstr.o` and archives it in `.build/libstr.a`.
+`proof_large` checks the 4 GiB boundary on Linux with guard pages. The
+middle of each mapping reuses a 2 MiB block, with separate first and last
+blocks. This checks lengths and end accesses with little physical memory
+
+Run the [built-in benchmarks](dev/lab/README.md) against the host static glibc
+
+```fish
+./build lab
+python3 dev/lab/lab.py run --tag asm --only validate,accept,accept-prims
+python3 dev/lab/lab.py report .lab/asm/out.txt
+```
+
+The original `.sk` package and Python compiler remain the reference for
+IR proofs, [tuning](dev/lab/README.md) and the separate `libstr_wasm2o` ABI.
+`proof_check_assembly` links the reference and compares it with the assembly
+build. `prove_symbolic` includes that comparison, the IR proofs and the
+machine-code smoke tests. `prove` also runs native replay, which needs AVX-512.
+See [the proof guide](dev/proof/README.md) for coverage and limitations
+
+```fish
+python3 dev/style.py --check
+python3 -m unittest discover -s dev
+python3 dev/lab/check_dispatch.py
+```
 
 ## License
 

@@ -24,7 +24,7 @@ FILES = [
 
 
 def ssh(host, cmd, **kw):
-    return subprocess.run(['ssh', '-o', 'LogLevel=ERROR', 'root@%s.mesh' % host, cmd], **kw)
+    return subprocess.run(['ssh', '-o', 'LogLevel=ERROR', host, cmd], **kw)
 
 
 def fingerprint(img, entry, stops=()):
@@ -86,7 +86,7 @@ def bundle(elf, z3, bitwuzla=None):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--hosts', default='local,lab1,lab2,lab3')
+    ap.add_argument('--hosts', default='local')
     ap.add_argument('--elf', default=str(ROOT / '.build/proof/libstr.elf'))
     ap.add_argument('--z3', required=True, help='the z3 binary (static)')
     ap.add_argument('--bitwuzla', default=os.environ.get('PROVE_BITWUZLA') or shutil.which('bitwuzla'),
@@ -176,7 +176,7 @@ def main():
             d = '$HOME/proof/%s' % digest[:16]
             env = ' '.join('%s=%s' % (k, shlex.quote(v)) for k, v in os.environ.items()
                            if k.startswith('PROVE_') and k not in ('PROVE_Z3', 'PROVE_BITWUZLA'))
-            cmd = ['ssh', '-o', 'LogLevel=ERROR', 'root@%s.mesh' % h, 'cd %s && %s PATH=%s/bin:$PATH python3 dev/proof/worker.py --jobs %d --stream --timeout %d' % (d, env, d, threads[h], args.job_timeout)]
+            cmd = ['ssh', '-o', 'LogLevel=ERROR', h, 'cd %s && %s PATH=%s/bin:$PATH python3 dev/proof/worker.py --jobs %d --stream --timeout %d' % (d, env, d, threads[h], args.job_timeout)]
             p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         for line in p.stdout:
             line = line.rstrip()

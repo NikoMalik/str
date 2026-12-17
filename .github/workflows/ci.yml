@@ -26,7 +26,19 @@ jobs:
         run: python3 -m unittest discover -s dev -v
 
       - name: Build the library and the wasm2o object
-        run: ./build -j"$(nproc)" libstr libstr_wasm2o
+        run: |
+          ./build -j"$(nproc)" libstr libstr_wasm2o proof_large
+          cc -E -P str.S -o .build/standalone.S
+          clang -c .build/standalone.S -o .build/clang.o
+          cc -c str.S -o .build/str.o
+          cc dev/proof/large.c .build/str.o -o .build/str-large
+          .build/str-large
+
+      - name: Validate assembly with the lab workload
+        run: |
+          ./build lab
+          python3 dev/lab/lab.py run --tag ci --only validate --cpu 0 --workers 0 --smt 0 --parallel 0
+          python3 dev/lab/lab.py report .lab/ci/out.txt
 
       - name: Check generated dispatch tables
         run: python3 dev/lab/check_dispatch.py
@@ -45,7 +57,9 @@ jobs:
           chmod +x "$RUNNER_TEMP/bitwuzla"
           "$RUNNER_TEMP/bitwuzla" --version
           z3 --version
-          PATH="$RUNNER_TEMP:$PATH" ./build -j2 prove_symbolic
+          PATH="$RUNNER_TEMP:$PATH" ./build -j2 prove_symbolic proof_reference proof_elf
+          python3 dev/proof/check_assembly.py .build/clang.o .build/reference/libstr.a
+          cat .build/proof/assembly.txt
           head -n 1 .build/proof/ir_report.txt
           cat .build/proof/targets.txt .build/proof/check_smt.txt
           python3 dev/proof/report.py --check-smoke
@@ -53,5 +67,5 @@ jobs:
       - name: Reports
         if: always()
         run: |
-          cat .build/post/report.txt
+          cat .build/reference/report.txt
           cat .build/wasm2o/report.txt

@@ -1,0 +1,91 @@
+#include <stdio.h>
+#include "../lab/str_abi.h"
+
+typedef uintptr_t picker(const struct str_facts *, unsigned);
+extern picker pick_copy_no, pick_copy_of, pick_copy_ob, pick_fill, pick_chr;
+extern picker ref_pick_copy_no, ref_pick_copy_of, ref_pick_copy_ob, ref_pick_fill, ref_pick_chr;
+extern struct str_table ref_str_table;
+extern void *ref_str_memcpy(void *, const void *, size_t);
+
+static const struct {
+    const char *name;
+    picker *actual;
+    picker *reference;
+} families[] = {
+
+    {"copy_no", pick_copy_no, ref_pick_copy_no},
+    {"copy_of", pick_copy_of, ref_pick_copy_of},
+    {"copy_ob", pick_copy_ob, ref_pick_copy_ob},
+    {"fill", pick_fill, ref_pick_fill},
+    {"chr", pick_chr, ref_pick_chr},
+};
+
+static unsigned long checks;
+
+static int check(const struct str_facts *f) {
+    for (unsigned k = 0; k < 64; k++) {
+        for (size_t i = 0; i < sizeof families / sizeof families[0]; i++) {
+            uintptr_t got = families[i].actual(f, k) - (uintptr_t)str_memcpy;
+            uintptr_t want = families[i].reference(f, k) - (uintptr_t)ref_str_memcpy;
+
+            if (got != want) {
+                fprintf(stderr, "%s bits=%#x caches=%u,%u,%u,%u k=%u got=%#lx want=%#lx\n",
+                        families[i].name, f->bits, f->l1_log2, f->l2_log2, f->l3_log2, f->l3_share_log2, k, got, want);
+                return 1;
+            }
+
+            checks++;
+        }
+    }
+
+    return 0;
+}
+
+static int check_table(void) {
+    for (size_t off = 0; off < sizeof str_table; off += sizeof(uintptr_t)) {
+        uintptr_t got, want;
+        __builtin_memcpy(&got, (const u8 *)&str_table + off, sizeof got);
+        __builtin_memcpy(&want, (const u8 *)&ref_str_table + off, sizeof want);
+
+        if (off < offsetof(struct str_table, copy_no_cut)) {
+            got -= (uintptr_t)str_memcpy;
+            want -= (uintptr_t)ref_str_memcpy;
+        }
+
+        if (got != want) {
+            fprintf(stderr, "str_table offset=%zu got=%#lx want=%#lx\n", off, got, want);
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+int main(void) {
+    if (check_table()) {
+        return 1;
+    }
+
+    struct str_facts f;
+
+    for (unsigned flags = 0; flags < 2048; flags += 16) {
+        for (unsigned isa = 0; isa <= 15; isa = 2 * isa + 1) {
+            f.bits = flags | isa;
+
+            for (f.l1_log2 = 13; f.l1_log2 <= 17; f.l1_log2++) {
+                for (f.l2_log2 = 16; f.l2_log2 <= 22; f.l2_log2++) {
+                    for (f.l3_log2 = 21; f.l3_log2 <= 28; f.l3_log2++) {
+                        for (f.l3_share_log2 = 17; f.l3_share_log2 <= 28; f.l3_share_log2++) {
+                            if (check(&f)) {
+                                return 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    printf("checked %lu kernel selections against the reference tree\n", checks);
+    return 0;
+}

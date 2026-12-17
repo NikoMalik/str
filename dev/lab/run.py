@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Multi-host runner for dev/lab/bench across local, lab1, lab2, lab3.
+"""Multi-host runner for dev/lab/bench across local and the hosts in .lab/hosts.json.
 
 Examples:
-    dev/lab/run.py --tag r1 --hosts local,lab1,lab2,lab3 --only accept,accept-prims
-    dev/lab/run.py --tag f1 --hosts local,lab1,lab2,lab3 --runs 4 --save-fleet
+    dev/lab/run.py --tag r1 --hosts local,box1 --only accept,accept-prims
+    dev/lab/run.py --tag f1 --runs 4 --save-fleet
 """
 import argparse
 import datetime
@@ -30,16 +30,10 @@ FLEET = HERE / 'fleet'
 STATE = '/root/lab/freq.state'
 LOCAL_STATE = ROOT / '.lab/freq.state'
 
-HOSTS = {
-    'local': dict(ssh=None, cpu=2, slug='amd-ryzen-ai-9-hx-370-local', note='AMD Ryzen AI 9 HX 370 (Zen 5, 4c/8t L3)'),
-    'lab1': dict(ssh='root@lab1.mesh', cpu=2, slug='intel-xeon-e5-2696-v4-lab1', note='Intel Xeon E5-2696 v4 (Broadwell-EP, 44c/88t)'),
-    'lab2': dict(ssh='root@lab2.mesh', cpu=2, slug='intel-xeon-gold-6148-lab2', note='Intel Xeon Gold 6148 (Skylake-SP, 40c/80t, JCC)'),
-    'lab3': dict(ssh='root@lab3.mesh', cpu=2, slug='intel-xeon-e5-2690-v4-lab3', note='Intel Xeon E5-2690 v4 (Broadwell-EP, 28c/56t)'),
-    'kurma': dict(
-        ssh='kurma', remote_dir='/home/pg/.cache/str-bench', cpu=2, workers='0-15', root=False,
-        slug='amd-epyc-9654-kurma', note='AMD EPYC 9654 (Zen 4, 96c KVM VM)',
-    ),
-}
+HOSTS = {'local': dict(ssh=None, cpu=2, slug='local', note='this machine')}
+HOSTS_FILE = ROOT / '.lab/hosts.json'
+if HOSTS_FILE.exists():
+    HOSTS.update(json.loads(HOSTS_FILE.read_text()))
 
 
 def tag_name(tag):
@@ -49,15 +43,7 @@ def tag_name(tag):
 
 
 def ssh_cmd(host):
-    extra = []
-    # Inside a wirez container, a host-forwarded tunnel configured as HostName 127.0.0.1
-    # is reached via the TUN gateway 10.1.1.2 (-L 10.1.1.2:port:127.0.0.1:port).
-    hosts_file = Path('/etc/hosts')
-    if hosts_file.exists() and '10.1.1.2 localhost' in hosts_file.read_text(errors='ignore'):
-        cfg = subprocess.run(['ssh', '-G', host], capture_output=True, text=True).stdout
-        if '\nhostname 127.0.0.1\n' in '\n' + cfg:
-            extra = ['-o', 'HostName=10.1.1.2']
-    return ['ssh', '-o', 'BatchMode=yes', '-o', 'LogLevel=ERROR', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=12', *extra, host]
+    return ['ssh', '-o', 'BatchMode=yes', '-o', 'LogLevel=ERROR', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=12', host]
 
 
 def sh(cmd, **kw):

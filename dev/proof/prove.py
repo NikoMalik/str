@@ -1321,7 +1321,7 @@ class StrCat(Writer):
             st.pc.append(S.ule(scanned, r))
         st.facts = getattr(st, 'facts', []) + [('d', const(64, 0), r)]
         st.dfront = r
-        X.call_return(st, r, 'c%d_' % self.calls, preserved=preserved_gprs(prover.img, st.rip))
+        X.call_return(st, r, 'c%d_' % self.calls, preserved=preserved_gprs(prover.mach.image, st.rip))
 
     def copy_call(self, prover, st, what):
         dst, src = st.gpr['rdi'], st.gpr['rsi']
@@ -1347,7 +1347,7 @@ class StrCat(Writer):
         st.regions[0] = (self.base, S.lam(x, S.ite(S.and_(S.ule(q, x), S.ult(x, S.add(q, n))),
                                                   S.select(self.S, S.add(S.sub(self.s, self.sbase), S.sub(x, q))), S.select(old, x))))
         st.stores.append((dst, n, st.rip, S.TRUE, ('movs', src, self.S, S.sub(src, self.sbase))))
-        X.call_return(st, dst, 'c%d_' % self.calls, preserved=preserved_gprs(prover.img, st.rip))
+        X.call_return(st, dst, 'c%d_' % self.calls, preserved=preserved_gprs(prover.mach.image, st.rip))
         return L
 
     def c_strcpy(self, prover, st):
@@ -1940,7 +1940,7 @@ class TruffleScan32:
         if st.gpr['rsp'] is X.RSP0:
             return tail_call(self, prover, st, pre)
         prover.later(prover.prove, st, pre, self.show())
-        X.call_return(st, self.r, 'c_', preserved=preserved_gprs(prover.img, st.rip))
+        X.call_return(st, self.r, 'c_', preserved=preserved_gprs(prover.mach.image, st.rip))
 
     def early(self, a, n):
         return nonempty(n)
@@ -2080,7 +2080,7 @@ class Over:
 
     def returns(self, prover, st, rax):
         self.calls += 1
-        X.call_return(st, rax, 'c%d_' % self.calls, preserved=preserved_gprs(prover.img, st.rip))
+        X.call_return(st, rax, 'c%d_' % self.calls, preserved=preserved_gprs(prover.mach.image, st.rip))
 
     def tail(self, st):
         return st.gpr['rsp'] is X.RSP0
@@ -2293,10 +2293,26 @@ class OverStrlcpy(Over):
     def objects(self, a):
         self.n = var('n', 64)
         self.d, self.s = self.buffer('d', self.n), self.string('s')
+        for i in range(16):
+            pos = const(64, i)
+            self.assume.append(S.or_(S.ule(self.s.stop, pos), S.not_(S.is_zero(S.select(self.s.arr, pos)))))
         return [self.d.base, self.s.base, self.n]
 
+    def early(self, a, n):
+        if a is self.s.base and n == 16:
+            return S.and_(super().early(a, n), S.not_(S.eq(page(a), page(S.add(a, const(64, 15))))))
+        return super().early(a, n)
+
+    def c_strlen(self, prover, st):
+        obj, off = self.owner_of(st.gpr['rdi'])
+        if obj is not self.s or self.tail(st):
+            raise Failure('expected strlen on the source suffix')
+        self.untouched(st, obj, 'strlen')
+        prover.prove(st, [('strlen starts at or before the first NUL', [S.ult(obj.stop, off)])], self.show())
+        self.returns(prover, st, S.sub(obj.stop, off))
+
     def obligations(self, st):
-        L = self.one(st, 'strlen')[3]
+        L = self.s.stop
         last = S.sub(self.n, const(64, 1))
         k = S.ite(S.ult(L, last), L, last)
         want = lambda x: S.ite(S.is_zero(self.n), S.select(self.d.arr, x), S.ite(S.ult(x, k), S.select(self.s.arr, x),

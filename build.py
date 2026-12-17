@@ -29,14 +29,15 @@ configs = command(
     color="yellow",
 )
 
+ASM_SOURCES = ["$(S)/str.S", *build.glob("$(S)/asm/*.S")]
+
 libstr = command(
     name="libstr",
-    deps=[configs],
-    inputs=[*SOURCES, "$(B)/configs.sk"],
-    outputs=["$(B)/libstr.a", "$(B)/post/report.txt"],
-    cmd=["python3", "$(S)/dev/strcc.py", "$(S)", "-I", "$(B)/configs.sk", "-o", "$(B)/libstr.a", "--out", "$(B)/post"],
+    inputs=ASM_SOURCES,
+    outputs=["$(B)/libstr.a", "$(B)/libstr.o"],
+    cmd=["sh", "-c", 'cc -c "$0" -o "$1" && ar rcs "$2" "$1"', "$(S)/str.S", "$(B)/libstr.o", "$(B)/libstr.a"],
     ldflags=["$(B)/libstr.a"],
-    descr="CC",
+    descr="AS",
     color="cyan",
 )
 install(libstr)
@@ -51,9 +52,6 @@ libstr_wasm2o = command(
     color="cyan",
 )
 
-# The bench and Arch chroot lab are not part of either library and CI does not
-# build them: they need a C compiler, which the library does not, and pinned
-# Arch Linux packages for glibc 2.43 + real dynamically-linked applications.
 arch_pkgs = {
     name: command(
         name=f"arch_pkg_{name.replace('+', 'x').replace('-', '_')}",
@@ -81,14 +79,13 @@ lab_sysroot = command(
 
 lab = command(
     name="lab",
-    deps=[configs, lab_sysroot],
     inputs=[
-        *SOURCES, "$(B)/configs.sk", "$(B)/lab/sysroot",
+        *ASM_SOURCES, "$(S)/dev/lab/bench.S",
         "$(S)/dev/lab/str_abi.h", "$(S)/dev/lab/bench.c", "$(S)/dev/lab/stubs.c",
         "$(S)/dev/lab/lab.py", "$(S)/dev/lab/workload.py", "$(S)/dev/lab/emu.py", "$(S)/dev/lab/real_calls.bin.xz",
     ],
     outputs=["$(B)/lab/bench", "$(B)/lab/workload.bin"],
-    cmd=["python3", "$(S)/dev/lab/lab.py", "build", "--sysroot", "$(B)/lab/sysroot", "-I", "$(B)/configs.sk", "--out", "$(B)/lab"],
+    cmd=["python3", "$(S)/dev/lab/lab.py", "build", "--out", "$(B)/lab"],
     descr="LB",
     color="magenta",
 )
@@ -217,15 +214,47 @@ proof_elf = command(
     color="cyan",
 )
 
+proof_reference = command(
+    name="proof_reference",
+    deps=[configs],
+    inputs=[*SOURCES, "$(B)/configs.sk"],
+    outputs=["$(B)/reference/libstr.a", "$(B)/reference/report.txt"],
+    cmd=["python3", "$(S)/dev/strcc.py", "$(S)", "-I", "$(B)/configs.sk", "-o", "$(B)/reference/libstr.a", "--out", "$(B)/reference"],
+    descr="CC",
+    color="cyan",
+)
+
+proof_check_assembly = command(
+    name="proof_check_assembly",
+    deps=[libstr, proof_reference],
+    inputs=["$(B)/libstr.o", "$(B)/reference/libstr.a", "$(S)/dev/proof/check_assembly.py",
+            "$(S)/dev/proof/pick.c", "$(S)/dev/lab/str_abi.h", "$(S)/dev/elf.py", "$(S)/dev/x86.py"],
+    outputs=["$(B)/proof/assembly.txt"],
+    cmd=["sh", "-c", 'python3 "$0" "$1" "$2" > "$3"', "$(S)/dev/proof/check_assembly.py",
+         "$(B)/libstr.o", "$(B)/reference/libstr.a", "$(B)/proof/assembly.txt"],
+    descr="CK",
+    color="light-green",
+)
+
+proof_large = command(
+    name="proof_large",
+    deps=[libstr],
+    inputs=["$(B)/libstr.a", "$(S)/dev/proof/large.c", "$(S)/dev/lab/str_abi.h"],
+    outputs=["$(B)/proof/large"],
+    cmd=["sh", "-c", 'cc -O2 "$0" "$1" -o "$2" && "$2"', "$(S)/dev/proof/large.c", "$(B)/libstr.a", "$(B)/proof/large"],
+    descr="CK",
+    color="light-green",
+)
+
 proof_oracle = command(
     name="proof_oracle",
-    deps=[libstr, lab_sysroot],
+    deps=[libstr],
     inputs=[
-        "$(B)/libstr.a", "$(B)/lab/sysroot", "$(S)/dev/proof/oracle.c",
-        "$(S)/dev/proof/oracle.py", "$(S)/dev/lab/stubs.c", "$(S)/dev/lab/lab.py",
+        "$(B)/libstr.a", "$(S)/dev/proof/oracle.c",
+        "$(S)/dev/proof/oracle.py", "$(S)/dev/lab/lab.py",
     ],
     outputs=["$(B)/proof/oracle"],
-    cmd=["python3", "$(S)/dev/proof/oracle.py", "--libstr", "$(B)/libstr.a", "--sysroot", "$(B)/lab/sysroot", "--out", "$(B)/proof/oracle"],
+    cmd=["python3", "$(S)/dev/proof/oracle.py", "--libstr", "$(B)/libstr.a", "--out", "$(B)/proof/oracle"],
     descr="LD",
     color="cyan",
 )
@@ -301,10 +330,10 @@ prove_asm_nodes = [
 
 # Symbolic execution does not require the target ISA or the lab sysroot.
 asm_symbolic = [proof_elf, proof_check_targets, proof_check_smt, *prove_asm_nodes]
-group("prove_symbolic", prove_ir, *asm_symbolic)
-asm_checks = [*asm_symbolic, proof_oracle, proof_replay]
+group("prove_symbolic", prove_ir, proof_check_assembly, *asm_symbolic)
+asm_checks = [*asm_symbolic, proof_large, proof_oracle, proof_replay]
 group("prove_asm", *asm_checks)
-group("prove", prove_ir, *asm_checks)
+group("prove", prove_ir, proof_check_assembly, *asm_checks)
 
 
 # The extended graph is opt-in. A caller only runs after the named contracts

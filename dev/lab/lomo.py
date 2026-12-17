@@ -13,7 +13,7 @@ For every machine m in the fleet bag (size N):
 Examples:
     dev/lab/lomo.py --offline
     dev/lab/lomo.py --tag lomo1 --runs 2
-    dev/lab/lomo.py --tag lomo2 --hosts local,lab1,lab2,kurma --only accept,accept-derived --fail-above 5
+    dev/lab/lomo.py --tag lomo2 --hosts local,box1,box2 --only accept,accept-derived --fail-above 5
 """
 import argparse
 import concurrent.futures
@@ -231,7 +231,7 @@ def main():
     workload = args.workload.resolve()
     sysroot = args.sysroot.resolve()
     if not workload.exists() or not sysroot.exists():
-        raise SystemExit('missing %s or %s: run "./build lab" first' % (workload, sysroot))
+        raise SystemExit('missing %s or %s: run "./build lab lab_sysroot" first' % (workload, sysroot))
 
     by_host = {r['host']: r for r in rows if r['host']}
     if args.hosts:

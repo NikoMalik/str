@@ -8,20 +8,40 @@ resulting table with glibc. A local run writes `.lab/TAG/out.txt`.
 hosts. It records each host's results and hashes under `.lab/TAG/HOST/`,
 adding `r0/`, `r1/` and so on for repeated runs.
 
-```sh
-./build lab                                 # .build/lab/bench, workload.bin, and Arch glibc sysroot
+Build the assembly bench with the host static glibc and run it on CPU 2
+
+```fish
+./build lab
+python3 dev/lab/lab.py run --tag asm --only validate,accept,accept-prims --cpu 2 --workers 2 --smt 0 --parallel 0
+python3 dev/lab/lab.py report .lab/asm/out.txt
+```
+
+Omit the CPU and worker options for the full machine. For the pinned Arch
+glibc, run `./build lab_sysroot` followed by
+`python3 dev/lab/lab.py build --sysroot .build/lab/sysroot`
+
+```fish
 ./build lab_real                            # Arch chroot, arch_exec, libstr.so, corpora, SHA-256 smoke check
 ./build lab_traces                          # record 7 real dynamic Arch apps via record.so -> real_calls.bin.xz
 ./build lab_all                             # every lab and Arch chroot target
 
-dev/lab/lab.py run --tag t1                 # validation, trace, grid, acceptance on local
-dev/lab/run.py --tag r1 --hosts local,lab1,lab2 --runs 3 --only validate,accept,accept-prims --clock free
+dev/lab/lab.py run --tag t1                 # validation, trace, acceptance on local
+dev/lab/run.py --tag r1 --hosts local,box1 --runs 3 --only validate,accept,accept-prims --clock free
 dev/lab/lab.py compare r1 r2                # after measuring a second build with --tag r2
 dev/lab/real_bench.py --pairs 15            # paired A/B LD_PRELOAD benchmark inside .build/lab/arch chroot
-dev/lab/tune.py --tag run1 --hosts local,lab1,lab2 --runs 3 --clock free
-dev/lab/invariance.py --hosts local,lab1,lab2 --mode cold
+dev/lab/tune.py --tag run1 --hosts local,box1 --runs 3 --clock free
+dev/lab/invariance.py --hosts local,box1 --mode cold
 dev/lab/lab.py report .lab/t1/out.txt       # the host, the validation, the acceptance
 dev/lab/lab.py solve .lab/t1/out.txt        # the slots it decided, against configs.sk
+```
+
+Remote hosts live in `.lab/hosts.json`, which is not tracked. Each key is a
+host name for `--hosts`, `ssh` is the ssh destination, `cpu` is the measured
+core and `slug` names its fleet file. An entry named `local` replaces the
+default one
+
+```json
+{"box1": {"ssh": "root@box1", "cpu": 2, "slug": "intel-xeon-gold-6148-box1", "note": "Skylake-SP"}}
 ```
 
 `run.py` and `tune.py` default to `--clock hold`, which uses `freq.py` and
@@ -50,11 +70,14 @@ rarely reaches. `bench.c` measures the candidates. `lab.py` builds the binary
 and reads its output. `stubs.c` supplies the compiler runtime symbols needed
 by glibc's static archive. The bench is a static
 glibc binary: glibc is its C library, so the primitives it is taken against
-are the ones glibc's own startup dispatched on this CPU, and ours are
-`libstr.a` built with `-D STR_TEST`, which keeps every candidate and twin and
-names them all in `str_candidates` and `str_kernels`. The kernels are local
-symbols, so `lab.py` writes their names and their places in the one `.text`
-into `names.inc` and the bench resolves an address through it.
+are the ones glibc's own startup dispatched on this CPU, and ours come
+from `str.S`. The bench adds a copy of the CPU facts at dispatch time and
+lists only the bundles and kernels present in the assembly. It finds local
+function names by their offsets from `str_memcpy` in the same object
+
+`lab.py build --reference` builds the original `.sk` package with `STR_TEST`
+to include all compiler candidates. The tuning options `-I`, `--variants`
+and `--profiles` also select this mode
 
 ## What a slot is
 
@@ -64,8 +87,8 @@ one of the six arrays of size classes (`copy_no[12]`, the copies of 4097 to
 8192 bytes; `chr[9]`, a search's rest of 513 to 1024 bytes), or a threshold
 (`scan_tables`, `fill_probe`, `copy_probe`), whose candidates are its values.
 
-A slot's candidates are the implementations declared for that slot in the
-`.sk` package that this CPU can execute, widest instruction set first, `rep` before SSE2, and a `_jcc`
+A slot's candidates are the available implementations for that slot
+that this CPU can execute, widest instruction set first, `rep` before SSE2, and a `_jcc`
 twin only on a CPU with the erratum. The order is read off the names, because
 the facts a kernel needs do not tell 512-bit EVEX from 256-bit.
 

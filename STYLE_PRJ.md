@@ -2,11 +2,9 @@
 
 Per-project settings that the shared [STYLE.md](STYLE.md) delegates here.
 
-- **Language.** The library is written in `.sk` (the project's kernel DSL,
-  parsed by `dev/opt/lang.py`): no C preprocessor, no inline `__asm__`,
-  first-class vector/mask types (`v16`, `v32`, `v64`, `m8`..`m64`), explicit
-  `select(cond, a, b)`, `pin(x)`, `likely`/`unlikely if`, `@inline`,
-  `@noinline`, `@unroll(1)`, `@kernel(fam, lo..hi)`.
+- **Language.** The System V implementation uses Intel syntax in `asm/*.S`
+  and a single translation unit in `str.S`. The `.sk` package is the reference
+  for verification, tuning and wasm2o
 - **Namespace.** Exported C ABI symbols are `str_memcpy`, `str_strlen` and so
   on, renamed to the libc names by the build that embeds them.
 - **Formatter.** `./dev/style.py` applies the mechanical part of STYLE.md

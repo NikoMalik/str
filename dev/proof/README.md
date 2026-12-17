@@ -12,13 +12,34 @@ python3 dev/proof/report.py --check-smoke  # require all requested alignments
 python3 dev/proof/report.py --summary
 ```
 
+`proof_check_assembly` links the assembly and the original SysV compiler
+output separately. It checks symbol layouts, data, constructor and dispatch
+pointers. For the 230 bodies outside the picker it compares instruction
+offsets and bytes, resolving references to moved symbols by name and offset.
+It skips padding NOPs and compares `vmovq` by decoded operands and mnemonic
+
+The five `pick_*` entries now walk tables. `pick.c` checks the complete
+table built on the host, including each function pointer and size threshold.
+It then compares the returned kernel offsets with the reference tree for all 64 size classes, five ISA
+levels and 128 combinations of other flags. The grid covers log2 cache sizes
+13..17 for L1, 16..22 for L2, 21..28 for L3 and 17..28 for the share.
+This exercises 688,128,000 selections without running foreign ISA kernels.
+It does not cover arbitrary cache sizes or inconsistent CPU feature masks
+
+`proof_large` exercises the public memory operations with a 4 GiB buffer
+and a binary needle ending at the last accessible byte. Its middle blocks
+alias each other to keep the test small. It also checks fills of 0 through
+129 bytes and overlapping backward moves at a protected page boundary
+for every destination alignment modulo 64. Native replay and the symbolic
+proofs cover the individual kernels separately
+
 `prove_ir` runs the compiler's page-boundary checks, validates transformations
 including the promotion of aligned loads, and checks `@spec` equivalence.
 The current package has 142 checks across SSE2, AVX2, EVEX and EVEX512.
 Install Bitwuzla or Z3 for these checks. To choose the solver explicitly,
 use `python3 dev/strcc.py . -I .build/configs.sk --prove --solver z3`.
 
-`prove_symbolic` runs `prove_ir`, links the release archive with `ld.lld`,
+`prove_symbolic` runs `prove_ir` and `proof_check_assembly`, links the assembly archive with `ld.lld`,
 checks the proof targets and runs all cases in `targets.SMOKE` through
 the x86-64 emulator. It also checks the SMT rewrites on 3,000 random
 expressions against Z3. A difference or an undecided query fails that check.
@@ -26,10 +47,20 @@ The machine-code prover requires Z3 and can also use Bitwuzla. The smoke
 cases include bounded checks, individual alignments and unbounded proofs
 by induction. See `targets.py` for the precise scope of each case.
 
+The smoke check for `copy_ob_loop_evex512` covers lengths 513 through
+640 with a 64-byte aligned source. To prove the loop for every length
+above 512 with that alignment, run
+
+```fish
+python3 dev/proof/prove.py --elf .build/proof/libstr.elf \
+    --func copy_ob_loop_evex512 --spec copy_ob --induct --class-lo 9 --align 0
+```
+
 `prove_asm` runs the machine-code checks and compares the emulator with
 the native oracle. `prove` adds `prove_ir` to that suite. Both targets need
-the lab toolchain, the sysroot and a host that can execute the selected
-kernels, including AVX-512.
+Clang, LLVM tools, host libc headers and a CPU that can execute the
+selected kernels, including AVX-512. The standalone `oracle.py` also
+accepts the lab sysroot through `--sysroot`
 The native replay places `strcat` sources against guard pages and checks
 the return value and the entire writable buffer. Masked loads only access
 enabled elements, even when the vector extends into a guard page.
@@ -395,7 +426,7 @@ store to the stack and every push below the return address (the caller's
 frame is not the function's to write: a frame that reached it was
 refuted there).
 
-The wrappers in `derived.sk` call the entry points through the table. A call is taken by its slot's
+The wrappers in `asm/derived.S` call the entry points through the table. A call is taken by its slot's
 contract, the slot's spec, which every configuration's implementation there
 is proved by: node.py checks that the entry is the jump through its slot and
 that each bundle in `str_bundles` points to a proved implementation (before the constructor runs the table is the plain sse2
@@ -414,10 +445,16 @@ the scan's budget, and on periodic needles. Mutants (strlcpy's k to n,
 strnlen's answer + 1, strsep without its NUL, strncat's NUL a byte late, strtok_r's token a byte late, bzero with ones,
 strlcat's answer + 1) are refuted in a second each.
 
-A load from a writable section of the image is memory like any other
-(strtok's state), not the image's bytes; a callee's entry is taken by its
-contract before a loop's head is looked for (a second call of one callee is
-no loop).
+For `strlcpy`, the first 16 bytes before the source terminator must be
+nonzero. A 16-byte head load may read past the terminator within the
+same page. On the long path the caller must prove that the argument to
+`strlen` has not advanced beyond the first NUL, then the contract gives
+the remaining length
+
+The symbolic machine reads runtime thresholds inside `str_table` as unknown
+bytes, allowing every possible size decision. Concrete replay reads the
+initialized table. Other writable data such as `strtok_last` stays in the
+symbolic memory model
 
 ## What the proofs rest on
 

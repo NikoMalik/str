@@ -6,7 +6,7 @@ with background load + SMT. Each stage keeps its settings and proposed changes
 under .lab. Only --apply updates dev/profiles.json, after both stages succeed.
 
 Examples:
-    dev/lab/tune.py --hosts local,lab1,lab2 --runs 2 --apply
+    dev/lab/tune.py --hosts local,box1 --runs 2 --apply
     dev/lab/tune.py --hosts local --slots strlen,strnlen,strcpy --runs 2
 """
 import argparse
@@ -263,7 +263,7 @@ def run_variants(tag, hosts, slots, variants, profiles, args, extra=()):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--tag', default='tune1', type=tag_name, help='base tag for .lab/<tag>_s1 and .lab/<tag>_s2')
-    ap.add_argument('--hosts', default='local,lab1,lab2')
+    ap.add_argument('--hosts', default='local')
     ap.add_argument('--slots', default=','.join(PUBLIC))
     ap.add_argument('--runs', type=int, default=2)
     ap.add_argument('--stage', choices=['knobs', 'phase', 'all'], default='all')

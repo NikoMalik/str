@@ -124,7 +124,9 @@ const struct str_config *str_choose(void);
 void str_dispatch(void);
 
 #ifdef STR_TEST
+#ifndef STR_BENCH
 extern const struct str_config str_candidates[];
+#endif
 extern const unsigned str_ncandidates;
 extern const struct str_kernel str_kernels[];
 extern const unsigned str_nkernels;

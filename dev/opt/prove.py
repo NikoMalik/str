@@ -2239,8 +2239,6 @@ def _prove_translation_validation(solver, unopt_fns, unopt_modules, opt_modules,
 
     # 1. Validate pure vector/algebraic kernels (auto-vpternlogd, EVEX mask flips, truffle, BMI1).
     pure_targets = [
-        ('evex', 'simd_stop_mask'),
-        ('evex512', 'simd_stop_mask'),
         ('avx2', 'truffle_members'),
     ]
     for unit, fname in pure_targets:
@@ -2290,6 +2288,10 @@ def _prove_translation_validation(solver, unopt_fns, unopt_modules, opt_modules,
         ('evex', 'strnlen_evex', 'strnlen', 64),
         ('evex512', 'strnlen_evex512', 'strnlen', 64),
     ]
+    for unit, width in (('evex', 32), ('evex512', 64)):
+        name, = (name for name, fn in opt_modules[unit].functions.items()
+                 if name.startswith('stop_vec__ct_') and fn.ret_ty.bits == width)
+        mem_targets.append((unit, name, 'stop_vec', width))
     for unit, fname, kind, buf_len in mem_targets:
         before = unopt_fns[(unit, fname)]
         after = opt_modules[unit].functions[fname]
@@ -2303,7 +2305,10 @@ def _prove_translation_validation(solver, unopt_fns, unopt_modules, opt_modules,
         s_ptr = ctx.bv_const(64, PAGE_A + off)
         d_ptr = ctx.bv_const(64, PAGE_D + off)
         guard = ctx.true
-        if kind == 'copy':
+        if kind == 'stop_vec':
+            dst_init = [ctx.bv_var(8, 'd%d' % i) for i in range(buf_len + 64)]
+            args = [s_ptr, d_ptr]
+        elif kind == 'copy':
             args = [d_ptr, s_ptr, ctx.bv_const(64, buf_len)]
         elif kind == 'fill':
             args = [d_ptr, ctx.bv_var(32, 'c'), ctx.bv_const(64, buf_len)]
@@ -2342,7 +2347,7 @@ def _prove_translation_validation(solver, unopt_fns, unopt_modules, opt_modules,
             obligations.append(ctx.land(ctx.land(guard, gb), ctx.ne(xb, xa)))
         for _, ag, _, _ in ctx.align_checks:
             obligations.append(ag)
-        name = 'opt:%s' % fname
+        name = 'opt:%s.stop_vec' % unit if kind == 'stop_vec' else 'opt:%s' % fname
         _assert_unsat(solver, ctx, obligations, name, dump_dir)
         proved.append(name)
 

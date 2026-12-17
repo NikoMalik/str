@@ -89,7 +89,7 @@ str_mempcpy:
     mov qword ptr [rdi + rdx - 8], rcx
     jmp .Lstr_mempcpy_0
 .Lstr_mempcpy_4:
-    jmp mempcpy_large
+    jmp qword ptr [rip + .Lslot_mempcpy]
 .Lstr_mempcpy_5:
     cmp rdx, 2
     jb .Lstr_mempcpy_6

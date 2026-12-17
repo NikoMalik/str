@@ -72,6 +72,8 @@ str_memcpy:
 .balign 4096, 0xcc
 .type base.memcpy_sse2, @function
 base.memcpy_sse2:
+    cmp rdx, 64
+    ja .Lbase.memcpy_sse2_3
     cmp rdx, 32
     ja .Lbase.memcpy_sse2_0
     cmp rdx, 8
@@ -209,6 +211,8 @@ base.memcpy_sse2:
 .balign 4096, 0xcc
 .type sse42.memcpy_sse2, @function
 sse42.memcpy_sse2:
+    cmp rdx, 64
+    ja .Lsse42.memcpy_sse2_3
     cmp rdx, 32
     ja .Lsse42.memcpy_sse2_0
     cmp rdx, 8
@@ -346,6 +350,8 @@ sse42.memcpy_sse2:
 .balign 4096, 0xcc
 .type avx2.memcpy_avx2, @function
 avx2.memcpy_avx2:
+    cmp rdx, 64
+    ja .Lavx2.memcpy_avx2_3
     cmp rdx, 32
     ja .Lavx2.memcpy_avx2_0
     cmp rdx, 8
@@ -388,6 +394,8 @@ avx2.memcpy_avx2:
     mov rax, rdi
     ret
 .Lavx2.memcpy_avx2_3:
+    mov rax, rdi
+.Lavx2.memcpy_avx2_13:
     cmp rdx, 128
     ja .Lavx2.memcpy_avx2_5
     vmovdqu ymm3, ymmword ptr [rsi]
@@ -398,7 +406,6 @@ avx2.memcpy_avx2:
     vmovdqu ymmword ptr [rdi + 32], ymm2
     vmovdqu ymmword ptr [rdi + rdx - 64], ymm1
     vmovdqu ymmword ptr [rdi + rdx - 32], ymm0
-    mov rax, rdi
     vzeroupper
     ret
 .Lavx2.memcpy_avx2_4:
@@ -429,7 +436,6 @@ avx2.memcpy_avx2:
     vmovdqu ymmword ptr [rdi + rdx - 96], ymm2
     vmovdqu ymmword ptr [rdi + rdx - 64], ymm1
     vmovdqu ymmword ptr [rdi + rdx - 32], ymm0
-    mov rax, rdi
     vzeroupper
     ret
 .Lavx2.memcpy_avx2_6:
@@ -474,13 +480,15 @@ avx2.memcpy_avx2:
     vmovdqu ymmword ptr [rdi + rdx - 96], ymm2
     vmovdqu ymmword ptr [rdi + rdx - 64], ymm1
     vmovdqu ymmword ptr [rdi + rdx - 32], ymm0
-    mov rax, rdi
     vzeroupper
     ret
 .Lavx2.memcpy_avx2_8:
     mov rax, rdi
     ret
 .Lavx2.memcpy_avx2_9:
+    cmp rax, rdi
+    jne .Lmempcpy_big_avx2
+.Lavx2.memcpy_avx2_12:
     cmp rdx, qword ptr [rip + .Lslot_copy_no_cut_0]
     ja .Lavx2.memcpy_avx2_10
     jmp qword ptr [rip + .Lslot_copy_no_0]
@@ -490,12 +498,23 @@ avx2.memcpy_avx2:
     jmp qword ptr [rip + .Lslot_copy_no_1]
 .Lavx2.memcpy_avx2_11:
     jmp qword ptr [rip + .Lslot_copy_no_2]
+    .p2align 4
+.Lmempcpy_avx2:
+    lea rax, [rdi + rdx]
+    jmp .Lavx2.memcpy_avx2_13
+.Lmempcpy_big_avx2:
+    push rax
+    call .Lavx2.memcpy_avx2_12
+    pop rax
+    ret
 .size avx2.memcpy_avx2, . - avx2.memcpy_avx2
 
 .subsection 48
 .balign 4096, 0xcc
 .type avx2_jcc.memcpy_avx2_jcc, @function
 avx2_jcc.memcpy_avx2_jcc:
+    cmp rdx, 64
+    ja .Lavx2_jcc.memcpy_avx2_jcc_3
     cmp rdx, 32
     ja .Lavx2_jcc.memcpy_avx2_jcc_0
     cmp rdx, 8
@@ -539,6 +558,8 @@ avx2_jcc.memcpy_avx2_jcc:
     mov rax, rdi
     ret
 .Lavx2_jcc.memcpy_avx2_jcc_3:
+    mov rax, rdi
+.Lavx2_jcc.memcpy_avx2_jcc_13:
     cmp rdx, 128
     ja .Lavx2_jcc.memcpy_avx2_jcc_5
     vmovdqu ymm3, ymmword ptr [rsi]
@@ -549,7 +570,6 @@ avx2_jcc.memcpy_avx2_jcc:
     vmovdqu ymmword ptr [rdi + 32], ymm2
     vmovdqu ymmword ptr [rdi + rdx - 64], ymm1
     vmovdqu ymmword ptr [rdi + rdx - 32], ymm0
-    mov rax, rdi
     vzeroupper
     ret
 .Lavx2_jcc.memcpy_avx2_jcc_4:
@@ -581,7 +601,6 @@ avx2_jcc.memcpy_avx2_jcc:
     vmovdqu ymmword ptr [rdi + rdx - 96], ymm2
     vmovdqu ymmword ptr [rdi + rdx - 64], ymm1
     vmovdqu ymmword ptr [rdi + rdx - 32], ymm0
-    mov rax, rdi
     vzeroupper
     ret
 .Lavx2_jcc.memcpy_avx2_jcc_6:
@@ -627,13 +646,16 @@ avx2_jcc.memcpy_avx2_jcc:
     vmovdqu ymmword ptr [rdi + rdx - 96], ymm2
     vmovdqu ymmword ptr [rdi + rdx - 64], ymm1
     vmovdqu ymmword ptr [rdi + rdx - 32], ymm0
-    mov rax, rdi
     vzeroupper
     ret
 .Lavx2_jcc.memcpy_avx2_jcc_8:
     mov rax, rdi
     ret
 .Lavx2_jcc.memcpy_avx2_jcc_9:
+    cmp rax, rdi
+    jne .Lmempcpy_big_avx2_jcc
+    .p2align 5
+.Lavx2_jcc.memcpy_avx2_jcc_12:
     cmp rdx, qword ptr [rip + .Lslot_copy_no_cut_0]
     ja .Lavx2_jcc.memcpy_avx2_jcc_10
     .balign 32
@@ -644,12 +666,23 @@ avx2_jcc.memcpy_avx2_jcc:
     jmp qword ptr [rip + .Lslot_copy_no_1]
 .Lavx2_jcc.memcpy_avx2_jcc_11:
     jmp qword ptr [rip + .Lslot_copy_no_2]
+    .p2align 4
+.Lmempcpy_avx2_jcc:
+    lea rax, [rdi + rdx]
+    jmp .Lavx2_jcc.memcpy_avx2_jcc_13
+.Lmempcpy_big_avx2_jcc:
+    push rax
+    call .Lavx2_jcc.memcpy_avx2_jcc_12
+    pop rax
+    ret
 .size avx2_jcc.memcpy_avx2_jcc, . - avx2_jcc.memcpy_avx2_jcc
 
 .subsection 60
 .balign 4096, 0xcc
 .type evex.memcpy_evex, @function
 evex.memcpy_evex:
+    cmp rdx, 64
+    ja .Levex.memcpy_evex_3
     cmp rdx, 32
     ja .Levex.memcpy_evex_0
     cmp rdx, 8
@@ -688,6 +721,8 @@ evex.memcpy_evex:
     mov rax, rdi
     ret
 .Levex.memcpy_evex_3:
+    mov rax, rdi
+.Levex.memcpy_evex_13:
     cmp rdx, 128
     ja .Levex.memcpy_evex_5
     vmovdqu64 ymm19, ymmword ptr [rsi]
@@ -698,7 +733,6 @@ evex.memcpy_evex:
     vmovdqu64 ymmword ptr [rdi + 32], ymm18
     vmovdqu64 ymmword ptr [rdi + rdx - 64], ymm17
     vmovdqu64 ymmword ptr [rdi + rdx - 32], ymm16
-    mov rax, rdi
     ret
 .Levex.memcpy_evex_4:
     cmp rdx, 2
@@ -728,7 +762,6 @@ evex.memcpy_evex:
     vmovdqu64 ymmword ptr [rdi + rdx - 96], ymm18
     vmovdqu64 ymmword ptr [rdi + rdx - 64], ymm17
     vmovdqu64 ymmword ptr [rdi + rdx - 32], ymm16
-    mov rax, rdi
     ret
 .Levex.memcpy_evex_6:
     test rdx, rdx
@@ -772,12 +805,14 @@ evex.memcpy_evex:
     vmovdqu64 ymmword ptr [rdi + rdx - 96], ymm18
     vmovdqu64 ymmword ptr [rdi + rdx - 64], ymm17
     vmovdqu64 ymmword ptr [rdi + rdx - 32], ymm16
-    mov rax, rdi
     ret
 .Levex.memcpy_evex_8:
     mov rax, rdi
     ret
 .Levex.memcpy_evex_9:
+    cmp rax, rdi
+    jne .Lmempcpy_big_evex
+.Levex.memcpy_evex_12:
     cmp rdx, qword ptr [rip + .Lslot_copy_no_cut_0]
     ja .Levex.memcpy_evex_10
     jmp qword ptr [rip + .Lslot_copy_no_0]
@@ -787,12 +822,23 @@ evex.memcpy_evex:
     jmp qword ptr [rip + .Lslot_copy_no_1]
 .Levex.memcpy_evex_11:
     jmp qword ptr [rip + .Lslot_copy_no_2]
+    .p2align 4
+.Lmempcpy_evex:
+    lea rax, [rdi + rdx]
+    jmp .Levex.memcpy_evex_13
+.Lmempcpy_big_evex:
+    push rax
+    call .Levex.memcpy_evex_12
+    pop rax
+    ret
 .size evex.memcpy_evex, . - evex.memcpy_evex
 
 .subsection 72
 .balign 4096, 0xcc
 .type evex_jcc.memcpy_evex_jcc, @function
 evex_jcc.memcpy_evex_jcc:
+    cmp rdx, 64
+    ja .Levex_jcc.memcpy_evex_jcc_3
     cmp rdx, 32
     ja .Levex_jcc.memcpy_evex_jcc_0
     cmp rdx, 8
@@ -814,6 +860,7 @@ evex_jcc.memcpy_evex_jcc:
     vmovdqu64 ymmword ptr [rdi + rdx - 32], ymm16
     mov rax, rdi
     ret
+    .p2align 4
 .Levex_jcc.memcpy_evex_jcc_1:
     cmp rdx, 4
     jb .Levex_jcc.memcpy_evex_jcc_4
@@ -831,6 +878,8 @@ evex_jcc.memcpy_evex_jcc:
     mov rax, rdi
     ret
 .Levex_jcc.memcpy_evex_jcc_3:
+    mov rax, rdi
+.Levex_jcc.memcpy_evex_jcc_13:
     .balign 32
     cmp rdx, 128
     ja .Levex_jcc.memcpy_evex_jcc_5
@@ -842,7 +891,6 @@ evex_jcc.memcpy_evex_jcc:
     vmovdqu64 ymmword ptr [rdi + 32], ymm18
     vmovdqu64 ymmword ptr [rdi + rdx - 64], ymm17
     vmovdqu64 ymmword ptr [rdi + rdx - 32], ymm16
-    mov rax, rdi
     ret
 .Levex_jcc.memcpy_evex_jcc_4:
     cmp rdx, 2
@@ -872,7 +920,6 @@ evex_jcc.memcpy_evex_jcc:
     vmovdqu64 ymmword ptr [rdi + rdx - 96], ymm18
     vmovdqu64 ymmword ptr [rdi + rdx - 64], ymm17
     vmovdqu64 ymmword ptr [rdi + rdx - 32], ymm16
-    mov rax, rdi
     ret
 .Levex_jcc.memcpy_evex_jcc_6:
     test rdx, rdx
@@ -917,12 +964,16 @@ evex_jcc.memcpy_evex_jcc:
     vmovdqu64 ymmword ptr [rdi + rdx - 96], ymm18
     vmovdqu64 ymmword ptr [rdi + rdx - 64], ymm17
     vmovdqu64 ymmword ptr [rdi + rdx - 32], ymm16
-    mov rax, rdi
     ret
+    .p2align 4
 .Levex_jcc.memcpy_evex_jcc_8:
     mov rax, rdi
     ret
 .Levex_jcc.memcpy_evex_jcc_9:
+    cmp rax, rdi
+    jne .Lmempcpy_big_evex_jcc
+    .p2align 5
+.Levex_jcc.memcpy_evex_jcc_12:
     cmp rdx, qword ptr [rip + .Lslot_copy_no_cut_0]
     ja .Levex_jcc.memcpy_evex_jcc_10
     jmp qword ptr [rip + .Lslot_copy_no_0]
@@ -933,12 +984,23 @@ evex_jcc.memcpy_evex_jcc:
     jmp qword ptr [rip + .Lslot_copy_no_1]
 .Levex_jcc.memcpy_evex_jcc_11:
     jmp qword ptr [rip + .Lslot_copy_no_2]
+    .p2align 4
+.Lmempcpy_evex_jcc:
+    lea rax, [rdi + rdx]
+    jmp .Levex_jcc.memcpy_evex_jcc_13
+.Lmempcpy_big_evex_jcc:
+    push rax
+    call .Levex_jcc.memcpy_evex_jcc_12
+    pop rax
+    ret
 .size evex_jcc.memcpy_evex_jcc, . - evex_jcc.memcpy_evex_jcc
 
 .subsection 84
 .balign 4096, 0xcc
 .type evex512.memcpy_evex512, @function
 evex512.memcpy_evex512:
+    cmp rdx, 64
+    ja .Levex512.memcpy_evex512_3
     cmp rdx, 32
     ja .Levex512.memcpy_evex512_0
     cmp rdx, 8
@@ -977,13 +1039,14 @@ evex512.memcpy_evex512:
     mov rax, rdi
     ret
 .Levex512.memcpy_evex512_3:
+    mov rax, rdi
+.Levex512.memcpy_evex512_13:
     cmp rdx, 128
     ja .Levex512.memcpy_evex512_5
     vmovdqu64 zmm17, zmmword ptr [rsi]
     vmovdqu64 zmm16, zmmword ptr [rsi + rdx - 64]
     vmovdqu64 zmmword ptr [rdi], zmm17
     vmovdqu64 zmmword ptr [rdi + rdx - 64], zmm16
-    mov rax, rdi
     ret
 .Levex512.memcpy_evex512_4:
     cmp rdx, 2
@@ -1005,7 +1068,6 @@ evex512.memcpy_evex512:
     vmovdqu64 zmmword ptr [rdi + 64], zmm18
     vmovdqu64 zmmword ptr [rdi + rdx - 128], zmm17
     vmovdqu64 zmmword ptr [rdi + rdx - 64], zmm16
-    mov rax, rdi
     ret
 .Levex512.memcpy_evex512_6:
     test rdx, rdx
@@ -1033,12 +1095,14 @@ evex512.memcpy_evex512:
     vmovdqu64 zmmword ptr [rdi + rdx - 192], zmm18
     vmovdqu64 zmmword ptr [rdi + rdx - 128], zmm17
     vmovdqu64 zmmword ptr [rdi + rdx - 64], zmm16
-    mov rax, rdi
     ret
 .Levex512.memcpy_evex512_8:
     mov rax, rdi
     ret
 .Levex512.memcpy_evex512_9:
+    cmp rax, rdi
+    jne .Lmempcpy_big_evex512
+.Levex512.memcpy_evex512_12:
     cmp rdx, qword ptr [rip + .Lslot_copy_no_cut_0]
     ja .Levex512.memcpy_evex512_10
     jmp qword ptr [rip + .Lslot_copy_no_0]
@@ -1048,4 +1112,25 @@ evex512.memcpy_evex512:
     jmp qword ptr [rip + .Lslot_copy_no_1]
 .Levex512.memcpy_evex512_11:
     jmp qword ptr [rip + .Lslot_copy_no_2]
+    .p2align 4
+.Lmempcpy_evex512:
+    lea rax, [rdi + rdx]
+    jmp .Levex512.memcpy_evex512_13
+.Lmempcpy_big_evex512:
+    push rax
+    call .Levex512.memcpy_evex512_12
+    pop rax
+    ret
 .size evex512.memcpy_evex512, . - evex512.memcpy_evex512
+
+.pushsection .data.str_mempcpy, "aw", @progbits
+.balign 8
+.Lslot_mempcpy:
+    .quad mempcpy_large
+.popsection
+.pushsection .data.rel.ro.str_mempcpy, "aw", @progbits
+.balign 8
+.Lmempcpy_entries:
+    .quad mempcpy_large, mempcpy_large, .Lmempcpy_avx2, .Lmempcpy_avx2_jcc
+    .quad .Lmempcpy_evex, .Lmempcpy_evex_jcc, .Lmempcpy_evex512
+.popsection

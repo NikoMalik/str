@@ -73,6 +73,8 @@ str_memmove:
 .balign 64, 0xcc
 .type base.memmove_sse2, @function
 base.memmove_sse2:
+    cmp rdx, 64
+    ja .Lbase.memmove_sse2_3
     cmp rdx, 32
     ja .Lbase.memmove_sse2_0
     cmp rdx, 8
@@ -278,6 +280,8 @@ base.memmove_sse2:
 .balign 64, 0xcc
 .type sse42.memmove_sse2, @function
 sse42.memmove_sse2:
+    cmp rdx, 64
+    ja .Lsse42.memmove_sse2_3
     cmp rdx, 32
     ja .Lsse42.memmove_sse2_0
     cmp rdx, 8
@@ -483,6 +487,8 @@ sse42.memmove_sse2:
 .balign 64, 0xcc
 .type avx2.memmove_avx2, @function
 avx2.memmove_avx2:
+    cmp rdx, 64
+    ja .Lavx2.memmove_avx2_3
     cmp rdx, 32
     ja .Lavx2.memmove_avx2_0
     cmp rdx, 8
@@ -661,6 +667,8 @@ avx2.memmove_avx2:
 .balign 64, 0xcc
 .type avx2_jcc.memmove_avx2_jcc, @function
 avx2_jcc.memmove_avx2_jcc:
+    cmp rdx, 64
+    ja .Lavx2_jcc.memmove_avx2_jcc_3
     cmp rdx, 32
     ja .Lavx2_jcc.memmove_avx2_jcc_0
     cmp rdx, 8
@@ -847,6 +855,8 @@ avx2_jcc.memmove_avx2_jcc:
 .balign 64, 0xcc
 .type evex.memmove_evex, @function
 evex.memmove_evex:
+    cmp rdx, 64
+    ja .Levex.memmove_evex_3
     cmp rdx, 32
     ja .Levex.memmove_evex_0
     cmp rdx, 8
@@ -1018,6 +1028,8 @@ evex.memmove_evex:
 .balign 64, 0xcc
 .type evex_jcc.memmove_evex_jcc, @function
 evex_jcc.memmove_evex_jcc:
+    cmp rdx, 64
+    ja .Levex_jcc.memmove_evex_jcc_3
     cmp rdx, 32
     ja .Levex_jcc.memmove_evex_jcc_0
     cmp rdx, 8
@@ -1039,6 +1051,7 @@ evex_jcc.memmove_evex_jcc:
     vmovdqu64 ymmword ptr [rdi + rdx - 32], ymm16
     mov rax, rdi
     ret
+    .p2align 4
 .Levex_jcc.memmove_evex_jcc_1:
     cmp rdx, 4
     jb .Levex_jcc.memmove_evex_jcc_4
@@ -1194,6 +1207,8 @@ evex_jcc.memmove_evex_jcc:
 .balign 64, 0xcc
 .type evex512.memmove_evex512, @function
 evex512.memmove_evex512:
+    cmp rdx, 64
+    ja .Levex512.memmove_evex512_3
     cmp rdx, 32
     ja .Levex512.memmove_evex512_0
     cmp rdx, 8

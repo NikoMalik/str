@@ -315,6 +315,9 @@ str_dispatch:
     je .Lstr_dispatch_40
 .Lstr_dispatch_16:
     imul r10, rax, 200
+    lea r11, [rip + .Lmempcpy_entries]
+    mov r11, qword ptr [r11 + rax*8]
+    mov qword ptr [rip + .Lslot_mempcpy], r11
     lea rax, [rip + str_bundles]
     mov rax, qword ptr [r10 + rax]
     mov qword ptr [rip + chosen_cfg], rax

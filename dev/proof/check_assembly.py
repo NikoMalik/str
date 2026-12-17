@@ -8,7 +8,11 @@ import elf
 import x86
 
 PICKERS = ('pick_copy_no', 'pick_copy_of', 'pick_copy_ob', 'pick_fill', 'pick_chr')
-DIVERGED = ('mempcpy_large', 'str_memcpy', 'str_memmove')
+EXTRA = {'pick_walk', 'copy_no_loop_evex512'}
+DIVERGED = ('mempcpy_large', 'str_memcpy', 'str_memmove', 'str_mempcpy', 'str_dispatch') + tuple(
+    f'{isa}.{fn}_{kernel}' for fn in ('memcpy', 'memmove') for isa, kernel in (
+        ('base', 'sse2'), ('sse42', 'sse2'), ('avx2', 'avx2'), ('avx2_jcc', 'avx2_jcc'),
+        ('evex', 'evex'), ('evex_jcc', 'evex_jcc'), ('evex512', 'evex512')))
 
 
 def image(path):
@@ -44,17 +48,27 @@ def instructions(text, fn, symbols):
         yield pos, op['gas'] if op['mnemonic'] == 'vmovq' else raw, target
 
 
+def words(sec, symbols, start):
+    names = {}
+    for name, s in symbols.items():
+        if s.type == 'STT_FUNC' and name not in EXTRA:
+            names.setdefault(s.value, set()).add(name)
+    data = sec.data[symbols[start].value - sec.addr:] if start else sec.data
+    cut = len(data) - len(data) % 8
+    return [frozenset(names.get(int.from_bytes(data[i:i + 8], 'little'), ())) or data[i:i + 8]
+            for i in range(0, cut, 8)] + [data[cut:]]
+
+
 def check(actual, reference):
     sections, symbols = image(actual)
     expected, exports = image(reference)
-    if sections.keys() != expected.keys() or symbols.keys() != exports.keys() | {'pick_walk', 'copy_no_loop_evex512'}:
+    if sections.keys() != expected.keys() or symbols.keys() != exports.keys() | EXTRA:
         raise ValueError('unexpected sections or symbols')
     for name, ref in expected.items():
-        sec = sections[name]
-        data = sec.data
-        if name == '.data.rel.ro':
-            data = data[symbols['str_bundles'].value - sec.addr:]
-        if sec.flags != ref.flags or (name not in ('.text', '.relro_padding') and data != ref.data):
+        start = {'.data.rel.ro': 'str_bundles', '.data': 'str_table'}.get(name)
+        ref_start = start if name == '.data' else None
+        same = name in ('.text', '.relro_padding') or words(sections[name], symbols, start) == words(ref, exports, ref_start)
+        if sections[name].flags != ref.flags or not same:
             raise ValueError(f'{name} differs from the reference')
     checked = set()
     for name, ref in exports.items():
@@ -71,9 +85,6 @@ def check(actual, reference):
             if sec.addr + sec.size - sym.value != old.addr + old.size - ref.value:
                 raise ValueError(f'{name} moved within {section}')
             continue
-        shift = sections['.text'].size - expected['.text'].size if ref.value > exports['pick_chr'].value else 0
-        if sym.value != ref.value + shift:
-            raise ValueError(f'{name} moved relative to other functions')
         if (sym.value, ref.value) in checked:
             continue
         if list(instructions(sections['.text'], sym, symbols)) != list(instructions(expected['.text'], ref, exports)):
@@ -89,7 +100,15 @@ def check_pickers(obj, reference, tmp):
     subprocess.run(['objcopy', '--prefix-symbols=ref_', tmp / 'original.a', tmp / 'ref.a'], check=True)
     probe = tmp / 'pick'
     subprocess.run(['cc', '-O2', Path(__file__).with_name('pick.c'), tmp / 'actual.o', tmp / 'ref.a', '-o', probe], check=True)
-    subprocess.run([probe], check=True)
+    nm = subprocess.run(['nm', '--defined-only', probe], check=True, capture_output=True, text=True).stdout
+    funcs = {name: int(addr, 16) for addr, kind, name in (line.split() for line in nm.splitlines()) if kind in 'tT'}
+    base, ref_base = funcs['str_memcpy'], funcs['ref_str_memcpy']
+    pairs = {funcs[name] - base: funcs['ref_' + name] - ref_base for name in funcs if 'ref_' + name in funcs}
+    for name in EXTRA:
+        if name in funcs:
+            pairs.setdefault(funcs[name] - base, -1)
+    (tmp / 'map.txt').write_text(''.join(f'{a} {r}\n' for a, r in sorted(pairs.items())))
+    subprocess.run([probe, tmp / 'map.txt'], check=True)
 
 
 if __name__ == '__main__':

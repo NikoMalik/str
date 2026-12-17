@@ -22,10 +22,18 @@ static const struct {
 
 static unsigned long checks;
 
+#define XLAT_BIAS (1l << 20)
+static intptr_t xlat[2 * XLAT_BIAS];
+
+static uintptr_t to_ref(uintptr_t off) {
+    intptr_t i = (intptr_t)off + XLAT_BIAS;
+    return i >= 0 && i < 2 * XLAT_BIAS ? (uintptr_t)xlat[i] : off;
+}
+
 static int check(const struct str_facts *f) {
     for (unsigned k = 0; k < 64; k++) {
         for (size_t i = 0; i < sizeof families / sizeof families[0]; i++) {
-            uintptr_t got = families[i].actual(f, k) - (uintptr_t)str_memcpy;
+            uintptr_t got = to_ref(families[i].actual(f, k) - (uintptr_t)str_memcpy);
             uintptr_t want = families[i].reference(f, k) - (uintptr_t)ref_str_memcpy;
 
             if (got != want) {
@@ -48,7 +56,7 @@ static int check_table(void) {
         __builtin_memcpy(&want, (const u8 *)&ref_str_table + off, sizeof want);
 
         if (off < offsetof(struct str_table, copy_no_cut)) {
-            got -= (uintptr_t)str_memcpy;
+            got = to_ref(got - (uintptr_t)str_memcpy);
             want -= (uintptr_t)ref_str_memcpy;
         }
 
@@ -61,7 +69,32 @@ static int check_table(void) {
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc != 2) {
+        return 2;
+    }
+
+    for (long i = 0; i < 2 * XLAT_BIAS; i++) {
+        xlat[i] = -1;
+    }
+
+    FILE *map = fopen(argv[1], "r");
+    long a, r;
+
+    if (!map) {
+        return 2;
+    }
+
+    while (fscanf(map, "%ld %ld", &a, &r) == 2) {
+        if (a + XLAT_BIAS < 0 || a + XLAT_BIAS >= 2 * XLAT_BIAS) {
+            return 2;
+        }
+
+        xlat[a + XLAT_BIAS] = r;
+    }
+
+    fclose(map);
+
     if (check_table()) {
         return 1;
     }

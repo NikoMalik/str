@@ -228,15 +228,6 @@ pub fn memcmp_17_32(a: *const u8, b: *const u8, n: usize) -> i32 {
 }
 
 @inline
-pub fn memcmp_33_64(a: *const u8, b: *const u8, n: usize) -> i32 {
-    let m = u64(ne_mask16(v16.load(a), v16.load(b))) |
-            (u64(ne_mask16(v16.load(a + 16), v16.load(b + 16))) << 16) |
-            (u64(ne_mask16(v16.load(a + n - 32), v16.load(b + n - 32))) << (n - 32)) |
-            (u64(ne_mask16(v16.load(a + n - 16), v16.load(b + n - 16))) << (n - 16))
-    return memcmp_answer(a, b, m, n)
-}
-
-@inline
 pub fn strcmp_block16(pa: **const u8, pb: **const u8, result: *i32) -> bool {
     let a = *pa
     let b = *pb

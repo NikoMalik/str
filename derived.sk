@@ -1,16 +1,20 @@
 pub fn str_bcmp(a: *const void, b: *const void, n: usize) -> i32 {
+    @tail
     return str_memcmp(a, b, n)
 }
 
 pub fn str_bcopy(s: *const void, d: *void, n: usize) {
+    @tail
     str_memmove(d, s, n)
 }
 
 pub fn str_bzero(d: *void, n: usize) {
+    @tail
     str_memset(d, 0, n)
 }
 
 pub fn str_explicit_bzero(d: *void, n: usize) {
+    @tail
     str_memset(d, 0, n)
 }
 
@@ -30,6 +34,7 @@ pub fn str_mempcpy(d: *void, s: *const void, n: usize) -> *void {
         return (*u8)(d) + n
     }
 
+    @tail
     return mempcpy_large(d, s, n)
 }
 
@@ -280,6 +285,7 @@ pub fn str_memmem(hay: *const void, hl: usize, needle: *const void, nl: usize) -
     }
 
     if nl == 1 {
+        @tail
         return str_memchr(h, i32(n[0]), hl)
     }
 
@@ -335,6 +341,7 @@ pub fn str_memmem(hay: *const void, hl: usize, needle: *const void, nl: usize) -
             }
 
             if work > usize(h + 16 - start) + BUDGET {
+                @tail
                 return two_way(h + 16, last + off + 1, n, off + 1, false)
             }
         }
@@ -369,6 +376,7 @@ fn strstr_chr(h: *const u8, c: u8) -> *const u8 {
 
 @noinline
 fn strstr_two_way(h: *const u8, n: *const u8) -> *const u8 {
+    @tail
     return two_way(h, h, n, str_strlen(n), true)
 }
 
@@ -396,6 +404,7 @@ pub fn str_strstr(hay: *const u8, needle: *const u8) -> *u8 {
             h += 16
         }
 
+        @tail
         return strstr_chr(h, n0)
     }
 
@@ -458,6 +467,7 @@ pub fn str_strstr(hay: *const u8, needle: *const u8) -> *u8 {
             h += 32
 
             if work > usize(h - start) + BUDGET {
+                @tail
                 return strstr_two_way(h, n)
             }
         }
@@ -503,6 +513,7 @@ pub fn str_strstr(hay: *const u8, needle: *const u8) -> *u8 {
                 }
 
                 if work > usize(h + 16 - start) + BUDGET {
+                    @tail
                     return strstr_two_way(h + 16, n)
                 }
             }
@@ -543,6 +554,7 @@ pub fn str_strstr(hay: *const u8, needle: *const u8) -> *u8 {
                 work += CANDIDATE
 
                 if work > usize(h + 1 - start) + BUDGET {
+                    @tail
                     return strstr_two_way(h + 1, n)
                 }
             }

@@ -1638,6 +1638,18 @@ class ISel:
         term = op.block.term
         body = op.block.ops
         tail = (body[-1] is op and term.kind == 'ret' and (not term.args or term.args[0] is op.result) and not self.stack_escapes)
+        if op.attrs.get('must_tail') and not tail:
+            reasons = []
+            if body[-1] is not op:
+                reasons.append('instructions follow call in block')
+            if term.kind != 'ret':
+                reasons.append('block ends with %s instead of ret' % term.kind)
+            elif term.args and term.args[0] is not op.result:
+                reasons.append('return value differs from call result')
+            if self.stack_escapes:
+                reasons.append('function has escaping stack slot')
+            raise ValueError('%s: @tail call in %s could not be lowered to tail jump (%s)' % (
+                op.attrs['must_tail'], self.fn.name, '; '.join(reasons) or 'unknown'))
         if callee.op.kind == 'sym':
             target = Sym(callee.op.attrs['name'])
         elif callee.op.kind == 'load' and callee.op in self.skip and callee not in self.vregs:

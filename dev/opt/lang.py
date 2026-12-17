@@ -539,6 +539,8 @@ class SKParser:
                     mode.error('@iv expects separate or merged')
                 self.expect(')')
                 attrs['separate_ivs'] = (mode.text == 'separate')
+            elif name.text == 'tail':
+                attrs['must_tail'] = name
             elif name.text == 'spec':
                 spec_slot = True
                 if self.take('('):
@@ -1093,6 +1095,13 @@ class SKParser:
         if pragmas:
             inner = self.stmt()
             return [*pragmas, *(inner if isinstance(inner, list) else [inner])]
+        must_tail = attrs.pop('must_tail', None)
+        if must_tail is not None and (
+            t.text in ('if', 'while', 'loop', 'do', 'for', 'let', 'var', 'break', 'continue', 'goto', 'likely', 'unlikely')
+            or (t.text in ('assume', 'pin') and self.tokens[self.i + 1].text == '(')
+            or (t.kind == 'ident' and self.tokens[self.i + 1].text == ':')
+        ):
+            must_tail.error('@tail only applies to return or call statement')
         hint = None
         if t.text in ('likely', 'unlikely') and self.tokens[self.i + 1].text == 'if':
             hint = t.text
@@ -1135,12 +1144,20 @@ class SKParser:
                     val = Expr('var', pdecl.type, t, value=pdecl)
             else:
                 val = self.expr()
+            if must_tail is not None:
+                inner = val
+                while inner is not None and inner.kind == 'cast':
+                    inner = inner.args[0]
+                if inner is None or inner.kind != 'call' or inner.value is not None:
+                    must_tail.error('@tail requires a function call')
+                if inner.type.plain.kind == 'tuple':
+                    must_tail.error('@tail cannot be used with tuple return')
             if val is not None:
                 val = cast(val, result)
             elif result.kind != 'void':
                 t.error('return needs a value')
             self.take(';')
-            return Stmt('return', t, (val,))
+            return Stmt('return', t, (val,), value=must_tail)
         if t.text == 'assume' and self.tokens[self.i + 1].text == '(':
             self.i += 1
             args = self.arg_list()
@@ -1188,8 +1205,15 @@ class SKParser:
                 return stmts if len(stmts) > 1 else stmts[0]
             self.i = save
         e = self.expr()
+        if must_tail is not None:
+            if self.func is None or self.func.type.base.kind != 'void':
+                must_tail.error('@tail on bare call requires a void function (use @tail before return)')
+            if e.kind != 'call' or e.value is not None:
+                must_tail.error('@tail requires a function call')
+            if e.type.plain.kind == 'tuple':
+                must_tail.error('@tail cannot be used with tuple return')
         self.take(';')
-        return Stmt('expr', t, (e,))
+        return Stmt('expr', t, (e,), value=must_tail)
 
     def parse_for(self, t):
         self.scopes.append({})

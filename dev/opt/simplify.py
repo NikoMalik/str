@@ -730,7 +730,7 @@ class Simplifier:
         return None
 
     def call(self, op):
-        if op.result is None or not op.result.uses:
+        if op.attrs.get('must_tail') or op.result is None or not op.result.uses:
             return None
         if op.block is not None and op.block.ops and op.block.ops[-1] is op:
             t = op.block.term

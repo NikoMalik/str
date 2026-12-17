@@ -79,6 +79,7 @@ fn truffle_scan(from: *const u8, s: *const u8, low16: v16, high16: v16, members:
 @cold
 fn truffle_scan32(from: *const u8, s: *const u8, set1: v16, set2: v16, count: usize, members: bool) -> usize {
     let (low, high) = truffle_tables32(set1, set2, count, members)
+    @tail
     return truffle_scan(from, s, low, high, members)
 }
 
@@ -86,6 +87,7 @@ fn truffle_scan32(from: *const u8, s: *const u8, set1: v16, set2: v16, count: us
 @cold
 fn truffle_scan_long(from: *const u8, s: *const u8, set: *const u8, members: bool) -> usize {
     let (low, high) = truffle_tables(set, members)
+    @tail
     return truffle_scan(from, s, low, high, members)
 }
 
@@ -121,16 +123,20 @@ fn set_scan(s: *const u8, set: *const u8, members: bool) -> usize {
 
             if z & 2 {
                 if members {
+                    @tail
                     return str_table.strcspn_1(from, s, u8(w))
                 }
 
+                @tail
                 return str_table.strspn_1(from, s, u8(w))
             }
 
             if members {
+                @tail
                 return str_table.strcspn_2(from, s, u8(w), u8(w >> 8))
             }
 
+            @tail
             return str_table.strspn_2(from, s, u8(w), u8(w >> 8))
         }
 
@@ -159,6 +165,7 @@ fn set_scan(s: *const u8, set: *const u8, members: bool) -> usize {
             cnt = usize(ctz(z))
         }
 
+        @tail
         return truffle_scan32(from, s, set1, v16.zero(), cnt, members)
     }
 
@@ -203,15 +210,18 @@ fn set_scan(s: *const u8, set: *const u8, members: bool) -> usize {
             cnt = usize(ctz(z))
         }
 
+        @tail
         return truffle_scan32(from, s, set1, set2, 16 + cnt, members)
     }
 
+    @tail
     return truffle_scan_long(from, s, set, members)
 }
 
 @inline
 fn cspn_avx2(str: *const u8, reject: *const u8) -> usize {
     unlikely if !reject[0] {
+        @tail
         return str_strlen(str)
     }
 
@@ -377,46 +387,60 @@ pub fn memset_avx2(dst: *void, c: i32, n: usize) -> *void {
 
 @kernel(cmp, 7..63)
 pub fn cmp_loop_avx2(a: *const u8, b: *const u8, n: usize) -> i32 {
-    let i: usize = 64 - (usize(a) & 31)
-    var pa = a + i
-    var pb = b + i
-    let stop = a + (n - 128)
+    let ta = a + (n - 128)
+    let tb = b + (n - 128)
 
-    while pa < stop {
-        let e0 = v32.loada(pa).eq(v32.load(pb))
-        let e1 = v32.loada(pa + 32).eq(v32.load(pb + 32))
-        let e2 = v32.loada(pa + 64).eq(v32.load(pb + 64))
-        let e3 = v32.loada(pa + 96).eq(v32.load(pb + 96))
-        let m = ((e0 & e1) & (e2 & e3)).movemask() + 1
+    if n <= 256 {
+        var m = v32.load(a + 64).eq(v32.load(b + 64)).movemask() + 1
 
         if m {
-            var m0 = e0.movemask() + 1
-
-            if m0 {
-                return byte_diff(pa, pb, usize(ctz(m0)))
-            }
-
-            m0 = e1.movemask() + 1
-
-            if m0 {
-                return byte_diff(pa, pb, 32 + usize(ctz(m0)))
-            }
-
-            m0 = e2.movemask() + 1
-
-            if m0 {
-                return byte_diff(pa, pb, 64 + usize(ctz(m0)))
-            }
-
-            return byte_diff(pa, pb, 96 + usize(ctz(m)))
+            return byte_diff(a, b, 64 + usize(ctz(m)))
         }
 
-        pa += 128
-        pb += 128
+        m = v32.load(a + 96).eq(v32.load(b + 96)).movemask() + 1
+
+        if m {
+            return byte_diff(a, b, 96 + usize(ctz(m)))
+        }
+    } else {
+        let i: usize = 64 - (usize(a) & 31)
+        var pa = a + i
+        var pb = b + i
+
+        while pa < ta {
+            let e0 = v32.loada(pa).eq(v32.load(pb))
+            let e1 = v32.loada(pa + 32).eq(v32.load(pb + 32))
+            let e2 = v32.loada(pa + 64).eq(v32.load(pb + 64))
+            let e3 = v32.loada(pa + 96).eq(v32.load(pb + 96))
+            let m = ((e0 & e1) & (e2 & e3)).movemask() + 1
+
+            if m {
+                var m0 = e0.movemask() + 1
+
+                if m0 {
+                    return byte_diff(pa, pb, usize(ctz(m0)))
+                }
+
+                m0 = e1.movemask() + 1
+
+                if m0 {
+                    return byte_diff(pa, pb, 32 + usize(ctz(m0)))
+                }
+
+                m0 = e2.movemask() + 1
+
+                if m0 {
+                    return byte_diff(pa, pb, 64 + usize(ctz(m0)))
+                }
+
+                return byte_diff(pa, pb, 96 + usize(ctz(m)))
+            }
+
+            pa += 128
+            pb += 128
+        }
     }
 
-    let ta = stop
-    let tb = b + (n - 128)
     let e0 = v32.load(ta).eq(v32.load(tb))
     let e1 = v32.load(ta + 32).eq(v32.load(tb + 32))
     let e2 = v32.load(ta + 64).eq(v32.load(tb + 64))
@@ -607,6 +631,7 @@ pub fn strcmp_avx2(left: *const u8, right: *const u8) -> i32 {
         }
     }
 
+    @tail
     return str_table.strcmp_tail(a, b)
 }
 
@@ -785,6 +810,7 @@ fn strcpy_wide_body(d: *u8, s: *const u8) -> *u8 {
         store(d + (a - s), y)
     }
 
+    @tail
     return str_table.strcpy_long(d, s, a + 32)
 }
 
@@ -865,6 +891,7 @@ pub fn strcpy_avx2(dst: *u8, src: *const u8) -> *u8 {
         return dst
     }
 
+    @tail
     return strcpy_wide(dst, src)
 }
 
@@ -934,6 +961,7 @@ fn strcat_page(dst: *u8, src: *const u8) -> *u8 {
             a += 32
         }
 
+        @tail
         return strcat_long(dst, a, src)
     }
 
@@ -970,6 +998,7 @@ pub fn strcat_avx2(dst: *u8, src: *const u8) -> *u8 {
                 a += 32
             }
 
+            @tail
             return strcat_long(dst, a, s)
         }
 
@@ -996,8 +1025,10 @@ pub fn strcat_avx2(dst: *u8, src: *const u8) -> *u8 {
             sa += 32
         }
 
+        @tail
         return strcat_copy_long(dst, e, s, sa)
     }
 
+    @tail
     return strcat_page(dst, s)
 }

@@ -43,6 +43,7 @@ pub fn strlen_sse2(s: *const u8) -> usize {
         return n
     }
 
+    @tail
     return str_table.strlen_tail(next, s)
 }
 
@@ -150,8 +151,25 @@ pub fn copy_ob_loop_sse2(d: *u8, s: *const u8, n: usize) -> *void {
 @kernel(copy_no, 9..63)
 @returns(d)
 pub fn copy_no_rep(d: *u8, s: *const u8, n: usize) -> *void {
-    unlikely if ((usize(d) - usize(s) - 1) & 4095) < 63 && n <= 131072 {
-        return call_copy_ob(d, s, n)
+    if n >= 8192 {
+        let h0 = v16.load(s)
+        let h1 = v16.load(s + 16)
+        let h2 = v16.load(s + 32)
+        let h3 = v16.load(s + 48)
+        var skew: usize
+
+        unlikely if !((usize(d) - usize(s)) & 0xe00) {
+            skew = 64 - (usize(s) & 63)
+        } else {
+            skew = 64 - (usize(d) & 63)
+        }
+
+        rep_movsb(d + skew, s + skew, n - skew)
+        store(d, h0)
+        store(d + 16, h1)
+        store(d + 32, h2)
+        store(d + 48, h3)
+        return d
     }
 
     rep_movsb(d, s, n)
@@ -162,47 +180,12 @@ pub fn copy_no_rep(d: *u8, s: *const u8, n: usize) -> *void {
 @returns(d)
 pub fn copy_of_rep(d: *u8, s: *const u8, n: usize) -> *void {
     unlikely if usize(s - d) < 64 {
+        @tail
         return copy_of_loop_sse2(d, s, n)
     }
 
     rep_movsb(d, s, n)
     return d
-}
-
-@inline
-@returns(d)
-fn copy_rep_aligned(d: *u8, s: *const u8, n: usize) -> *void {
-    let h0 = v16.load(s)
-    let h1 = v16.load(s + 16)
-    let h2 = v16.load(s + 32)
-    let h3 = v16.load(s + 48)
-    let skew = 64 - (usize(d) & 63)
-    rep_movsb(d + skew, s + skew, n - skew)
-    store(d, h0)
-    store(d + 16, h1)
-    store(d + 32, h2)
-    store(d + 48, h3)
-    return d
-}
-
-@kernel(copy_no, 9..63)
-@returns(d)
-pub fn copy_no_rep_align(d: *u8, s: *const u8, n: usize) -> *void {
-    unlikely if ((usize(d) - usize(s) - 1) & 4095) < 63 && n <= 131072 {
-        return call_copy_ob(d, s, n)
-    }
-
-    return copy_rep_aligned(d, s, n)
-}
-
-@kernel(copy_of, 9..63)
-@returns(d)
-pub fn copy_of_rep_align(d: *u8, s: *const u8, n: usize) -> *void {
-    unlikely if usize(s - d) < 64 {
-        return copy_of_loop_sse2(d, s, n)
-    }
-
-    return copy_rep_aligned(d, s, n)
 }
 
 @kernel(copy_no, 9..63)
@@ -490,6 +473,7 @@ pub fn strcmp_sse2(left: *const u8, right: *const u8) -> i32 {
         return result
     }
 
+    @tail
     return str_table.strcmp_tail(a, b)
 }
 
@@ -508,6 +492,7 @@ pub fn strcpy_sse2(dst: *u8, src: *const u8) -> *u8 {
         return dst
     }
 
+    @tail
     return str_table.strcpy_long(dst, src, a + 16)
 }
 
@@ -669,6 +654,7 @@ pub fn strnlen_sse2(s: *const u8, n: usize) -> usize {
         return n
     }
 
+    @tail
     return str_table.strnlen_large(s, s, n)
 }
 
@@ -838,28 +824,35 @@ pub fn strspn_sse2(s: *const u8, set: *const u8) -> usize {
     }
 
     if !set[1] {
+        @tail
         return str_table.strspn_1(s, s, set[0])
     }
 
     if !set[2] {
+        @tail
         return str_table.strspn_2(s, s, set[0], set[1])
     }
 
+    @tail
     return strspn_table_sse2(s, set)
 }
 
 pub fn strcspn_sse2(s: *const u8, set: *const u8) -> usize {
     unlikely if !set[0] {
+        @tail
         return str_strlen(s)
     }
 
     if !set[1] {
+        @tail
         return str_table.strcspn_1(s, s, set[0])
     }
 
     if !set[2] {
+        @tail
         return str_table.strcspn_2(s, s, set[0], set[1])
     }
 
+    @tail
     return strcspn_table_sse2(s, set)
 }

@@ -1,10 +1,24 @@
 @kernel(cmp, 7..63)
 pub fn cmp_loop_evex(a: *const u8, b: *const u8, n: usize) -> i32 {
-    for var i = 64 - (usize(a) & 31); i + 128 < n; i += 128 {
-        let x = pack4.loada(a + i) ^ pack4.load(b + i)
+    if n <= 256 {
+        var m = v32.load(a + 64) != v32.load(b + 64)
 
-        if x.any_nonzero() {
-            return byte_diff(a, b, i + x.first_nonzero())
+        if m.any() {
+            return byte_diff(a, b, 64 + m.first())
+        }
+
+        m = v32.load(a + 96) != v32.load(b + 96)
+
+        if m.any() {
+            return byte_diff(a, b, 96 + m.first())
+        }
+    } else {
+        for var i = 64 - (usize(a) & 31); i + 128 < n; i += 128 {
+            let x = pack4.loada(a + i) ^ pack4.load(b + i)
+
+            if x.any_nonzero() {
+                return byte_diff(a, b, i + x.first_nonzero())
+            }
         }
     }
 

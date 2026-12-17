@@ -31,7 +31,7 @@ FUNCS = {
     'strcpy': entries('strcpy', evex='evex'),
     'strcat': entries('strcat', evex='evex', evex512='evex'),
     'strspn': entries('strspn', sse42='sse42', evex='avx2', evex512='avx2'),
-    'strcspn': entries('strcspn', sse42='sse42', avx2='avx2_flags', evex='avx2_flags', evex512='avx2_flags'),
+    'strcspn': entries('strcspn', sse42='sse42', evex='avx2', evex512='avx2'),
     'strlen_tail': kernels('strlen_tail'),
     'strnlen_large': kernels('strnlen_large'),
     'strcmp_tail': kernels('strcmp_tail'),

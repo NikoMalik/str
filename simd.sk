@@ -403,6 +403,7 @@ pub fn strlen(s: *const u8) -> usize {
         a += vec.BYTES
     }
 
+    @tail
     return str_table.strlen_tail(a, s)
 }
 
@@ -549,6 +550,7 @@ pub fn strnlen(s: *const u8, n: usize) -> usize {
             a += vec.BYTES
         }
 
+        @tail
         return str_table.strnlen_large(s, a - 32, n)
     }
 
@@ -703,6 +705,7 @@ pub fn strcmp(left: *const u8, right: *const u8) -> i32 {
                 b += 32
             }
 
+            @tail
             return str_table.strcmp_tail(a, b)
         }
 
@@ -847,6 +850,7 @@ fn simd_strcpy_long_tail(d: *u8, s: *const u8) -> *void {
         return d
     }
 
+    @tail
     return str_table.strcpy_long(d, s, a + 16)
 }
 
@@ -883,6 +887,7 @@ pub fn strcpy(dst: *u8, src: *const u8) -> *u8 {
             a += vec.BYTES
         }
 
+        @tail
         return str_table.strcpy_long(d, s, a)
     } else if vec.BYTES == 32 && left >= 16 {
         let v = v16.load(s)
@@ -894,6 +899,7 @@ pub fn strcpy(dst: *u8, src: *const u8) -> *u8 {
         }
     }
 
+    @tail
     return simd_strcpy_long_tail(d, s)
 }
 
@@ -923,6 +929,7 @@ pub fn strcat(dst: *u8, src: *const u8) -> *u8 {
         }
     }
 
+    @tail
     return simd_strcat_long(dst, src)
 }
 
@@ -997,8 +1004,12 @@ pub fn fill_loop(d: *u8, c: i32, n: usize) -> *void {
 pub fn fill_nt(d: *u8, c: i32, n: usize) -> *void {
     let p4 = pack4.splat(i8(c))
     let end = d + n - pack4.BYTES
-    var p: *u8 = align_down(d, vec.BYTES) + vec.BYTES
+    var p: *u8 = align_down(d, 64) + 64
     store(d, p4[0])
+
+    if vec.BYTES == 32 {
+        store(d + 32, p4[0])
+    }
 
     @unroll(1)
     while p < end {

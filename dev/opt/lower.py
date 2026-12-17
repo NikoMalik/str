@@ -845,14 +845,26 @@ class Lower:
             self.emit('assume', [self.cond_bit(s.args[0])])
         elif k == 'expr':
             self.expr(s.args[0])
+            if s.value is not None:
+                op = self.block.ops[-1] if self.block.ops else None
+                if op is None or op.kind != 'call':
+                    s.value.error('@tail statement did not lower directly to a call')
+                op.attrs['must_tail'] = '%s:%d' % (s.value.path, s.value.line)
         elif k == 'return':
             if self.tuple_ret and s.args[0] is not None:
+                if s.value is not None:
+                    s.value.error('@tail cannot be used with tuple return')
                 vals = self.multi_values(s.args[0])
                 for out_ptr, val, fty in zip(self.tuple_outs, vals[1:], self.decl.type.base.params[1:]):
                     self.store(out_ptr, val, fty)
                 self.block.set_term(self.fn.new('ret', [vals[0]]))
             else:
                 v = self.expr(s.args[0])
+                if s.value is not None:
+                    op = self.block.ops[-1] if self.block.ops else None
+                    if op is None or op.kind != 'call' or (v is not None and op.result is not v):
+                        s.value.error('@tail return did not lower directly to a tail call')
+                    op.attrs['must_tail'] = '%s:%d' % (s.value.path, s.value.line)
                 op = self.fn.new('ret', [v] if v is not None else [])
                 self.block.set_term(op)
         elif k == 'if':

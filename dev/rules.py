@@ -6,7 +6,7 @@ Invoked automatically by ./build to produce .build/configs.sk.
 Architecture:
   Stage 1 (Per-machine exact DP smoothing):
     Projects each host's noisy 64-bucket WLS measurements onto orthogonal algorithm
-    modes (loop / rep / rep_align / nt; w256 / w512 for cmp/chr) and partitions each
+    modes (loop / rep / nt; w256 / w512 for cmp/chr) and partitions each
     curve via exact piecewise-constant dynamic programming (precision-weighted pooled
     LCB + SE-attenuated per-bucket LCB + interior min_len >= 2). Kills 1-bucket noise
     spikes and VM blips while preserving genuine multi-bucket hardware regimes.
@@ -103,7 +103,7 @@ ZMM_STORE_PREFIXES = ('memcpy_', 'memmove_', 'memset_', 'strcpy_', 'strcat_', 'c
 # Regularization constants (calibrated for N=5, scaled automatically as sqrt(N/5) for N=50+).
 BASE_LAM_PARAM = 0.015
 BASE_LAM_MODE = 0.065
-BASE_LAM_WIDTH = 0.055
+BASE_LAM_WIDTH = 0.12          # higher bar: splitting cmp/chr forfeits cmp_fixed/chr_fixed devirtualization
 DP_SEG_PEN = 0.055
 DP_MIN_INTERIOR_LEN = 2
 DP_MAX_SEGS = 5
@@ -114,12 +114,11 @@ ISA_VEX_DROP_BAR = 0.035       # AVX512 -> avx2/sse2 or AVX2 -> sse2
 MODE_NEEDS = {
     'loop': frozenset(),
     'rep': frozenset({'ERMS'}),
-    'rep_align': frozenset({'ERMS'}),
     'nt': frozenset(),
     'w256': frozenset(),
     'w512': frozenset(),
 }
-MODE_PRIOR_RANK = {'loop': 0, 'w512': 0, 'w256': 1, 'rep': 2, 'rep_align': 3, 'nt': 4}
+MODE_PRIOR_RANK = {'loop': 0, 'w512': 0, 'w256': 1, 'rep': 2, 'nt': 3}
 
 # ANSI colors for --raw / --smooth terminal views (1 char per bucket, no emoji).
 ANSI_RESET = '\033[0m'
@@ -138,8 +137,6 @@ def kernel_mode(fam, name):
     """Extract orthogonal algorithm mode from a size-class kernel name."""
     if fam in ('cmp', 'chr'):
         return 'w512' if name.endswith('_evex512') else 'w256'
-    if '_rep_align' in name:
-        return 'rep_align'
     if name.endswith('_rep'):
         return 'rep'
     if '_nt_' in name:
@@ -732,7 +729,7 @@ def resolve_mode_isa_map(fam, gcands, cand_needs, hosts, wls, train_machines, ge
     ]
 
     for mode, mcands in by_mode.items():
-        if mode in ('rep', 'rep_align'):
+        if mode == 'rep':
             # Pure ERMS kernel, 100% ISA-independent.
             kname = mcands[0]
             mode_trees[mode] = Node(choice=kname, known_isa=frozenset({'ERMS'}), stats='mode=%s' % mode)
@@ -887,18 +884,17 @@ def smooth_family_dp(fam, ks, host, wls_m, legal_modes, tier_choice,
             if mode not in st:
                 return None
             d, se = st[mode]
-            w = 1.0 / (se * se)
-            wsum += w
-            wd += w * d
-            trust = 1.0 / (1.0 + (se / 0.025) ** 2)
-            blcb_sum += trust * max(0.0, d - max(0.01, 2.0 * se))
-        mean_d = wd / wsum
-        pool_se = 1.0 / math.sqrt(wsum)
-        pool_lcb = max(0.0, mean_d - max(0.008, 2.0 * pool_se))
+            wsum += se * se
+            wd += d
+            blcb_sum += max(0.0, d - max(0.01, 2.0 * se))
         L = len(seg_ks)
+        mean_d = wd / L
+        pool_se = math.sqrt(wsum) / L
+        pool_lcb = max(0.0, mean_d - max(0.008, 2.0 * pool_se))
         tie = 0.0008 * MODE_PRIOR_RANK.get(mode, 5) * L
         return max(L * pool_lcb, blcb_sum) + tie
 
+    size_rank = {'loop': 0, 'rep': 1, 'nt': 2}
     n = len(valid_ks)
     dp = [{} for _ in range(n + 1)]
     dp[0][(0, None)] = (0.0, 0, None)
@@ -915,6 +911,8 @@ def smooth_family_dp(fam, ks, host, wls_m, legal_modes, tier_choice,
                     continue
                 for (s, pm), (pcost, _, _) in dp[j].items():
                     if s >= max_segs or pm == m:
+                        continue
+                    if pm is not None and pm in size_rank and m in size_rank and size_rank[m] <= size_rank[pm]:
                         continue
                     pen = 0.0 if s == 0 else seg_pen
                     tot = pcost + sc + pen
@@ -934,42 +932,31 @@ def smooth_family_dp(fam, ks, host, wls_m, legal_modes, tier_choice,
         cur_m = prev_m
     segs.reverse()
 
-    # Build denoised mode regrets relative to each segment's Stage-1 DP winner m_star.
-    # Subtracting delta(m_star) cancels the noisy single-bucket best_k baseline exactly;
-    # a 3-bucket local median filter inside each segment removes 1-bucket VM spikes
-    # without leaking distant sizes (e.g. k=9 NT cost) into tail buckets (k=22..23).
+    # Build denoised mode regrets directly from per-bucket best-mode deltas with a
+    # 3-bucket median filter across valid_ks: preserves every step transition of width >= 2
+    # (never erasing genuine multi-bucket regimes below DP_SEG_PEN) while killing isolated
+    # 1-bucket spikes. Use a common bucket-level SE scale so high-variance kernels (e.g.
+    # 4K-aliasing REP) never earn a bigger LCB discount than cleaner, faster alternatives.
     smoothed = {}
-    for k0, k1, m_star in segs:
-        seg_ks = [k for k in valid_ks if k0 <= k <= k1]
-        diffs = {m: {} for m in modes_present}
-        ses = {m: {} for m in modes_present}
-        for k in seg_ks:
-            st = bstats[k]
-            if m_star not in st:
+    for idx, k in enumerate(valid_ks):
+        st = bstats[k]
+        best_m = min(st, key=lambda m: st[m][0])
+        se_best = st[best_m][1]
+        non_best_ses = [st[m][1] for m in modes_present if m in st and m != best_m]
+        se_common = math.hypot(min(non_best_ses) if non_best_ses else se_best, se_best)
+        row_out = {}
+        for m in modes_present:
+            if m not in st:
                 continue
-            for m in modes_present:
-                if m in st:
-                    diffs[m][k] = 0.0 if m == m_star else (st[m][0] - st[m_star][0])
-                    ses[m][k] = st[m][1] if m == m_star else math.hypot(st[m][1], st[m_star][1])
-
-        for idx, k in enumerate(seg_ks):
-            row_out = {}
-            for m in modes_present:
-                if k not in diffs[m]:
-                    continue
-                if m == m_star:
-                    row_out[m] = (0.0, 0.0, ses[m][k])
-                    continue
-                d_k = diffs[m][k]
-                se_k = ses[m][k]
-                # 3-bucket interior median filter kills isolated 1-bucket spikes on m
-                if 0 < idx < len(seg_ks) - 1:
-                    kp, kn = seg_ks[idx - 1], seg_ks[idx + 1]
-                    if kp in diffs[m] and kn in diffs[m]:
-                        d_k = sorted((diffs[m][kp], d_k, diffs[m][kn]))[1]
-                reg = max(0.0, d_k - max(0.01, 2.0 * se_k))
-                row_out[m] = (reg, d_k, se_k)
-            smoothed[k] = row_out
+            d_k = st[m][0]
+            se_k = st[m][1] if m == best_m else se_common
+            if 0 < idx < len(valid_ks) - 1:
+                kp, kn = valid_ks[idx - 1], valid_ks[idx + 1]
+                if m in bstats[kp] and m in bstats[kn]:
+                    d_k = sorted((bstats[kp][m][0], d_k, bstats[kn][m][0]))[1]
+            reg = max(0.0, d_k - max(0.01, 2.0 * se_k))
+            row_out[m] = (reg, d_k, se_k)
+        smoothed[k] = row_out
 
     return segs, smoothed
 
@@ -1000,19 +987,17 @@ def _mode_leaf_best(sub, legal_modes):
                 break
             reg, signed_d, se = tbl[mode]
             se_eff = max(se, 0.006)
-            w = 1.0 / (se_eff * se_eff)
             raw_sum += max(0.0, signed_d)
             by_m_reg[mach] = by_m_reg.get(mach, 0.0) + reg
-            by_m_w[mach] = by_m_w.get(mach, 0.0) + w
-            by_m_wd[mach] = by_m_wd.get(mach, 0.0) + w * signed_d
+            by_m_w[mach] = by_m_w.get(mach, 0.0) + se_eff * se_eff
+            by_m_wd[mach] = by_m_wd.get(mach, 0.0) + signed_d
             by_m_n[mach] = by_m_n.get(mach, 0) + 1
         if not ok:
             continue
         by_m = {}
         for mach, n_m in by_m_n.items():
-            wsum = by_m_w[mach]
-            mean_d = by_m_wd[mach] / wsum
-            pool_se = 1.0 / math.sqrt(wsum)
+            mean_d = by_m_wd[mach] / n_m
+            pool_se = math.sqrt(by_m_w[mach]) / n_m
             pool_lcb = max(0.0, mean_d - max(0.008, 2.0 * pool_se))
             by_m[mach] = max(n_m * pool_lcb, by_m_reg[mach])
         reg_sum = sum(by_m.values())
@@ -1043,7 +1028,7 @@ def _mode_pred_penalty(pred, lam):
 def _mode_preds(sub, hosts, fam, legal_modes, known_erms, forbidden_erms, used_bits, min_hw_machines, allow_erms=True):
     """Enumerate strictly physical (NON-ISA!) candidate predicates for Stage-2 mode induction."""
     preds = []
-    has_rep = any(m in ('rep', 'rep_align') for m in legal_modes)
+    has_rep = 'rep' in legal_modes
     # 1. ERMS capability gate (only when ERMS is neither known nor forbidden and rep modes exist).
     if allow_erms and not known_erms and not forbidden_erms and has_rep:
         if any('ERMS' in hosts[mach]['bits'] for mach, _, _ in sub):
@@ -1101,20 +1086,49 @@ def fit_mode_tree(fam, samples, hosts, all_modes, lam, max_depth=4, min_hw_machi
     def bad_fast_rep_split(feat, yn, nn, ys, ns):
         if feat not in ('FSRM', 'FSRS', 'FZRM'):
             return False
-        y_rate = sum(1 for m, k, _ in ys if yn.predict(hosts[m], k) in ('rep', 'rep_align')) / max(1, len(ys))
-        n_rate = sum(1 for m, k, _ in ns if nn.predict(hosts[m], k) in ('rep', 'rep_align')) / max(1, len(ns))
+        y_rate = sum(1 for m, k, _ in ys if yn.predict(hosts[m], k) == 'rep') / max(1, len(ys))
+        n_rate = sum(1 for m, k, _ in ns if nn.predict(hosts[m], k) == 'rep') / max(1, len(ns))
         return y_rate < n_rate - 1e-6
 
-    # Non-temporal streaming (nt) is asymptotically monotonic in size k: once n enters nt at smaller k,
-    # making n even larger must never revert back to cached loop/rep!
-    def bad_nt_reversal(pred, yn, nn, ys, ns):
+    # Physical monotonicity in buffer size k: for every combination of hardware bits used inside
+    # the subtrees, larger k must never revert backward in loop (0) <= rep (1) <= nt (2).
+    # This prevents both nt -> cached reversals and synthetic-CPU oscillations (e.g. AMD+L3_INCL
+    # going loop -> rep -> loop -> nt and exceeding STR_REGIMES=3).
+    size_rank = {'loop': 0, 'rep': 1, 'nt': 2}
+
+    def tree_hw_bits(node):
+        if node.choice is not None:
+            return set()
+        out = tree_hw_bits(node.yes) | tree_hw_bits(node.no)
+        if node.pred[0] == 'bit':
+            out.add(node.pred[1])
+        return out
+
+    def rank_range(node, bit_assign):
+        if node.choice is not None:
+            r = size_rank.get(node.choice)
+            return (r, r) if r is not None else None
+        if node.pred[0] == 'bit':
+            return rank_range(node.yes if bit_assign[node.pred[1]] else node.no, bit_assign)
+        a = rank_range(node.yes, bit_assign)
+        b = rank_range(node.no, bit_assign)
+        if a is None:
+            return b
+        if b is None:
+            return a
+        return (min(a[0], b[0]), max(a[1], b[1]))
+
+    def bad_size_reversal(pred, yn, nn):
         if pred[0] not in ('k_ge', 'cache_ge'):
             return False
-        n_has_nt = any(nn.predict(hosts[m], k) == 'nt' for m, k, _ in ns)
-        if not n_has_nt:
-            return False
-        y_has_non_nt = any(yn.predict(hosts[m], k) != 'nt' for m, k, _ in ys)
-        return y_has_non_nt
+        hbits = sorted(tree_hw_bits(yn) | tree_hw_bits(nn))
+        for mask in range(1 << len(hbits)):
+            assign = {b: bool(mask & (1 << i)) for i, b in enumerate(hbits)}
+            nr = rank_range(nn, assign)
+            yr = rank_range(yn, assign)
+            if nr is not None and yr is not None and nr[1] > yr[0]:
+                return True
+        return False
 
     memo = {}
 
@@ -1168,7 +1182,7 @@ def fit_mode_tree(fam, samples, hosts, all_modes, lam, max_depth=4, min_hw_machi
                 yn = solve(y_idx, y_depth, True, False, used_bits | {'ERMS'})
                 nsub_idx = n_idx if n_idx else sub_idx
                 nn = solve(nsub_idx, depth - 1, False, True, used_bits | {'ERMS'})
-                uses_rep = any(yn.predict(hosts[samples[i][0]], samples[i][1]) in ('rep', 'rep_align') for i in y_idx)
+                uses_rep = any(yn.predict(hosts[samples[i][0]], samples[i][1]) == 'rep' for i in y_idx)
                 if not uses_rep:
                     continue
                 tot = yn.loss + (nn.loss if n_idx else 0.0) + pen
@@ -1180,7 +1194,7 @@ def fit_mode_tree(fam, samples, hosts, all_modes, lam, max_depth=4, min_hw_machi
                 ns = [samples[i] for i in n_idx]
                 if p[0] == 'bit' and bad_fast_rep_split(p[1], yn, nn, ys, ns):
                     continue
-                if bad_nt_reversal(p, yn, nn, ys, ns):
+                if bad_size_reversal(p, yn, nn):
                     continue
                 tot = yn.loss + nn.loss + pen
             if tot + 1e-6 < best.loss:
@@ -1995,8 +2009,6 @@ def _eval_model_on_host(src, model, host, host_wls):
 
 def _char_of_kernel(name):
     isa = isa_of_kernel(name)
-    if '_rep_align' in name:
-        return 'rep', 'a'
     if name.endswith('_rep'):
         return 'rep', 'R'
     if '_nt_' in name:
@@ -2022,7 +2034,7 @@ def raw_view(root=ROOT, fleet_dir=None, color=True):
     lines = []
     if color:
         lines.append('ISA (color): ' + '  '.join('%s%s%s' % (ANSI_COLORS[u], u, ANSI_RESET) for u in ('sse2', 'sse42', 'avx2', 'evex', 'evex512', 'rep')))
-    lines.append('Mode (char): L=loop  R=rep  a=rep_align  N=nt  F=fix128  -=skip  .=none')
+    lines.append('Mode (char): L=loop  R=rep  N=nt  -=skip  .=none')
     lines.append('k (tens):    ' + ''.join(str(k // 10) for k in range(26)))
     lines.append('k (ones):    ' + ''.join(str(k % 10) for k in range(26)))
     for fam in FAMILIES:

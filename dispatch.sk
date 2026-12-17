@@ -388,6 +388,7 @@ pub fn str_choose() -> *const str_config {
 
 @ctor
 fn select_table() {
+    @tail
     str_dispatch()
 }
 
@@ -395,9 +396,10 @@ fn select_table() {
 pub fn str_memcpy(d: *void, s: *const void, n: usize) -> *void {
     likely if n <= 32 {
         copy_small(d, s, n)
-        return d
+        return
     }
 
+    @tail
     return str_table.memcpy(d, s, n)
 }
 
@@ -405,51 +407,62 @@ pub fn str_memcpy(d: *void, s: *const void, n: usize) -> *void {
 pub fn str_memmove(d: *void, s: *const void, n: usize) -> *void {
     likely if n <= 32 {
         copy_small(d, s, n)
-        return d
+        return
     }
 
+    @tail
     return str_table.memmove(d, s, n)
 }
 
 @returns(d)
 pub fn str_memset(d: *void, c: i32, n: usize) -> *void {
+    @tail
     return str_table.memset(d, c, n)
 }
 
 pub fn str_memcmp(a: *const void, b: *const void, n: usize) -> i32 {
+    @tail
     return str_table.memcmp(a, b, n)
 }
 
 pub fn str_strlen(s: *const u8) -> usize {
+    @tail
     return str_table.strlen(s)
 }
 
 @returns(d)
 pub fn str_strcpy(d: *u8, s: *const u8) -> *u8 {
+    @tail
     return str_table.strcpy(d, s)
 }
 
 @returns(d)
 pub fn str_strcat(d: *u8, s: *const u8) -> *u8 {
+    @tail
     return str_table.strcat(d, s)
 }
 
 pub fn str_strcmp(a: *const u8, b: *const u8) -> i32 {
+    @tail
     return str_table.strcmp(a, b)
 }
 
 pub fn str_strspn(s: *const u8, set: *const u8) -> usize {
+    @tail
     return str_table.strspn(s, set)
 }
 
 pub fn str_strcspn(s: *const u8, set: *const u8) -> usize {
+    @tail
     return str_table.strcspn(s, set)
 }
 
 pub fn str_memchr(s: *const void, c: i32, n: usize) -> *void {
+    @tail
     return str_table.memchr(s, c, n)
 }
 
 pub fn str_strnlen(s: *const u8, n: usize) -> usize {
+    @tail
     return str_table.strnlen(s, n)
 }

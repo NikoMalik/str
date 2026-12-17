@@ -737,6 +737,61 @@ class LabTest(unittest.TestCase):
         self.assertEqual(segs, [(9, 23, 'loop')])
         self.assertEqual(smoothed[13]['loop'][0], 0.0)
 
+        # 2b. Stage-1 DP must preserve a genuine 2-bucket NT tail (e.g. -9% ± 2.5% on k=22..23).
+        wls_tail = {}
+        for k in range(9, 24):
+            if k < 18:
+                wls_tail['fill.%d' % k] = {
+                    'fill_loop_evex512': (0.0, 0.02, 0.0),
+                    'fill_rep': (0.25, 0.03, 0.19),
+                    'fill_nt_evex512': (1.50, 0.03, 1.44),
+                }
+            elif k < 22:
+                wls_tail['fill.%d' % k] = {
+                    'fill_loop_evex512': (0.35, 0.04, 0.27),
+                    'fill_rep': (0.0, 0.01, 0.0),
+                    'fill_nt_evex512': (0.25 if k < 21 else 0.01, 0.02, 0.0),
+                }
+            else:
+                wls_tail['fill.%d' % k] = {
+                    'fill_loop_evex512': (0.38, 0.04, 0.30),
+                    'fill_rep': (0.09, 0.025, 0.04),
+                    'fill_nt_evex512': (0.0, 0.01, 0.0),
+                }
+        segs_t, _ = rules.smooth_family_dp('fill', list(range(9, 24)), hosts['zen4'], wls_tail, ['loop', 'rep', 'nt'], tier_choice)
+        self.assertEqual(segs_t, [(9, 17, 'loop'), (18, 21, 'rep'), (22, 23, 'nt')])
+
+        # 2c. Smoother must not erase multi-bucket regimes below DP_SEG_PEN or reward high-SE slower modes.
+        wls_sub = {}
+        for k in range(9, 24):
+            if k < 21:
+                wls_sub['fill.%d' % k] = {
+                    'fill_loop_evex512': (0.0, 0.01, 0.0),
+                    'fill_rep': (0.0 if k >= 17 else 0.20, 0.01, 0.0),
+                    'fill_nt_evex512': (0.50, 0.02, 0.46),
+                }
+            else:
+                # nt consistently beats rep by 2..5% across k=21..23 (below single-host DP_SEG_PEN).
+                wls_sub['fill.%d' % k] = {
+                    'fill_loop_evex512': (0.20, 0.02, 0.16),
+                    'fill_rep': (0.015 + 0.018 * (k - 21), 0.012, 0.0),
+                    'fill_nt_evex512': (0.0, 0.008, 0.0),
+                }
+        _, sm_sub = rules.smooth_family_dp('fill', list(range(9, 24)), hosts['zen4'], wls_sub, ['loop', 'rep', 'nt'], tier_choice)
+        self.assertGreater(sm_sub[23]['rep'][0], 0.0)
+        self.assertEqual(sm_sub[23]['nt'][0], 0.0)
+        # Slower noisy mode (+17% +/- 6%) must never earn lower LCB regret than cleaner faster mode (+13% +/- 3%).
+        wls_noise = {
+            'fill.%d' % k: {
+                'fill_loop_evex512': (0.0, 0.04, 0.0),
+                'fill_nt_evex512': (0.13, 0.03, 0.07),
+                'fill_rep': (0.17, 0.06, 0.05),
+            }
+            for k in range(9, 24)
+        }
+        _, sm_noise = rules.smooth_family_dp('fill', list(range(9, 24)), hosts['zen4'], wls_noise, ['loop', 'rep', 'nt'], tier_choice)
+        self.assertLess(sm_noise[22]['nt'][0], sm_noise[22]['rep'][0])
+
         # 3. Stage-2 mode tree must NEVER split on ISA bits (AVX512 cannot merge Intel SKX with AMD Zen4).
         mode_samples = []
         for m, win in (('bdw1', 'rep'), ('bdw2', 'rep'), ('skx', 'rep'), ('zen4', 'loop')):
@@ -752,6 +807,115 @@ class LabTest(unittest.TestCase):
             return [] if n.choice is not None else [n.pred] + collect_preds(n.yes) + collect_preds(n.no)
         for p in collect_preds(mtree):
             self.assertFalse(p[0] == 'bit' and p[1] in ('SSE42', 'AVX2', 'AVX512', 'ZMM'), f'illegal ISA split in mode tree: {p}')
+
+    def test_must_tail_enforcement(self):
+        from opt import codegen, module as opt_module, pipeline, source as opt_source
+
+        def compile_sk(src_text):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp) / 't.sk'
+                p.write_text(src_text)
+                m = opt_module.Module(p, 'sse2', {})
+                pipeline.optimize(m)
+                out = {}
+                for fn in m.emitted():
+                    mf, code, _ = codegen.compile_function(fn, 'sse2')
+                    out[fn.name] = (mf, code)
+                return out
+
+        # Valid @tail on both returning call and void tail call -> emits jmp ('tail'), never call.
+        ok = compile_sk("""
+@noinline
+pub fn target(x: i32) -> i32 {
+    return x + 1
+}
+
+@noinline
+pub fn sink(x: i32) {
+    let y = x + 1
+}
+
+pub fn good_ret(x: i32) -> i32 {
+    @tail
+    return target(x)
+}
+
+pub fn good_void(x: i32) {
+    @tail
+    sink(x)
+}
+""")
+        for name in ('good_ret', 'good_void'):
+            kinds = [i.kind for b in ok[name][0].blocks for i in b.ins]
+            self.assertIn('tail', kinds)
+            self.assertNotIn('call', kinds)
+
+        # @tail to @inline function must fail.
+        with self.assertRaisesRegex(ValueError, '@inline'):
+            compile_sk("""
+@inline
+fn helper(x: i32) -> i32 {
+    return x + 1
+}
+
+pub fn bad_inline(x: i32) -> i32 {
+    @tail
+    return helper(x)
+}
+""")
+
+        # @tail with escaping stack slot cannot tail-jump -> must fail.
+        with self.assertRaisesRegex(ValueError, 'escaping stack'):
+            compile_sk("""
+@noinline
+pub fn take_ptr(p: *i32) -> i32 {
+    return p[0]
+}
+
+pub fn bad_escape(x: i32) -> i32 {
+    var local = x
+    @tail
+    return take_ptr(&local)
+}
+""")
+
+        # @tail on bare call followed by another statement in void fn -> must fail.
+        with self.assertRaisesRegex(ValueError, 'could not be lowered to tail jump'):
+            compile_sk("""
+@noinline
+pub fn sink(x: i32) {
+    let y = x + 1
+}
+
+pub fn bad_after(x: i32) {
+    @tail
+    sink(x)
+    sink(x + 1)
+}
+""")
+
+        # @tail on non-call expression or bare call in non-void fn -> syntax/type error.
+        with self.assertRaisesRegex(opt_source.Error, '@tail requires a function call'):
+            compile_sk("""
+pub fn bad_expr(x: i32) -> i32 {
+    @tail
+    return x + 1
+}
+""")
+
+        with self.assertRaisesRegex(opt_source.Error, 'void function'):
+            compile_sk("""
+@noinline
+pub fn target(x: i32) -> i32 {
+    return x + 1
+}
+
+pub fn bad_nonvoid(x: i32) -> i32 {
+    @tail
+    target(x)
+    return x
+}
+""")
 
 
 if __name__ == '__main__':

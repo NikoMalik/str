@@ -177,6 +177,7 @@ struct pool_ctrl {
     _Atomic int next_slot;
     _Atomic int done_workers;
     _Atomic int ready_loaders;
+    _Atomic int ready_workers;
     _Atomic int stop_load;
 };
 
@@ -958,9 +959,9 @@ static uint64_t replay(const struct lib *l, const uint8_t *src, uint8_t *dst, si
     return s;
 }
 
-/* ---- per-comparison trace memory (rotated across epochs in acceptance to average page coloring) ---- */
+/* ---- per-worker trace memory (mapped once per process, page-colored by pointer shift) ---- */
 
-enum { TRACE_COLOR_PAGES = 64 };
+enum { TRACE_COLOR_PAGES = 256 };
 
 struct trace_mem {
     uint8_t *src;
@@ -987,57 +988,49 @@ static void trace_mem_close(struct trace_mem *m) {
         m->dst = 0;
         m->dst_map_len = 0;
     }
+
+    m->src_len = m->dst_len = 0;
 }
 
 static void trace_mem_reset_colored(struct trace_mem *m, int big, uint64_t *rng) {
-    uint8_t *old_src = m->src_raw;
-    uint8_t *old_dst = m->dst_raw;
-    size_t old_src_len = m->src_map_len;
-    size_t old_dst_len = m->dst_map_len;
-    size_t pad = rng ? (size_t)TRACE_COLOR_PAGES * PAGE_SIZE : 0;
+    size_t pad = (size_t)TRACE_COLOR_PAGES * PAGE_SIZE;
     size_t src_shift = rng ? (size_t)(next_random(rng) % TRACE_COLOR_PAGES) * PAGE_SIZE : 0;
     size_t dst_shift = rng ? (size_t)(next_random(rng) % TRACE_COLOR_PAGES) * PAGE_SIZE : 0;
     size_t src_len = wl.src_len + (big ? wl.big_src : 0);
     size_t dst_len = wl.dst_len + (big ? wl.big_dst : 0);
-    size_t src_map_len = src_len + pad;
-    size_t dst_map_len = dst_len + pad;
+    size_t need_src = src_len + pad;
+    size_t need_dst = dst_len + pad;
 
-    /* Allocate and fault in fresh mappings before unmapping the previous epoch
-     * so the kernel hands out distinct physical pages rather than recycling the
-     * exact same per-CPU page cache entries back into the same L2/L3 sets. */
-    uint8_t *src_raw = mmap(0, src_map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    uint8_t *dst_raw = mmap(0, dst_map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (!m->src_raw || m->src_map_len < need_src || m->dst_map_len < need_dst) {
+        trace_mem_close(m);
+        size_t alloc_src = wl.src_len + wl.big_src + pad;
+        size_t alloc_dst = wl.dst_len + wl.big_dst + pad;
+        uint8_t *src_raw = mmap(0, alloc_src, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        uint8_t *dst_raw = mmap(0, alloc_dst, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 
-    if (src_raw == MAP_FAILED || dst_raw == MAP_FAILED) {
-        die("mmap trace");
+        if (src_raw == MAP_FAILED || dst_raw == MAP_FAILED) {
+            die("mmap trace");
+        }
+
+        /* Fault every page once locally on this worker's NUMA node; never mmap/munmap again. */
+        memset(src_raw, 0x55, alloc_src);
+        memset(dst_raw, 0x55, alloc_dst);
+        m->src_raw = src_raw;
+        m->dst_raw = dst_raw;
+        m->src_map_len = alloc_src;
+        m->dst_map_len = alloc_dst;
+    } else if (big) {
+        /* Restore 0x55 guard bytes in the shifted border if a previous epoch used a larger offset. */
+        memset(m->src_raw + src_shift + wl.src_len, 0x55, pad);
+        memset(m->dst_raw + dst_shift + wl.dst_len, 0x55, pad);
     }
 
-    uint8_t *src = src_raw + src_shift;
-    uint8_t *dst = dst_raw + dst_shift;
-    memcpy(src, wl.src, wl.src_len);
-    memcpy(dst, wl.dst_image, wl.dst_len);
-
-    if (big) {
-        memset(src + wl.src_len, 0x55, wl.big_src);
-        memset(dst + wl.dst_len, 0x55, wl.big_dst);
-    }
-
-    if (old_src) {
-        munmap(old_src, old_src_len);
-    }
-
-    if (old_dst) {
-        munmap(old_dst, old_dst_len);
-    }
-
-    m->src_raw = src_raw;
-    m->dst_raw = dst_raw;
-    m->src = src;
-    m->dst = dst;
+    m->src = m->src_raw + src_shift;
+    m->dst = m->dst_raw + dst_shift;
     m->src_len = src_len;
     m->dst_len = dst_len;
-    m->src_map_len = src_map_len;
-    m->dst_map_len = dst_map_len;
+    memcpy(m->src, wl.src, wl.src_len);
+    memcpy(m->dst, wl.dst_image, wl.dst_len);
 }
 
 static void trace_mem_reset(struct trace_mem *m, int big) {
@@ -1075,7 +1068,11 @@ struct class_mem {
     uint8_t *one, *two;
     uint8_t *one_raw, *two_raw;
     size_t map_len;
+    int two_dirty;
 };
+
+static struct trace_mem worker_tm;
+static struct class_mem worker_cm;
 
 static void class_mem_close(struct class_mem *cm) {
     if (cm->one_raw) {
@@ -1091,42 +1088,56 @@ static void class_mem_close(struct class_mem *cm) {
     }
 
     cm->map_len = 0;
+    cm->two_dirty = 0;
 }
 
 static void class_mem_reset_colored(struct class_mem *cm, uint64_t *rng) {
-    uint8_t *old_one = cm->one_raw;
-    uint8_t *old_two = cm->two_raw;
-    size_t old_len = cm->map_len;
-    size_t pad = rng ? (size_t)TRACE_COLOR_PAGES * PAGE_SIZE : 0;
+    size_t pad = (size_t)TRACE_COLOR_PAGES * PAGE_SIZE;
     size_t s1 = rng ? (size_t)(next_random(rng) % TRACE_COLOR_PAGES) * PAGE_SIZE : 0;
     size_t s2 = rng ? (size_t)(next_random(rng) % TRACE_COLOR_PAGES) * PAGE_SIZE : 0;
     size_t map_len = (size_t)CLASS_POOL + pad;
-    uint8_t *one_raw = mmap(0, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    uint8_t *two_raw = mmap(0, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 
-    if (one_raw == MAP_FAILED || two_raw == MAP_FAILED) {
-        die("mmap class");
+    if (!cm->one_raw || cm->map_len < map_len) {
+        class_mem_close(cm);
+        uint8_t *one_raw = mmap(0, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        uint8_t *two_raw = mmap(0, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+        if (one_raw == MAP_FAILED || two_raw == MAP_FAILED) {
+            die("mmap class");
+        }
+
+        /* Break Linux's shared zero page once locally on this worker's NUMA node. */
+        memset(one_raw, 0x55, map_len);
+        memset(two_raw, 0x55, map_len);
+        cm->one_raw = one_raw;
+        cm->two_raw = two_raw;
+        cm->map_len = map_len;
+        cm->two_dirty = 0;
     }
 
-    uint8_t *one = one_raw + s1;
-    uint8_t *two = two_raw + s2;
-    /* Break Linux's shared zero page on every page before timing. */
-    memset(one, 0x55, CLASS_POOL);
-    memset(two, 0x55, CLASS_POOL);
+    cm->one = cm->one_raw + s1;
+    cm->two = cm->two_raw + s2;
+}
 
-    if (old_one) {
-        munmap(old_one, old_len);
+static void class_mem_prepare(struct class_mem *cm, int family, uint64_t *rng) {
+    class_mem_reset_colored(cm, rng);
+
+    if (family == 4 && cm->two_dirty) {
+        memset(cm->two_raw, 0x55, cm->map_len);
+        cm->two_dirty = 0;
+    } else if (family == 3) {
+        cm->two_dirty = 1;
     }
+}
 
-    if (old_two) {
-        munmap(old_two, old_len);
-    }
+static void worker_mem_init(void) {
+    trace_mem_reset(&worker_tm, 1);
+    class_mem_reset_colored(&worker_cm, 0);
+}
 
-    cm->one_raw = one_raw;
-    cm->two_raw = two_raw;
-    cm->one = one;
-    cm->two = two;
-    cm->map_len = map_len;
+static void worker_mem_close(void) {
+    class_mem_close(&worker_cm);
+    trace_mem_close(&worker_tm);
 }
 
 struct delay_entry {
@@ -1608,12 +1619,7 @@ static void bg_run(int kind, _Atomic int *ready, _Atomic int *stop, uint64_t see
     dispatch_table();
     const struct segment *seg_mix = segment_of("mix");
     const struct segment *seg_long = segment_of("str_long");
-    struct trace_mem tm;
-    struct class_mem cm;
-    memset(&tm, 0, sizeof tm);
-    memset(&cm, 0, sizeof cm);
-    trace_mem_reset(&tm, seg_mix ? ((seg_mix->flags & SEG_BIG) != 0) : 0);
-    class_mem_reset_colored(&cm, 0);
+    worker_mem_init();
 
     if (ready) {
         atomic_fetch_add(ready, 1);
@@ -1639,7 +1645,7 @@ static void bg_run(int kind, _Atomic int *ready, _Atomic int *stop, uint64_t see
                 chunk = 8192;
             }
 
-            acc += replay(lib, tm.src, tm.dst, mix_first + pos, chunk, 0, 0);
+            acc += replay(lib, worker_tm.src, worker_tm.dst, mix_first + pos, chunk, 0, 0);
         } else if (u < 55) {
             size_t pos = long_count ? (size_t)(next_random(&rng) % long_count) : 0;
             size_t chunk = long_count - pos;
@@ -1648,7 +1654,7 @@ static void bg_run(int kind, _Atomic int *ready, _Atomic int *stop, uint64_t see
                 chunk = 2048;
             }
 
-            acc += replay(lib, tm.src, tm.dst, long_first + pos, chunk, 0, 0);
+            acc += replay(lib, worker_tm.src, worker_tm.dst, long_first + pos, chunk, 0, 0);
         } else {
             int fam, lo_cls;
 
@@ -1673,13 +1679,12 @@ static void bg_run(int kind, _Atomic int *ready, _Atomic int *stop, uint64_t see
             }
 
             int cls = lo_cls + (int)(next_random(&rng) % (unsigned)(CLASS_TO - lo_cls + 1));
-            class_run_arm_body(&cm, lib, fam, cls, 4u << 20, next_random(&rng), 0);
+            class_run_arm_body(&worker_cm, lib, fam, cls, 4u << 20, next_random(&rng), 0);
         }
     }
 
     sink = sink + acc;
-    class_mem_close(&cm);
-    trace_mem_close(&tm);
+    worker_mem_close();
 }
 
 /* ---- /proc/stat busy accounting (handles 88+ CPUs cleanly) ---- */
@@ -1943,19 +1948,15 @@ static double compare_pair(const char *slot, const char *where, int stage, const
     double x[BLOCKS_MAX];
     uint64_t rng = seed_of(slot) ^ seed_of(a_name) ^ (seed_of(b_name) * 3) ^ (uint64_t)stage;
     int look = 0, blocks = 0, verdict_code = 0;
-    struct trace_mem tm;
-    struct class_mem cm;
-    memset(&tm, 0, sizeof tm);
-    memset(&cm, 0, sizeof cm);
 
     if (a->work == WORK_CLASS) {
-        class_mem_reset_colored(&cm, &rng);
-        class_run_arm(&cm, a, a->seed ^ 0x123456789abcdef0ull, 0);
-        class_run_arm(&cm, b, a->seed ^ 0x0fedcba987654321ull, 0);
+        class_mem_prepare(&worker_cm, a->family, &rng);
+        class_run_arm(&worker_cm, a, a->seed ^ 0x123456789abcdef0ull, 0);
+        class_run_arm(&worker_cm, b, a->seed ^ 0x0fedcba987654321ull, 0);
     } else {
-        trace_mem_reset_colored(&tm, a->big, &rng);
-        trace_run_arm(&tm, a, 0);
-        trace_run_arm(&tm, b, 0);
+        trace_mem_reset_colored(&worker_tm, a->big, &rng);
+        trace_run_arm(&worker_tm, a, 0);
+        trace_run_arm(&worker_tm, b, 0);
     }
 
     int retries = 0;
@@ -1969,13 +1970,13 @@ static double compare_pair(const char *slot, const char *where, int stage, const
                 struct spec wa = *a, wb = *b;
                 wa.bytes = 4u << 20;
                 wb.bytes = 4u << 20;
-                class_mem_reset_colored(&cm, &rng);
-                class_run_arm(&cm, &wa, a->seed ^ (uint64_t)blocks, 0);
-                class_run_arm(&cm, &wb, a->seed ^ (uint64_t)blocks, 0);
+                class_mem_prepare(&worker_cm, a->family, &rng);
+                class_run_arm(&worker_cm, &wa, a->seed ^ (uint64_t)blocks, 0);
+                class_run_arm(&worker_cm, &wb, a->seed ^ (uint64_t)blocks, 0);
             } else {
-                trace_mem_reset_colored(&tm, a->big, &rng);
-                trace_run_arm(&tm, a, 1);
-                trace_run_arm(&tm, b, 1);
+                trace_mem_reset_colored(&worker_tm, a->big, &rng);
+                trace_run_arm(&worker_tm, a, 1);
+                trace_run_arm(&worker_tm, b, 1);
             }
 
             epoch_at = blocks;
@@ -1992,11 +1993,11 @@ static double compare_pair(const char *slot, const char *where, int stage, const
             uint64_t one, two;
 
             if (a->work == WORK_CLASS) {
-                one = class_run_arm(&cm, left ? a : b, bseed, 0);
-                two = class_run_arm(&cm, left ? b : a, bseed, 0);
+                one = class_run_arm(&worker_cm, left ? a : b, bseed, 0);
+                two = class_run_arm(&worker_cm, left ? b : a, bseed, 0);
             } else {
-                one = trace_run_arm(&tm, left ? a : b, 0);
-                two = trace_run_arm(&tm, left ? b : a, 0);
+                one = trace_run_arm(&worker_tm, left ? a : b, 0);
+                two = trace_run_arm(&worker_tm, left ? b : a, 0);
             }
 
             ta[pair] = left ? one : two;
@@ -2045,12 +2046,6 @@ static double compare_pair(const char *slot, const char *where, int stage, const
         if (equiv) {
             break;
         }
-    }
-
-    if (a->work == WORK_CLASS) {
-        class_mem_close(&cm);
-    } else {
-        trace_mem_close(&tm);
     }
 
     double w[BLOCKS_MAX];
@@ -2268,8 +2263,6 @@ static void search_trace_doe(const char *where, const struct spec *base, struct 
     struct busy before;
     busy_read(&before);
     uint64_t rng = seed_of("doe") ^ seed_of(where);
-    struct trace_mem tm;
-    memset(&tm, 0, sizeof tm);
 
     for (int s = 0; s < nslots; s++) {
         slots[s].nactive = slots[s].ncands;
@@ -2347,7 +2340,7 @@ static void search_trace_doe(const char *where, const struct spec *base, struct 
         memset(beta_ep, 0, (size_t)nslots * sizeof *beta_ep);
 
         for (int ep = 0; ep < E_want; ep++) {
-            trace_mem_reset_colored(&tm, base->big, &rng);
+            trace_mem_reset_colored(&worker_tm, base->big, &rng);
             dispatch_table();
 
             for (int s = 0; s < nslots; s++) {
@@ -2356,7 +2349,7 @@ static void search_trace_doe(const char *where, const struct spec *base, struct 
                 }
             }
 
-            trace_run_arm_current(&tm, base, 1);
+            trace_run_arm_current(&worker_tm, base, 1);
 
             /* Stratified balanced random assignment per active slot within epoch. */
             for (int s = 0; s < nslots; s++) {
@@ -2395,7 +2388,7 @@ static void search_trace_doe(const char *where, const struct spec *base, struct 
                         doe_apply_slot(&slots[s], c);
                     }
 
-                    t0 = trace_run_arm_current(&tm, base, 0);
+                    t0 = trace_run_arm_current(&worker_tm, base, 0);
                     dispatch_table();
 
                     for (int s = 0; s < nslots; s++) {
@@ -2403,7 +2396,7 @@ static void search_trace_doe(const char *where, const struct spec *base, struct 
                         doe_apply_slot(&slots[s], c);
                     }
 
-                    t1 = trace_run_arm_current(&tm, base, 0);
+                    t1 = trace_run_arm_current(&worker_tm, base, 0);
 
                     if (!was_preempted(m0, c0)) {
                         break;
@@ -2679,7 +2672,6 @@ static void search_trace_doe(const char *where, const struct spec *base, struct 
     free(sol);
     free(xrow);
     free(assign);
-    trace_mem_close(&tm);
 }
 
 /* ---- parallel work-stealing runner with stationary load retention ---- */
@@ -2789,11 +2781,13 @@ static void run_parallel_phase(int nslots, void (*run_one)(void *ctx, int idx), 
         pin(phys_cpus[0]);
         measured_cpu = phys_cpus[0];
         measured_sib = smt_cpus[0];
+        worker_mem_init();
 
         for (int i = 0; i < nslots; i++) {
             run_one(ctx, i);
         }
 
+        worker_mem_close();
         atomic_store(&ctrl->stop_load, 1);
 
         for (int i = 0; i < nbg; i++) {
@@ -2838,6 +2832,12 @@ static void run_parallel_phase(int nslots, void (*run_one)(void *ctx, int idx), 
             pin(phys_cpus[w]);
             measured_cpu = phys_cpus[w];
             measured_sib = smt_cpus[w];
+            worker_mem_init();
+            atomic_fetch_add(&ctrl->ready_workers, 1);
+
+            while (atomic_load(&ctrl->ready_workers) < phys_count) {
+                usleep(1000);
+            }
 
             for (;;) {
                 int idx = atomic_fetch_add(&ctrl->next_slot, 1);
@@ -2854,6 +2854,7 @@ static void run_parallel_phase(int nslots, void (*run_one)(void *ctx, int idx), 
             /* Finished workers stay busy on mixed acceptance load until all workers finish. */
             if (atomic_fetch_add(&ctrl->done_workers, 1) + 1 == phys_count) {
                 atomic_store(&ctrl->stop_load, 1);
+                worker_mem_close();
             } else {
                 bg_run(bg_kind, 0, &ctrl->stop_load, seed_of("tail") + (uint64_t)w);
             }
@@ -3745,25 +3746,21 @@ struct accept_task {
 static void run_accept_one(void *ctx, int idx) {
     struct accept_task *t = &((struct accept_task *)ctx)[idx];
     struct busy before;
-    struct trace_mem tm;
-    struct class_mem cm;
     double x[BLOCKS_MAX];
     uint64_t rng = seed_of("accept") ^ seed_of(t->name);
     uint64_t stand_ns = 0, ours_ns = 0, other_ns = 0;
     int blocks = 0, look = 0, stands = 0;
     int is_class = (t->a.work == WORK_CLASS);
-    memset(&tm, 0, sizeof tm);
-    memset(&cm, 0, sizeof cm);
     busy_read(&before);
 
     if (is_class) {
-        class_mem_reset_colored(&cm, &rng);
-        class_run_arm(&cm, &t->b, t->a.seed ^ 0x123456789abcdef0ull, 0);
-        class_run_arm(&cm, &t->a, t->a.seed ^ 0x0fedcba987654321ull, 0);
+        class_mem_prepare(&worker_cm, t->a.family, &rng);
+        class_run_arm(&worker_cm, &t->b, t->a.seed ^ 0x123456789abcdef0ull, 0);
+        class_run_arm(&worker_cm, &t->a, t->a.seed ^ 0x0fedcba987654321ull, 0);
     } else {
-        trace_mem_reset_colored(&tm, t->a.big, &rng);
-        trace_run_arm(&tm, &t->b, 0);
-        trace_run_arm(&tm, &t->a, 0);
+        trace_mem_reset_colored(&worker_tm, t->a.big, &rng);
+        trace_run_arm(&worker_tm, &t->b, 0);
+        trace_run_arm(&worker_tm, &t->a, 0);
     }
 
     int retries = 0;
@@ -3779,13 +3776,13 @@ static void run_accept_one(void *ctx, int idx) {
                 struct spec wa = t->a, wb = t->b;
                 wa.bytes = 4u << 20;
                 wb.bytes = 4u << 20;
-                class_mem_reset_colored(&cm, &rng);
-                class_run_arm(&cm, &wb, t->a.seed ^ (uint64_t)blocks, 0);
-                class_run_arm(&cm, &wa, t->a.seed ^ (uint64_t)blocks, 0);
+                class_mem_prepare(&worker_cm, t->a.family, &rng);
+                class_run_arm(&worker_cm, &wb, t->a.seed ^ (uint64_t)blocks, 0);
+                class_run_arm(&worker_cm, &wa, t->a.seed ^ (uint64_t)blocks, 0);
             } else {
-                trace_mem_reset_colored(&tm, t->a.big, &rng);
-                trace_run_arm(&tm, &t->b, 1);
-                trace_run_arm(&tm, &t->a, 1);
+                trace_mem_reset_colored(&worker_tm, t->a.big, &rng);
+                trace_run_arm(&worker_tm, &t->b, 1);
+                trace_run_arm(&worker_tm, &t->a, 1);
             }
 
             epoch_at = blocks;
@@ -3799,7 +3796,7 @@ static void run_accept_one(void *ctx, int idx) {
         uint64_t m0 = mono_ns(), c0 = now_ns();
 
         if (!is_class && !stand_after) {
-            b_stand = trace_run_arm(&tm, &t->stand, 0);
+            b_stand = trace_run_arm(&worker_tm, &t->stand, 0);
         }
 
         for (int pair = 0; pair < 2; pair++) {
@@ -3807,11 +3804,11 @@ static void run_accept_one(void *ctx, int idx) {
             uint64_t one, two;
 
             if (is_class) {
-                one = class_run_arm(&cm, left ? &t->a : &t->b, bseed, 0);
-                two = class_run_arm(&cm, left ? &t->b : &t->a, bseed, 0);
+                one = class_run_arm(&worker_cm, left ? &t->a : &t->b, bseed, 0);
+                two = class_run_arm(&worker_cm, left ? &t->b : &t->a, bseed, 0);
             } else {
-                one = trace_run_arm(&tm, left ? &t->a : &t->b, 0);
-                two = trace_run_arm(&tm, left ? &t->b : &t->a, 0);
+                one = trace_run_arm(&worker_tm, left ? &t->a : &t->b, 0);
+                two = trace_run_arm(&worker_tm, left ? &t->b : &t->a, 0);
             }
 
             uint64_t took_ours = left ? one : two;
@@ -3822,7 +3819,7 @@ static void run_accept_one(void *ctx, int idx) {
         }
 
         if (!is_class && stand_after) {
-            b_stand = trace_run_arm(&tm, &t->stand, 0);
+            b_stand = trace_run_arm(&worker_tm, &t->stand, 0);
         }
 
         if (was_preempted(m0, c0) && retries < 6) {
@@ -3881,12 +3878,6 @@ static void run_accept_one(void *ctx, int idx) {
         t->out_res->stand_ns = last_empty;
         t->out_res->runs = blocks * 2;
         t->out_res->valid = 1;
-    }
-
-    if (is_class) {
-        class_mem_close(&cm);
-    } else {
-        trace_mem_close(&tm);
     }
 
     busy_report(t->name, &before);

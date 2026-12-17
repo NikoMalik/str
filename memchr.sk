@@ -65,7 +65,100 @@ comptime if isa < avx2 {
 
         return null
     }
+} else if isa == avx2 {
+    @kernel(chr, 4..63)
+    pub fn chr_loop(s: *const u8, c: u8, n: usize) -> *void {
+        var lim = n
 
+        if lim > PTRDIFF_MAX {
+            lim = PTRDIFF_MAX
+        }
+
+        let v = v32.splat(i8(c))
+        let end = s + lim
+        var a = align_down(s + 32, 32)
+
+        while (usize(a) & 127) && a < end {
+            let m = v32.loada(a).eq(v).movemask()
+
+            if m {
+                let r = a + usize(ctz(m))
+                return select(r < end, r, null)
+            }
+
+            a += 32
+        }
+
+        while a < end {
+            let e0 = v32.loada(a).eq(v)
+            let e1 = v32.loada(a + 32).eq(v)
+            let e2 = v32.loada(a + 64).eq(v)
+            let e3 = v32.loada(a + 96).eq(v)
+            let e = pack4(e0, e1, e2, e3)
+
+            if ((e0 | e1) | (e2 | e3)).movemask() {
+                comptime for j in 0..3 {
+                    let m = e[j].movemask()
+
+                    if m {
+                        return simd_found_before(a + (j * 32 + usize(ctz(m))), end)
+                    }
+                }
+
+                return simd_found_before(a + (96 + usize(ctz(e3.movemask()))), end)
+            }
+
+            a += 128
+        }
+
+        return null
+    }
+} else {
+    @kernel(chr, 4..63)
+    pub fn chr_loop(s: *const u8, c: u8, n_in: usize) -> *void {
+        var n = n_in
+
+        if n > PTRDIFF_MAX {
+            n = PTRDIFF_MAX
+        }
+
+        let v = vec.splat(i8(c))
+        let end = s + n
+        let from = align_down(s + 32, 16)
+        var a = align_down(from, isa.BYTES)
+        var m = (vec.loada(a) == v).clear_low(from - a)
+
+        if m.any() {
+            return simd_found_before(a + m.first(), end)
+        }
+
+        a += isa.BYTES
+
+        while (usize(a) & (isa.PACK4_BYTES - 1)) && a < end {
+            m = vec.loada(a) == v
+
+            if m.any() {
+                return simd_found_before(a + m.first(), end)
+            }
+
+            a += isa.BYTES
+        }
+
+        while a < end {
+            let x = pack4.loada(a) ^ v
+
+            if x.any_zero() {
+                return simd_found_before(a + x.first_zero(), end)
+            }
+
+            a += isa.PACK4_BYTES
+        }
+
+        return null
+    }
+}
+
+comptime if isa < avx2 {
     pub fn memchr(p: *const void, c: i32, n: usize) -> *void {
         let s: *const u8 = p
         let v = v16.splat(i8(c))
@@ -115,99 +208,6 @@ comptime if isa < avx2 {
         return call_chr(s, u8(c), n)
     }
 } else {
-    comptime if isa == avx2 {
-        @kernel(chr, 4..63)
-        pub fn chr_loop(s: *const u8, c: u8, n: usize) -> *void {
-            var lim = n
-
-            if lim > PTRDIFF_MAX {
-                lim = PTRDIFF_MAX
-            }
-
-            let v = v32.splat(i8(c))
-            let end = s + lim
-            var a = align_down(s + 32, 32)
-
-            while (usize(a) & 127) && a < end {
-                let m = v32.loada(a).eq(v).movemask()
-
-                if m {
-                    let r = a + usize(ctz(m))
-                    return select(r < end, r, null)
-                }
-
-                a += 32
-            }
-
-            while a < end {
-                let e0 = v32.loada(a).eq(v)
-                let e1 = v32.loada(a + 32).eq(v)
-                let e2 = v32.loada(a + 64).eq(v)
-                let e3 = v32.loada(a + 96).eq(v)
-                let e = pack4(e0, e1, e2, e3)
-
-                if ((e0 | e1) | (e2 | e3)).movemask() {
-                    comptime for j in 0..3 {
-                        let m = e[j].movemask()
-
-                        if m {
-                            return simd_found_before(a + (j * 32 + usize(ctz(m))), end)
-                        }
-                    }
-
-                    return simd_found_before(a + (96 + usize(ctz(e3.movemask()))), end)
-                }
-
-                a += 128
-            }
-
-            return null
-        }
-    } else {
-        @kernel(chr, 4..63)
-        pub fn chr_loop(s: *const u8, c: u8, n_in: usize) -> *void {
-            var n = n_in
-
-            if n > PTRDIFF_MAX {
-                n = PTRDIFF_MAX
-            }
-
-            let v = vec.splat(i8(c))
-            let end = s + n
-            let from = align_down(s + 32, 16)
-            var a = align_down(from, isa.BYTES)
-            var m = (vec.loada(a) == v).clear_low(from - a)
-
-            if m.any() {
-                return simd_found_before(a + m.first(), end)
-            }
-
-            a += isa.BYTES
-
-            while (usize(a) & (isa.PACK4_BYTES - 1)) && a < end {
-                m = vec.loada(a) == v
-
-                if m.any() {
-                    return simd_found_before(a + m.first(), end)
-                }
-
-                a += isa.BYTES
-            }
-
-            while a < end {
-                let x = pack4.loada(a) ^ v
-
-                if x.any_zero() {
-                    return simd_found_before(a + x.first_zero(), end)
-                }
-
-                a += isa.PACK4_BYTES
-            }
-
-            return null
-        }
-    }
-
     pub fn memchr(p: *const void, c: i32, n: usize) -> *void {
         let s: *const u8 = p
         let v = vec.splat(i8(c))

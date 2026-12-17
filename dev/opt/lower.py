@@ -244,7 +244,7 @@ class Lower:
                 addr = self.address(item)
                 self.store(addr, self.convert(val, item.type, item.type), item.type)
             return vals[0] if vals else None
-        if k in ('tuple', 'pack_load', 'pack_splat', 'pack_op'):
+        if k in ('tuple', 'pack_load', 'pack_splat', 'pack_make', 'pack_op'):
             vals = self.multi_values(e)
             return vals[0] if vals else None
         if k in ('tuple_get', 'pack_get'):
@@ -564,6 +564,8 @@ class Lower:
         if k == 'pack_splat':
             v = self.expr(e.args[0])
             return [v] * ty.count
+        if k == 'pack_make':
+            return [self.expr(a) for a in e.args]
         if k == 'pack_op':
             lhs_vals = self.multi_values(e.args[0])
             rhs = e.args[1]

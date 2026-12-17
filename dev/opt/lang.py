@@ -7,7 +7,6 @@ from pathlib import Path
 from . import ctype as T
 from .builtins import BUILTINS
 from .ast import Decl, Expr, Init, Stmt, Unit, cast, const, decay
-from .pp import preprocess
 from .source import Error, Token, literal
 
 _TOKEN = re.compile(
@@ -58,7 +57,12 @@ ISA_CONF = {
 }
 UNIT_STEMS = {'sse2', 'sse42', 'avx2', 'evex', 'evex512', 'dispatch', 'derived'}
 ISA_UNITS = ('sse2', 'sse42', 'avx2', 'evex', 'evex512')
+ISA_RANK = {name: idx for idx, name in enumerate(ISA_UNITS)}
 NON_KERNEL_STEMS = {'common', 'dispatch', 'derived', 'configs', 'spec'}
+
+
+class _IsaRank(int):
+    """Sentinel int subtype for ISA tier comparisons (isa < avx2, isa == evex512)."""
 
 
 def mangle_isa(name, isa):
@@ -70,30 +74,22 @@ def mangle_isa(name, isa):
     return name + '_' + isa
 
 
-def lex_sk_lines(source_lines):
-    if not source_lines:
-        return []
-    text = '\n'.join(sl.text for sl in source_lines)
+def lex_sk(text, path='<string>'):
     tokens = []
-    line_idx, col, pos = 0, 1, 0
-    n_lines = len(source_lines)
+    line, col, pos = 1, 1, 0
+    path = str(path)
     while pos < len(text):
-        sl = source_lines[line_idx if line_idx < n_lines else n_lines - 1]
         m = _TOKEN.match(text, pos)
         if m is None:
-            Token('', text[pos], sl.path, sl.line, col, sl.context).error('unrecognized character %r' % text[pos])
+            Token('', text[pos], path, line, col).error('unrecognized character %r' % text[pos])
         kind, value = m.lastgroup, m.group()
         if kind not in ('space', 'newline', 'comment'):
-            tokens.append(Token(kind, value, sl.path, sl.line, col, sl.context))
+            tokens.append(Token(kind, value, path, line, col))
         count = value.count('\n')
-        line_idx += count
+        line += count
         col = len(value.rsplit('\n', 1)[-1]) + 1 if count else col + len(value)
         pos = m.end()
     return tokens
-
-
-def lex_sk(text, path='<string>'):
-    return lex_sk_lines(preprocess(text, path=str(path)))
 
 
 def parse_number(token):
@@ -148,6 +144,8 @@ class SKParser:
         self.definitions = []
         self.scopes = [{}]
         self.file_scopes = {}
+        self.comptime_env = []
+        self.comptime_specs = {}
         self.lazy_bodies = {}
         self.parsed_bodies = set()
         self.work_bodies = []
@@ -206,7 +204,145 @@ class SKParser:
         if decl in self.lazy_bodies and decl not in self.parsed_bodies:
             fpath, toks, body_idx, req_tok_groups = self.lazy_bodies[decl]
             self.parsed_bodies.add(decl)
-            self.work_bodies.append((fpath, toks, body_idx, decl, self.unit_isa, None, req_tok_groups))
+            self.work_bodies.append((fpath, toks, body_idx, decl, self.unit_isa, None, req_tok_groups, None))
+
+    def lookup_comptime(self, name):
+        for env in reversed(self.comptime_env):
+            if name in env:
+                return env[name]
+        return None
+
+    def isa_attr(self, attr_tok):
+        _, w, evex = ISA_CONF[self.active_isa]
+        rank = ISA_RANK[self.active_isa]
+        table = {
+            'BYTES': (w, T.ULONG),
+            'PACK2_BYTES': (2 * w, T.ULONG),
+            'PACK4_BYTES': (4 * w, T.ULONG),
+            'EVEX': (evex, T.BOOL),
+            'AVX512': (evex, T.BOOL),
+            'AVX2': (rank >= 2, T.BOOL),
+            'SSE42': (rank >= 1, T.BOOL),
+            'RANK': (rank, T.INT),
+        }
+        res = table.get(attr_tok.text)
+        if res is None:
+            attr_tok.error('unknown isa attribute .' + attr_tok.text)
+        return res
+
+    def eval_comptime(self, prec=1):
+        t = self.token
+        self.i += 1
+        if t.kind == 'number':
+            val, _ = parse_number(t)
+            lhs = val
+        elif t.text == 'true':
+            lhs = True
+        elif t.text == 'false':
+            lhs = False
+        elif t.text == '(':
+            lhs = self.eval_comptime()
+            self.expect(')')
+        elif t.text in ('!', '~', '+', '-'):
+            v = self.eval_comptime(15)
+            if isinstance(v, _IsaRank):
+                t.error('cannot apply %r to ISA value' % t.text)
+            if t.text == '!':
+                lhs = not bool(v)
+            elif t.text == '~':
+                lhs = ~int(v)
+            elif t.text == '+':
+                lhs = +int(v)
+            else:
+                lhs = -int(v)
+        elif t.text == 'defined' and self.token.text == '(':
+            self.expect('(')
+            flag = self.ident().text
+            self.expect(')')
+            lhs = flag in self.defines
+        elif t.text == 'isa':
+            if self.take('.'):
+                lhs, _ = self.isa_attr(self.ident())
+            else:
+                lhs = _IsaRank(ISA_RANK[self.active_isa])
+        elif t.text in ISA_RANK:
+            lhs = _IsaRank(ISA_RANK[t.text])
+        elif t.text in self.types and self.types[t.text].kind in ('vector', 'pack') and self.token.text == '.':
+            e = self.type_assoc(t)
+            v = const(e)
+            if v is None:
+                t.error('non-constant compile-time expression')
+            lhs = bool(v) if e.type == T.BOOL else v
+        elif t.kind == 'ident':
+            ct = self.lookup_comptime(t.text)
+            if ct is not None:
+                lhs = ct[0]
+            else:
+                d = self.lookup(t.text)
+                if d is not None and ('const_val' in d.storage or 'enum' in d.storage):
+                    lhs = bool(d.init) if d.type == T.BOOL else d.init
+                else:
+                    t.error('unknown compile-time identifier %r' % t.text)
+        else:
+            t.error('expected compile-time expression, got %r' % t.text)
+
+        ct_prec = {
+            '||': 4, '&&': 5, '|': 6, '^': 7, '&': 8,
+            '==': 9, '!=': 9, '<': 10, '>': 10, '<=': 10, '>=': 10,
+            '<<': 11, '>>': 11, '+': 12, '-': 12, '*': 13, '/': 13, '%': 13,
+        }
+        while True:
+            op = self.token
+            p = ct_prec.get(op.text, -1)
+            if p < prec:
+                break
+            self.i += 1
+            rhs = self.eval_comptime(p + 1)
+            is_isa_l, is_isa_r = isinstance(lhs, _IsaRank), isinstance(rhs, _IsaRank)
+            if is_isa_l or is_isa_r:
+                if not (is_isa_l and is_isa_r) or op.text not in ('==', '!=', '<', '<=', '>', '>='):
+                    op.error('invalid ISA comparison %r' % op.text)
+            if op.text == '||':
+                lhs = bool(lhs) or bool(rhs)
+            elif op.text == '&&':
+                lhs = bool(lhs) and bool(rhs)
+            elif op.text == '==':
+                lhs = (lhs == rhs)
+            elif op.text == '!=':
+                lhs = (lhs != rhs)
+            elif op.text == '<':
+                lhs = (lhs < rhs)
+            elif op.text == '<=':
+                lhs = (lhs <= rhs)
+            elif op.text == '>':
+                lhs = (lhs > rhs)
+            elif op.text == '>=':
+                lhs = (lhs >= rhs)
+            elif op.text == '|':
+                lhs = int(lhs) | int(rhs)
+            elif op.text == '^':
+                lhs = int(lhs) ^ int(rhs)
+            elif op.text == '&':
+                lhs = int(lhs) & int(rhs)
+            elif op.text == '<<':
+                lhs = int(lhs) << int(rhs)
+            elif op.text == '>>':
+                lhs = int(lhs) >> int(rhs)
+            elif op.text == '+':
+                lhs = int(lhs) + int(rhs)
+            elif op.text == '-':
+                lhs = int(lhs) - int(rhs)
+            elif op.text == '*':
+                lhs = int(lhs) * int(rhs)
+            elif op.text == '/':
+                if int(rhs) == 0:
+                    op.error('compile-time division by zero')
+                lhs = int(lhs) // int(rhs)
+            elif op.text == '%':
+                if int(rhs) == 0:
+                    op.error('compile-time modulo by zero')
+                lhs = int(lhs) % int(rhs)
+        return lhs
 
     def lookup(self, name):
         for s in reversed(self.scopes[1:]):
@@ -290,19 +426,18 @@ class SKParser:
         for p in paths:
             self.dependencies.add(p)
 
-        def load_tokens(p, text=None, isa_override=None):
+        def load_tokens(p, text=None):
             src_text = p.read_text() if text is None else text
-            target_isa = isa_override or self.unit_isa
-            slines = preprocess(src_text, path=str(p), defines=self._raw_defines, unit=self.unit_name, isa=target_isa)
-            return [*lex_sk_lines(slines), Token('eof', '', str(p))]
+            return [*lex_sk(src_text, path=str(p)), Token('eof', '', str(p))]
 
         sources = []
         extern_kernel_sources = []
         for p in paths:
             is_kernel_file = p.stem not in NON_KERNEL_STEMS and p.stem not in UNIT_STEMS
             if is_kernel_file and self.unit_name in ('dispatch', 'derived'):
+                toks = load_tokens(p)
                 for u in ISA_UNITS:
-                    extern_kernel_sources.append((p, u, load_tokens(p, isa_override=u)))
+                    extern_kernel_sources.append((p, u, toks))
             else:
                 sources.append((p, load_tokens(p)))
         has_configs = any(p.stem == 'configs' for p, _ in sources)
@@ -329,6 +464,30 @@ class SKParser:
         self._extern_kernel_sources = extern_kernel_sources
         return sources, owned, has_configs
 
+    def _scan_comptime_if(self, walk):
+        taken = False
+        while True:
+            cond = bool(self.eval_comptime())
+            if not taken and cond:
+                taken = True
+                self.expect('{')
+                walk()
+                self.expect('}')
+            else:
+                self.skip_balanced('{', '}')
+            if not self.take('else'):
+                break
+            self.take('comptime')
+            if self.take('if'):
+                continue
+            if not taken:
+                self.expect('{')
+                walk()
+                self.expect('}')
+            else:
+                self.skip_balanced('{', '}')
+            break
+
     def _scan_file(self, fpath, toks):
         self.current_file, self.tokens, self.i = fpath, toks, 0
         items = []
@@ -337,22 +496,11 @@ class SKParser:
             while self.token.kind != 'eof' and self.token.text != '}':
                 if self.take(';'):
                     continue
-                if self.take('when'):
-                    neg = bool(self.take('!'))
-                    flag = self.ident().text
-                    active = (flag not in self.defines) if neg else (flag in self.defines)
-                    if not active:
-                        self.skip_balanced('{', '}')
-                    else:
-                        self.expect('{')
-                        walk()
-                        self.expect('}')
+                if self.take('comptime'):
+                    self.expect('if')
+                    self._scan_comptime_if(walk)
                     continue
                 attrs = self.parse_attrs()
-                when = attrs.pop('when', None)
-                if not self.eval_when(when):
-                    self.skip_item()
-                    continue
                 is_pub = bool(self.take('pub'))
                 is_ext = bool(self.take('extern'))
                 is_internal = attrs.pop('internal', False)
@@ -449,23 +597,18 @@ class SKParser:
                 if kind != 'fn' or not (is_pub or is_internal) or attrs.get('always_inline') or attrs.get('spec'):
                     continue
                 self.current_file, self.tokens, self.i = fpath, toks, start
-                target = attrs.pop('target', None)
-                if target:
-                    if target[0] != target_isa:
-                        continue
-                    self.set_active_isa(target[0], target[1])
                 fn_name, fn_ty, name, params, fn_attrs, _, _ = self._parse_fn_sig(attrs)
-                mangled = fn_name if target else mangle_isa(fn_name, target_isa)
+                if any(p.attrs.get('comptime') for p in params):
+                    continue
+                mangled = mangle_isa(fn_name, target_isa)
                 d = self.bind(Decl(mangled, fn_ty, name, frozenset({'extern'}), fn_attrs, params))
                 if d not in self.declarations:
                     self.declarations.append(d)
                 # Also expose unmangled extern alias for universal ICF-deduped kernels (e.g. copy_of_rep, fill_rep).
-                if not target and fn_name != mangled and fn_name not in self.scopes[0]:
+                if fn_name != mangled and fn_name not in self.scopes[0]:
                     du = self.bind(Decl(fn_name, fn_ty, name, frozenset({'extern'}), fn_attrs, params))
                     if du not in self.declarations:
                         self.declarations.append(du)
-                if target:
-                    self.set_active_isa(target_isa)
         self.set_active_isa(self.unit_isa)
         for idx, (fpath, toks, attrs, is_pub, is_ext, is_internal, kind, start) in enumerate(items):
             if idx in handled_consts or kind in ('enum', 'type', 'struct'):
@@ -510,12 +653,16 @@ class SKParser:
             self.current_file, self.tokens, self.i = fpath, toks, start
             self.parse_global(storage, attrs, readonly)
 
-        # Pass 2B: owned / matching @target function bodies + demand-loaded shared helpers.
+        # Pass 2B: owned function bodies + demand-loaded shared helpers + comptime specializations.
         while self.work_bodies:
-            fpath, toks, body_idx, decl, target_isa, opt_w, req_tok_groups = self.work_bodies.pop(0)
+            fpath, toks, body_idx, decl, target_isa, opt_w, req_tok_groups, ct_env = self.work_bodies.pop(0)
             self.current_file, self.tokens, self.i = fpath, toks, body_idx
             self.set_active_isa(target_isa, opt_w)
+            if ct_env:
+                self.comptime_env.append(ct_env)
             self._parse_fn_body(decl, req_tok_groups)
+            if ct_env:
+                self.comptime_env.pop()
         self.set_active_isa(self.unit_isa)
         self.current_file = self.path
         return Unit(str(self.path), self.declarations, self.records, self.dependencies, self.definitions)
@@ -548,12 +695,6 @@ class SKParser:
                 v = const(e)
                 self.expect(')')
                 attrs['nounroll'] = (v == 1)
-            elif name.text == 'when':
-                self.expect('(')
-                neg = bool(self.take('!'))
-                flag = self.ident().text
-                self.expect(')')
-                attrs['when'] = (flag, neg)
             elif name.text == 'kernel':
                 self.expect('(')
                 fam = self.ident().text
@@ -563,21 +704,6 @@ class SKParser:
                 hi = const(self.expr())
                 self.expect(')')
                 attrs['kernel'] = (fam, lo, hi)
-            elif name.text == 'target':
-                self.expect('(')
-                iname = self.ident()
-                if iname.text not in ISA_CONF:
-                    iname.error('unknown ISA %r in @target' % iname.text)
-                opt_w = None
-                if self.take(':'):
-                    if self.token.text == 'W' and self.tokens[self.i + 1].text == '=':
-                        self.i += 2
-                    we = self.expr()
-                    opt_w = const(we)
-                    if opt_w not in (16, 32, 64):
-                        we.token.error('@target width must be 16, 32, or 64')
-                self.expect(')')
-                attrs['target'] = (iname.text, opt_w)
             elif name.text == 'requires':
                 self.expect('(')
                 start = self.i
@@ -616,14 +742,9 @@ class SKParser:
                 name.error('unknown attribute @' + name.text)
         return attrs
 
-    def eval_when(self, when):
-        if when is None:
-            return True
-        flag, neg = when
-        have = flag in self.defines
-        return (not have) if neg else have
-
     def skip_balanced(self, open_tok, close_tok):
+        if self.token.text != open_tok:
+            self.token.error('expected %r, got %r' % (open_tok, self.token.text))
         depth = 0
         while self.token.kind != 'eof':
             if self.token.text == open_tok:
@@ -655,7 +776,7 @@ class SKParser:
                 continue
             if self.take(';'):
                 return
-            if self.i > start_i and t in ('fn', 'pub', 'extern', 'var', 'const', 'struct', 'enum', 'type', 'when', '@') and self.token.line != self.prev().line:
+            if self.i > start_i and t in ('fn', 'pub', 'extern', 'var', 'const', 'struct', 'enum', 'type', 'comptime', '@') and self.token.line != self.prev().line:
                 return
             self.i += 1
 
@@ -793,31 +914,6 @@ class SKParser:
         return conds, disjoint, param_aligns
 
     def _pass1_fn(self, fpath, toks, start, attrs, storage, is_pub, is_internal, is_owned):
-        target = attrs.pop('target', None)
-        if target:
-            target_isa, opt_w = target
-            saved_isa = (self.active_isa, self.active_w)
-            self.set_active_isa(target_isa, opt_w)
-            fn_name, fn_ty, name, params, fn_attrs, req_tok_groups, has_body = self._parse_fn_sig(attrs)
-            if self.unit_name in UNIT_STEMS:
-                want_body = (self.unit_name == target_isa)
-            else:
-                want_body = (fpath == self.path and target_isa == self.unit_isa)
-            if has_body and want_body:
-                d = self.bind(Decl(fn_name, fn_ty, name, storage, fn_attrs, params))
-                if d not in self.declarations:
-                    self.declarations.append(d)
-                d.params = params
-                self.parsed_bodies.add(d)
-                self.work_bodies.append((fpath, toks, self.i, d, target_isa, opt_w, req_tok_groups))
-            else:
-                ext_storage = (storage - {'static', 'inline'}) | {'extern'}
-                d = self.bind(Decl(fn_name, fn_ty, name, frozenset(ext_storage), fn_attrs, params))
-                if d not in self.declarations:
-                    self.declarations.append(d)
-            self.set_active_isa(saved_isa[0], saved_isa[1])
-            return
-
         if attrs.get('spec'):
             if self.unit_name != 'sse2' and not is_owned:
                 return
@@ -828,13 +924,23 @@ class SKParser:
                     self.declarations.append(d)
                 d.params = params
                 self.parsed_bodies.add(d)
-                self.work_bodies.append((fpath, toks, self.i, d, self.unit_isa, None, req_tok_groups))
+                self.work_bodies.append((fpath, toks, self.i, d, self.unit_isa, None, req_tok_groups, None))
             return
 
         if not is_owned and not is_pub and not is_internal and fpath.stem in UNIT_STEMS:
             return
 
         fn_name, fn_ty, name, params, fn_attrs, req_tok_groups, has_body = self._parse_fn_sig(attrs)
+        if any(p.attrs.get('comptime') for p in params):
+            if not has_body:
+                name.error('comptime function %s must have a body' % fn_name)
+            if not fn_attrs.get('always_inline'):
+                name.error('comptime function %s must be @inline' % fn_name)
+            fn_attrs['comptime_template'] = (fpath, toks, self.i, params, fn_ty.base, dict(fn_attrs), req_tok_groups)
+            scope = self.scopes[0] if is_pub else self.file_scopes.setdefault(fpath, {})
+            self.bind(Decl(fn_name, fn_ty, name, frozenset({'static', 'inline'}), fn_attrs, params), scope=scope)
+            return
+
         if not has_body:
             d = self.bind(Decl(fn_name, fn_ty, name, storage | {'extern'}, fn_attrs, params))
             if d not in self.declarations:
@@ -861,7 +967,7 @@ class SKParser:
                     self.scopes[0].setdefault(fn_name, d)
                 d.params = params
                 self.parsed_bodies.add(d)
-                self.work_bodies.append((fpath, toks, self.i, d, self.unit_isa, None, req_tok_groups))
+                self.work_bodies.append((fpath, toks, self.i, d, self.unit_isa, None, req_tok_groups, None))
                 return
             if is_owned:
                 d = self.bind(Decl(fn_name, fn_ty, name, storage, fn_attrs, params))
@@ -869,7 +975,7 @@ class SKParser:
                     self.declarations.append(d)
                 d.params = params
                 self.parsed_bodies.add(d)
-                self.work_bodies.append((fpath, toks, self.i, d, self.unit_isa, None, req_tok_groups))
+                self.work_bodies.append((fpath, toks, self.i, d, self.unit_isa, None, req_tok_groups, None))
             else:
                 ext_storage = (storage - {'static', 'inline'}) | {'extern'}
                 d = self.bind(Decl(fn_name, fn_ty, name, frozenset(ext_storage), fn_attrs, params))
@@ -884,7 +990,7 @@ class SKParser:
         d.params = params
         if is_owned:
             self.parsed_bodies.add(d)
-            self.work_bodies.append((fpath, toks, self.i, d, self.unit_isa, None, req_tok_groups))
+            self.work_bodies.append((fpath, toks, self.i, d, self.unit_isa, None, req_tok_groups, None))
         else:
             self.lazy_bodies[d] = (fpath, toks, self.i, req_tok_groups)
 
@@ -895,6 +1001,7 @@ class SKParser:
         params = []
         if not self.take(')'):
             while True:
+                is_ct = bool(self.take('comptime'))
                 ptok = self.token
                 if self.token.kind == 'ident' and self.tokens[self.i + 1].text == ':':
                     pname = self.ident().text
@@ -904,6 +1011,12 @@ class SKParser:
                 raw_pty = self.parse_type()
                 p_attrs = {'noalias': True} if 'noalias' in raw_pty.qualifiers else {}
                 pty = raw_pty.decay()
+                if is_ct:
+                    if not pname:
+                        ptok.error('comptime parameter must be named')
+                    if pty.kind != 'int':
+                        ptok.error('comptime parameter %s must have integer or bool type' % pname)
+                    p_attrs['comptime'] = True
                 params.append(Decl(pname, pty, ptok, attrs=p_attrs))
                 if self.take(')'):
                     break
@@ -1172,11 +1285,17 @@ class SKParser:
             return [*pragmas, *(inner if isinstance(inner, list) else [inner])]
         must_tail = attrs.pop('must_tail', None)
         if must_tail is not None and (
-            t.text in ('if', 'while', 'loop', 'do', 'for', 'let', 'var', 'break', 'continue', 'goto', 'likely', 'unlikely')
+            t.text in ('if', 'while', 'loop', 'do', 'for', 'comptime', 'let', 'var', 'break', 'continue', 'goto', 'likely', 'unlikely')
             or (t.text in ('assume', 'pin') and self.tokens[self.i + 1].text == '(')
             or (t.kind == 'ident' and self.tokens[self.i + 1].text == ':')
         ):
             must_tail.error('@tail only applies to return or call statement')
+        if self.take('comptime'):
+            if self.take('if'):
+                return self._parse_comptime_if_stmt(t)
+            if self.take('for'):
+                return self._parse_comptime_for_stmt(t)
+            t.error("expected 'if' or 'for' after 'comptime'")
         hint = None
         if t.text in ('likely', 'unlikely') and self.tokens[self.i + 1].text == 'if':
             hint = t.text
@@ -1289,6 +1408,145 @@ class SKParser:
                 must_tail.error('@tail cannot be used with tuple return')
         self.take(';')
         return Stmt('expr', t, (e,), value=must_tail)
+
+    def _parse_comptime_if_stmt(self, t):
+        result = None
+        while True:
+            cond = bool(self.eval_comptime())
+            if result is None and cond:
+                result = self.block(new_scope=True)
+            else:
+                self.skip_balanced('{', '}')
+            if not self.take('else'):
+                break
+            self.take('comptime')
+            if self.take('if'):
+                continue
+            if result is None:
+                result = self.block(new_scope=True)
+            else:
+                self.skip_balanced('{', '}')
+            break
+        return result if result is not None else Stmt('empty', t)
+
+    def _parse_comptime_item(self):
+        if self.take('('):
+            tup = []
+            if not self.take(')'):
+                while True:
+                    tup.append(self._parse_comptime_item())
+                    if self.take(')'):
+                        break
+                    self.expect(',')
+                    if self.take(')'):
+                        break
+            return tuple(tup)
+        v = self.eval_comptime()
+        if isinstance(v, _IsaRank):
+            self.prev().error('cannot iterate over ISA rank values')
+        return v
+
+    def _parse_comptime_for_stmt(self, t):
+        vars_ = [self.ident()]
+        while self.take(','):
+            vars_.append(self.ident())
+        self.expect('in')
+        if self.take('('):
+            items = []
+            if not self.take(')'):
+                while True:
+                    items.append(self._parse_comptime_item())
+                    if self.take(')'):
+                        break
+                    self.expect(',')
+                    if self.take(')'):
+                        break
+        else:
+            lo = self.eval_comptime()
+            self.expect('..')
+            hi = self.eval_comptime()
+            if isinstance(lo, (_IsaRank, bool)) or isinstance(hi, (_IsaRank, bool)):
+                t.error('comptime for range bounds must be integers')
+            items = list(range(int(lo), int(hi)))
+        body_start = self.i
+        self.skip_balanced('{', '}')
+        body_end = self.i
+        blocks = []
+        for item in items:
+            env = {}
+            if len(vars_) == 1:
+                vals = (item,)
+            else:
+                if not isinstance(item, tuple) or len(item) != len(vars_):
+                    t.error('comptime for destructuring mismatch: expected %d values' % len(vars_))
+                vals = item
+            for vt, val in zip(vars_, vals):
+                if isinstance(val, tuple):
+                    vt.error('nested tuple binding not supported in comptime for')
+                vty = T.BOOL if isinstance(val, bool) else T.integer_type(str(val), int(val))
+                env[vt.text] = (val, vty)
+            self.i = body_start
+            self.comptime_env.append(env)
+            blocks.append(self.block(new_scope=True))
+            self.comptime_env.pop()
+        self.i = body_end
+        return Stmt('block', t, tuple(blocks)) if blocks else Stmt('empty', t)
+
+    def _call_comptime_fn(self, tmpl_decl, op):
+        tfpath, ttoks, tbody_idx, all_params, ret_ty, tattrs, treq_toks = tmpl_decl.attrs['comptime_template']
+        self.expect('(')
+        rt_args = []
+        ct_vals = []
+        ct_env = {}
+        idx = 0
+        if not self.take(')'):
+            while True:
+                if idx >= len(all_params):
+                    op.error('expected %d arguments, got more' % len(all_params))
+                p = all_params[idx]
+                if p.attrs.get('comptime'):
+                    val = self.eval_comptime()
+                    if isinstance(val, _IsaRank):
+                        self.prev().error('comptime parameter %s cannot receive an ISA value' % p.name)
+                    if p.type == T.BOOL:
+                        val = bool(val)
+                    else:
+                        if isinstance(val, bool):
+                            self.prev().error('comptime parameter %s expects integer, got bool' % p.name)
+                        val = T.convert_integer(int(val), p.type)
+                    ct_vals.append((p.name, val))
+                    ct_env[p.name] = (val, p.type)
+                else:
+                    rt_args.append(cast(self.expr(), p.type))
+                idx += 1
+                if self.take(')'):
+                    break
+                self.expect(',')
+        if idx != len(all_params):
+            op.error('expected %d arguments, got %d' % (len(all_params), idx))
+        spec_key = (tmpl_decl, tuple(ct_vals), self.active_isa, self.active_w)
+        spec_decl = self.comptime_specs.get(spec_key)
+        if spec_decl is None:
+            rt_params = []
+            old_to_new = {}
+            for pidx, p in enumerate(all_params):
+                if not p.attrs.get('comptime'):
+                    old_to_new[pidx] = len(rt_params)
+                    rt_params.append(Decl(p.name, p.type, p.token, attrs=dict(p.attrs)))
+            spec_attrs = {k: v for k, v in tattrs.items() if k != 'comptime_template'}
+            if 'returns_param' in spec_attrs:
+                old_rp = spec_attrs['returns_param']
+                if old_rp not in old_to_new:
+                    op.error('@returns cannot refer to a comptime parameter')
+                spec_attrs['returns_param'] = old_to_new[old_rp]
+            spec_name = '%s__ct_%d' % (tmpl_decl.name, len(self.comptime_specs))
+            spec_ty = T.function(ret_ty, [p.type for p in rt_params])
+            spec_decl = Decl(spec_name, spec_ty, tmpl_decl.token, frozenset({'static', 'inline'}), spec_attrs, rt_params)
+            self.declarations.append(spec_decl)
+            self.comptime_specs[spec_key] = spec_decl
+            self.work_bodies.append((tfpath, ttoks, tbody_idx, spec_decl, self.active_isa, self.active_w, treq_toks, ct_env))
+        callee = decay(Expr('var', spec_decl.type, op, value=spec_decl))
+        return Expr('call', ret_ty, op, (callee, *rt_args), None)
 
     def parse_for(self, t):
         self.scopes.append({})
@@ -1878,6 +2136,17 @@ class SKParser:
             if len(args) != 1:
                 t.error('%s(...) cast expects 1 argument' % t.text)
             lhs = cast(args[0], self.types[t.text], explicit=True)
+        elif t.text in self.types and self.types[t.text].kind == 'pack' and self.token.text == '(':
+            pty = self.types[t.text]
+            args = self.arg_list()
+            if len(args) != pty.count:
+                t.error('%s(...) expects %d arguments' % (t.text, pty.count))
+            lhs = Expr('pack_make', pty, t, tuple(cast(a, pty.base) for a in args))
+        elif t.text == 'isa' and self.token.text == '.':
+            self.i += 1
+            attr = self.ident()
+            val, ty = self.isa_attr(attr)
+            lhs = Expr('int', ty, attr, value=int(val))
         elif t.text in ('store', 'storea', 'stream', 'mstore', 'store_prefix',
                         'select', 'pin', 'ctz', 'tzcnt', 'clz', 'bzhi', 'blsmsk', 'blsr', 'blsi',
                         'aligned', 'disjoint', 'len',
@@ -1887,13 +2156,20 @@ class SKParser:
             ty, val = CONSTANTS[t.text]
             lhs = Expr('int', ty, t, value=val)
         elif t.kind == 'ident':
-            d = self.lookup(t.text)
-            if d is None:
-                t.error('undeclared identifier ' + t.text)
-            if 'enum' in d.storage or 'const_val' in d.storage:
-                lhs = Expr('int', d.type, t, value=d.init)
+            ct = self.lookup_comptime(t.text)
+            if ct is not None:
+                val, ty = ct
+                lhs = Expr('int', ty, t, value=int(val))
             else:
-                lhs = Expr('var', d.type, t, value=d)
+                d = self.lookup(t.text)
+                if d is None:
+                    t.error('undeclared identifier ' + t.text)
+                if d.attrs.get('comptime_template') and self.token.text != '(':
+                    t.error('comptime function %s must be called directly' % t.text)
+                if 'enum' in d.storage or 'const_val' in d.storage:
+                    lhs = Expr('int', d.type, t, value=d.init)
+                else:
+                    lhs = Expr('var', d.type, t, value=d)
         else:
             t.error('expected expression, got %r' % t.text)
 
@@ -1915,6 +2191,9 @@ class SKParser:
                     op.error('index needs a pointer and integer')
                 lhs = Expr('index', base.type.base, op, (base, cast(idx, T.promote(idx.type))))
             elif op.text == '(' and same_line:
+                if lhs.kind == 'var' and lhs.value.attrs.get('comptime_template'):
+                    lhs = self._call_comptime_fn(lhs.value, op)
+                    continue
                 args = self.arg_list()
                 callee = decay(lhs)
                 if callee.type.kind != 'ptr' or callee.type.base.kind != 'function':

@@ -11,10 +11,8 @@ ATTACHED = re.compile(r'^\s*(/\*|//|\*|NO_UNROLL\b|\w+:;?$)')
 ONE_LINE_FUNCTION = re.compile(r'^(?P<sig>[A-Za-z_][^;{}=]*\))\s*\{(?P<body>[^{}]*;)\s*\}\s*$')
 
 
-STARTS_CONTROL_SK = re.compile(r'^\s*(?:(?:likely|unlikely)\s+)?(if|for|while|loop|do)\b')
-ATTACHED_SK = re.compile(r'^\s*(/\*|//|\*|@\w+|%(?:let|call)\b|\w+:$)')
-PP_OPEN_SK = re.compile(r'^\s*%(for|if|elif|else|macro)\b')
-PP_CLOSE_SK = re.compile(r'^\s*%(end|endfor|endif|endmacro|elif|else)\b')
+STARTS_CONTROL_SK = re.compile(r'^\s*(?:(?:likely|unlikely|comptime)\s+)?(if|for|while|loop|do)\b')
+ATTACHED_SK = re.compile(r'^\s*(/\*|//|\*|@\w+|\w+:$)')
 
 
 def tracked_sources(arguments):
@@ -201,10 +199,10 @@ def format_sk(text):
     out = []
     for i, line in enumerate(lines):
         if line.strip() == '':
-            if not out or out[-1].strip() == '' or out[-1].rstrip().endswith('{') or PP_OPEN_SK.match(out[-1]):
+            if not out or out[-1].strip() == '' or out[-1].rstrip().endswith('{'):
                 continue
             nxt = next((l for l in lines[i + 1:] if l.strip() != ''), '')
-            if nxt.lstrip().startswith('}') or PP_CLOSE_SK.match(nxt):
+            if nxt.lstrip().startswith('}'):
                 continue
         out.append(line)
     lines, out = out, []
@@ -212,20 +210,20 @@ def format_sk(text):
         stripped = line.strip()
         prev = out[-1] if out else ''
         if STARTS_CONTROL_SK.match(line) and not stripped.startswith('}') and out and prev.strip() != '' \
-                and not prev.rstrip().endswith('{') and not PP_OPEN_SK.match(prev):
+                and not prev.rstrip().endswith('{'):
             k = len(out)
             while k > 0 and ATTACHED_SK.match(out[k - 1]) and not out[k - 1].lstrip().startswith('*/'):
                 k -= 1
-            if k > 0 and out[k - 1].strip() != '' and not out[k - 1].rstrip().endswith('{') and not PP_OPEN_SK.match(out[k - 1]):
+            if k > 0 and out[k - 1].strip() != '' and not out[k - 1].rstrip().endswith('{'):
                 out.insert(k, '')
         out.append(line)
         if re.match(r'^\s+\}(\s*while\b.*)?\s*$', line) and i + 1 < len(lines):
             nxt = lines[i + 1]
-            if nxt.strip() != '' and not nxt.lstrip().startswith(('}', 'else')) and not PP_CLOSE_SK.match(nxt):
+            if nxt.strip() != '' and not nxt.lstrip().startswith(('}', 'else')):
                 out.append('')
-        if (line == '}' or re.match(r'^%(end|endfor|endif|endmacro)\b', line)) and i + 1 < len(lines):
+        if line == '}' and i + 1 < len(lines):
             nxt = lines[i + 1]
-            if nxt.strip() != '' and not nxt.startswith('}') and not PP_CLOSE_SK.match(nxt):
+            if nxt.strip() != '' and not nxt.startswith('}'):
                 out.append('')
     result = '\n'.join(out)
     return result if result.endswith('\n') else result + '\n'

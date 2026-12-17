@@ -133,12 +133,12 @@ pub fn str_strtok_r(src: *u8, sep: *const u8, last: **u8) -> *u8 {
     return s
 }
 
-@when(!STR_SHARED)
-var strtok_last: *u8
+comptime if !defined(STR_SHARED) {
+    var strtok_last: *u8
 
-@when(!STR_SHARED)
-pub fn str_strtok(s: *u8, sep: *const u8) -> *u8 {
-    return str_strtok_r(s, sep, &strtok_last)
+    pub fn str_strtok(s: *u8, sep: *const u8) -> *u8 {
+        return str_strtok_r(s, sep, &strtok_last)
+    }
 }
 
 fn maximal_suffix(n: *const u8, l: usize, rev: bool) -> (usize, usize) {
@@ -258,9 +258,12 @@ fn two_way(hay: *const u8, end_in: *const u8, n: *const u8, l: usize, grow_in: b
 const CANDIDATE: usize = 8
 const BUDGET: usize = 256
 
-%macro memmem_scalar_scan(n0_expr, nlast_expr)
+@inline
+fn memmem_scalar_scan(h_in: *const u8, last: *const u8, n: *const u8, off: usize, n0: u8, nlast: u8) -> *const u8 {
+    var h = h_in
+
     while h <= last {
-        if h[0] == {{n0_expr}} && h[off] == {{nlast_expr}} {
+        if h[0] == n0 && h[off] == nlast {
             var j: usize = 1
 
             while j < off && h[j] == n[j] {
@@ -274,7 +277,9 @@ const BUDGET: usize = 256
 
         h += 1
     }
-%end
+
+    return null
+}
 
 pub fn str_memmem(hay: *const void, hl: usize, needle: *const void, nl: usize) -> *void {
     var h: *const u8 = hay
@@ -297,10 +302,7 @@ pub fn str_memmem(hay: *const void, hl: usize, needle: *const void, nl: usize) -
     let off = nl - 1
 
     if last - h < 15 {
-        let n0 = n[0]
-        let nlast = n[off]
-        %call memmem_scalar_scan('n0', 'nlast')
-        return null
+        return memmem_scalar_scan(h, last, n, off, n[0], n[off])
     }
 
     let start = h
@@ -337,8 +339,7 @@ pub fn str_memmem(hay: *const void, hl: usize, needle: *const void, nl: usize) -
         h += 16
     }
 
-    %call memmem_scalar_scan('n[0]', 'n[off]')
-    return null
+    return memmem_scalar_scan(h, last, n, off, n[0], n[off])
 }
 
 @noinline
@@ -353,46 +354,60 @@ fn strstr_two_way(h: *const u8, n: *const u8) -> *const u8 {
     return two_way(h, h, n, str_strlen(n), true)
 }
 
-%macro strstr_match_tail(ptr)
+@inline
+fn strstr_match_tail(p: *const u8, n: *const u8, work: *usize) -> i32 {
     let n2 = n[2]
 
     if !n2 {
-        return {{ptr}}
+        return 1
     }
 
-    if {{ptr}}[2] == n2 {
+    if p[2] == n2 {
         var j: usize = 3
 
-        while n[j] && {{ptr}}[j] == n[j] {
+        while n[j] && p[j] == n[j] {
             j += 1
         }
 
         if !n[j] {
-            return {{ptr}}
+            return 1
         }
 
-        if !{{ptr}}[j] {
-            return null
+        if !p[j] {
+            return -1
         }
 
-        work += j
+        *work += j
     }
 
-    work += CANDIDATE
-%end
+    *work += CANDIDATE
+    return 0
+}
 
-%macro strstr_drain_mask()
+@inline
+fn strstr_drain_mask(h: *const u8, n: *const u8, m_in: u32, work: *usize, out: **const u8) -> bool {
+    var m = m_in
+
     while m {
         let p = h + usize(ctz(m))
 
         if !*p {
-            return null
+            *out = null
+            return true
         }
 
-        %call strstr_match_tail('p')
+        let r = strstr_match_tail(p, n, work)
+
+        if r {
+            *out = select(r > 0, p, null)
+            return true
+        }
+
         m &= m - 1
     }
-%end
+
+    return false
+}
 
 pub fn str_strstr(hay: *const u8, needle: *const u8) -> *u8 {
     var h = hay
@@ -436,14 +451,19 @@ pub fn str_strstr(hay: *const u8, needle: *const u8) -> *u8 {
             let m0 = ((hv0.eq(first) & v16.load(h + 1).eq(second)) | hv0.eq(zero)).movemask()
             let hv1 = v16.load(h + 16)
             let m1 = ((hv1.eq(first) & v16.load(h + 17).eq(second)) | hv1.eq(zero)).movemask()
-            var m = m0 | (m1 << 16)
+            let m = m0 | (m1 << 16)
 
             if !m {
                 h += 32
                 continue
             }
 
-            %call strstr_drain_mask()
+            var found: *const u8
+
+            if strstr_drain_mask(h, n, m, &work, &found) {
+                return found
+            }
+
             h += 32
 
             if work > usize(h - start) + BUDGET {
@@ -454,10 +474,14 @@ pub fn str_strstr(hay: *const u8, needle: *const u8) -> *u8 {
 
         if page_left(h) >= 17 {
             let hv = v16.load(h)
-            var m = ((hv.eq(first) & v16.load(h + 1).eq(second)) | hv.eq(zero)).movemask()
+            let m = ((hv.eq(first) & v16.load(h + 1).eq(second)) | hv.eq(zero)).movemask()
 
             if m {
-                %call strstr_drain_mask()
+                var found: *const u8
+
+                if strstr_drain_mask(h, n, m, &work, &found) {
+                    return found
+                }
 
                 if work > usize(h + 16 - start) + BUDGET {
                     @tail
@@ -474,7 +498,11 @@ pub fn str_strstr(hay: *const u8, needle: *const u8) -> *u8 {
             }
 
             if h[0] == n[0] && h[1] == n[1] {
-                %call strstr_match_tail('h')
+                let r = strstr_match_tail(h, n, &work)
+
+                if r {
+                    return select(r > 0, h, null)
+                }
 
                 if work > usize(h + 1 - start) + BUDGET {
                     @tail

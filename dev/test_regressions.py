@@ -917,110 +917,140 @@ pub fn bad_nonvoid(x: i32) -> i32 {
 }
 """)
 
-    def test_preprocessor_and_target(self):
-        from opt import codegen, lang as opt_lang, module as opt_module, pipeline, pp, source as opt_source
+    def test_comptime(self):
+        from opt import codegen, lang as opt_lang, module as opt_module, pipeline, source as opt_source
 
-        # 1. %for, %if/%elif/%else, %let, %macro/%call, {{expr}}, multi-line directives, defines, IsaInfo.
-        tmpl = """%% stripped preprocessor comment
-%let BASE = 16
-%macro emit_step(idx, step=1)
-    acc += {{idx * step}}
-%end
-%for isa in (
-    sse2,
-    evex,
-)
-@target({{isa}})
-pub fn f_{{isa}}(x: usize) -> usize {
-    var acc = x + {{isa.BYTES}} + {{BASE}}
-    %if isa.EVEX
-    %call emit_step(2, step=4)
-    %elif isa.BYTES == 16
-    %call emit_step(3)
-    %else
-    acc += 99
-    %end
-    %if defined('EXTRA')
-    acc += {{isa.PACK4_BYTES}}
-    %end
-    return acc
-}
-%end
-"""
-        lines = pp.preprocess(tmpl, path='demo.sk', defines={'EXTRA': '1'}, unit='evex')
-        expanded = '\n'.join(sl.text for sl in lines)
-        self.assertNotIn('stripped preprocessor comment', expanded)
-        self.assertIn('@target(sse2)', expanded)
-        self.assertIn('pub fn f_sse2(x: usize) -> usize {', expanded)
-        self.assertIn('var acc = x + 16 + 16', expanded)
-        self.assertIn('    acc += 3', expanded)
-        self.assertIn('    acc += 64', expanded)
-        self.assertIn('@target(evex)', expanded)
-        self.assertIn('pub fn f_evex(x: usize) -> usize {', expanded)
-        self.assertIn('var acc = x + 32 + 16', expanded)
-        self.assertIn('    acc += 8', expanded)
-        self.assertIn('    acc += 128', expanded)
-        # Source-map preserves exact original template line + active loop/macro context.
-        evex_acc8 = next(sl for sl in lines if 'acc += 8' in sl.text)
-        self.assertEqual(evex_acc8.path, 'demo.sk')
-        self.assertEqual(evex_acc8.line, 4)
-        self.assertIn('isa=evex', evex_acc8.context)
-        self.assertIn('emit_step', evex_acc8.context)
-
-        # 2. Compiler error inside expanded template reports original template line and context.
-        with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp) / 'err.sk'
-            p.write_text("""%for isa in (sse2, evex)
-@target({{isa}})
-pub fn g_{{isa}}(x: i32) -> i32 {
-    %if isa.EVEX
-    return unknown_ident + x
-    %else
-    return x
-    %end
-}
-%end
-""")
-            with self.assertRaises(opt_source.Error) as ctx:
-                opt_lang.parse_file(p, isa='evex')
-            self.assertIn('err.sk:5:', str(ctx.exception))
-            self.assertIn('[isa=evex]', str(ctx.exception))
-
-        # 3. Preprocessor diagnostics: undefined name, mismatched %endfor, unclosed %for, private attr.
-        with self.assertRaisesRegex(opt_source.Error, 'undefined preprocessor name'):
-            pp.preprocess('let x = {{nope}}\n', path='t.sk')
-        with self.assertRaisesRegex(opt_source.Error, 'unclosed %for'):
-            pp.preprocess('%for i in range(2)\nlet x = {{i}}\n', path='t.sk')
-        with self.assertRaisesRegex(opt_source.Error, 'unexpected %endfor'):
-            pp.preprocess('%if true\nlet x = 1\n%endfor\n', path='t.sk')
-        with self.assertRaisesRegex(opt_source.Error, 'private attribute'):
-            pp.preprocess('let x = {{evex.__class__}}\n', path='t.sk')
-
-        # 4. @target unit ownership: compiling evex.sk emits only f_evex body; sse2.sk emits only f_sse2 body.
+        # 1. comptime if / else if / else (top-level + stmt), comptime for, comptime fn params, isa.*, defined(), pack4().
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
-            (tdir / 'common.sk').write_text("""%for isa in (sse2, evex)
-@target({{isa}})
-pub fn vec_bytes_{{isa}}(p: *const u8) -> usize {
-    let v = vec.load(p)
-    let m = v == 0
-    if m.any() {
-        return m.first()
-    }
-    return {{isa.BYTES}}
+            (tdir / 'common.sk').write_text('')
+            (tdir / 'demo.sk').write_text("""comptime if isa.BYTES == 16 {
+    type Wide = pack4
+} else if isa.BYTES == 32 {
+    type Wide = pack2
+} else {
+    type Wide = vec
 }
-%end
+
+@inline
+fn add_scaled(x: usize, comptime factor: usize, comptime add_bytes: bool) -> usize {
+    var acc = x * factor
+
+    comptime if add_bytes {
+        acc += isa.BYTES
+    } else {
+        acc += isa.PACK4_BYTES
+    }
+
+    return acc
+}
+
+pub fn compute(x: usize) -> usize {
+    var acc = add_scaled(x, 2, true) + add_scaled(x, 3, false)
+
+    comptime if isa < avx2 {
+        // Untaken branch under evex can hold arbitrary invalid identifiers without failing.
+        acc += 1
+    } else if isa == evex {
+        acc += 10
+    } else {
+        acc += nonexistent_on_evex
+    }
+
+    comptime for off in (3, 2, 1) {
+        let step = off * 10
+        acc += step
+    }
+
+    comptime if defined(EXTRA) {
+        acc += 7
+    }
+
+    return acc
+}
+
+comptime if isa == evex {
+    pub fn pack_sum(p: *const u8) -> usize {
+        let v0 = v32.load(p)
+        let v1 = v32.load(p + 32)
+        let v2 = v32.load(p + 64)
+        let v3 = v32.load(p + 96)
+        let pk = pack4(v0, v1, v2, v3)
+        var out: usize = 0
+
+        comptime for j in 0..4 {
+            let m = pk[j] == 0
+
+            if m.any() {
+                out += j * 32 + m.first()
+            }
+        }
+
+        return out
+    }
+}
 """)
-            (tdir / 'sse2.sk').write_text('')
-            (tdir / 'evex.sk').write_text('')
-            m_sse2 = opt_module.Module(tdir / 'sse2.sk', 'sse2', {})
-            pipeline.optimize(m_sse2)
-            self.assertEqual([f.name for f in m_sse2.emitted()], ['vec_bytes_sse2'])
-            m_evex = opt_module.Module(tdir / 'evex.sk', 'evex', {})
+            m_evex = opt_module.Module(tdir, 'evex', {'EXTRA': '1'}, unit='evex')
             pipeline.optimize(m_evex)
-            self.assertEqual([f.name for f in m_evex.emitted()], ['vec_bytes_evex'])
-            mf, _, _ = codegen.compile_function(m_evex.emitted()[0], 'evex')
-            self.assertEqual(mf.isa, 'evex')
+            names = {f.name for f in m_evex.emitted()}
+            self.assertIn('compute_evex', names)
+            self.assertIn('pack_sum_evex', names)
+            # Both comptime specializations inlined cleanly; zero runtime comptime_template decls leaked.
+            for fn in m_evex.emitted():
+                mf, code, _ = codegen.compile_function(fn, 'evex')
+                verify_codegen([('evex', 'evex', fn, False, 0, code, mf, ())])
+
+            # Under sse2, pack_sum is skipped and isa < avx2 branch compiles cleanly (never typechecks else).
+            m_sse2 = opt_module.Module(tdir, 'sse2', {}, unit='sse2')
+            pipeline.optimize(m_sse2)
+            names2 = {f.name for f in m_sse2.emitted()}
+            self.assertIn('compute_sse2', names2)
+            self.assertNotIn('pack_sum_sse2', names2)
+
+        # 2. Lexical scope inside comptime if: local declared inside comptime if must NOT leak outside.
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'scope.sk'
+            p.write_text("""pub fn bad_leak(x: i32) -> i32 {
+    comptime if isa == sse2 {
+        let inner = x + 1
+    }
+    return inner
+}
+""")
+            with self.assertRaisesRegex(opt_source.Error, 'undeclared identifier inner'):
+                opt_lang.parse_file(p, isa='sse2')
+
+        # 3. Diagnostics: non-constant comptime arg, non-@inline comptime fn, unknown isa attr, bad ISA comparison.
+        for name, src, pat in [
+            ('bad_arg.sk', """@inline
+fn f(x: i32, comptime k: i32) -> i32 {
+    return x + k
+}
+pub fn g(x: i32) -> i32 {
+    return f(x, x)
+}
+""", 'unknown compile-time identifier'),
+            ('bad_noinline.sk', """fn f(comptime k: i32) -> i32 {
+    return k
+}
+""", 'must be @inline'),
+            ('bad_attr.sk', """pub fn g() -> usize {
+    return isa.NOPE
+}
+""", 'unknown isa attribute'),
+            ('bad_cmp.sk', """pub fn g() -> i32 {
+    comptime if isa + 1 {
+        return 1
+    }
+    return 0
+}
+""", 'invalid ISA comparison'),
+        ]:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp) / name
+                p.write_text(src)
+                with self.assertRaisesRegex(opt_source.Error, pat):
+                    opt_lang.parse_file(p, isa='sse2')
 
     def test_isa_propagation_and_icf_dedup(self):
         from opt import codegen, library as opt_lib, module as opt_module, pipeline
@@ -1036,7 +1066,7 @@ fn scan_helper(p: *const u8) -> usize {
     if m.any() {
         return m.first()
     }
-    return {{isa.BYTES}}
+    return isa.BYTES
 }
 
 pub fn demo(p: *const u8) -> usize {
@@ -1060,16 +1090,16 @@ pub fn twin_b(x: usize) -> usize {
     return x + 7
 }
 
-%if isa.EVEX
-pub fn bcast128(lo: v16) -> usize {
-    let w = lo.broadcast256() | lo.widen256()
-    let m = w == 0
-    if m.any() {
-        return m.first()
+comptime if isa.EVEX {
+    pub fn bcast128(lo: v16) -> usize {
+        let w = lo.broadcast256() | lo.widen256()
+        let m = w == 0
+        if m.any() {
+            return m.first()
+        }
+        return 32
     }
-    return 32
 }
-%end
 """)
             # Virtual unit compiles directly from directory without any evex.sk file.
             m_evex = opt_module.Module(tdir, 'evex', {}, unit='evex')

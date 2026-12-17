@@ -1,7 +1,14 @@
 // memcpy / memmove and copy size-class kernels across SSE2, REP, AVX2, EVEX-256, and EVEX-512.
 
-%let H64 = 'pack4' if isa.BYTES == 16 else ('pack2' if isa.BYTES == 32 else 'vec')
-%let H128 = 'pack4' if isa.BYTES == 32 else 'pack2'
+comptime if isa.BYTES == 16 {
+    type H64 = pack4
+} else if isa.BYTES == 32 {
+    type H64 = pack2
+    type H128 = pack4
+} else {
+    type H64 = vec
+    type H128 = pack2
+}
 
 @kernel(copy_no, 9..63)
 @returns(d)
@@ -43,180 +50,197 @@ pub fn copy_of_rep(d: *u8, s: *const u8, n: usize) -> *void {
     return d
 }
 
-%if isa < avx2
-@returns(d)
-fn copy_forward(d: *u8, s: *const u8, n: usize) -> *void {
-    let head = v16.load(s)
-    let tail = v16.load(s + n - 16)
-    let skew = 16 - (usize(d) & 15)
-    var dp = d + skew
-    var sp = s + skew
-    var left = n - skew
+comptime if isa < avx2 {
+    @returns(d)
+    fn copy_forward(d: *u8, s: *const u8, n: usize) -> *void {
+        let head = v16.load(s)
+        let tail = v16.load(s + n - 16)
+        let skew = 16 - (usize(d) & 15)
+        var dp = d + skew
+        var sp = s + skew
+        var left = n - skew
 
-    while left >= 64 {
-        storea(dp, pack4.load(sp))
-        dp += 64
-        sp += 64
-        left -= 64
+        while left >= 64 {
+            storea(dp, pack4.load(sp))
+            dp += 64
+            sp += 64
+            left -= 64
+        }
+
+        while left >= 16 {
+            storea(dp, v16.load(sp))
+            dp += 16
+            sp += 16
+            left -= 16
+        }
+
+        store(d + n - 16, tail)
+        store(d, head)
+        return d
     }
 
-    while left >= 16 {
-        storea(dp, v16.load(sp))
-        dp += 16
-        sp += 16
-        left -= 16
+    @returns(d)
+    fn copy_backward(d: *u8, s: *const u8, n: usize) -> *void {
+        let head = v16.load(s)
+        let tail = v16.load(s + n - 16)
+        var off = n - (usize(d + n) & 15)
+
+        while off >= 64 {
+            off -= 64
+            storea(d + off, pack4.load(s + off))
+        }
+
+        while off >= 16 {
+            off -= 16
+            storea(d + off, v16.load(s + off))
+        }
+
+        store(d, head)
+        store(d + n - 16, tail)
+        return d
+    }
+} else {
+    @inline
+    fn copy_forward(d: *u8, s: *const u8, n: usize) -> *void {
+        let head = vec.load(s)
+        let tail = pack4.load(s + n - pack4.BYTES)
+        let skew = vec.BYTES - (usize(d) & (vec.BYTES - 1))
+        var dp = d + skew
+        var sp = s + skew
+        let end = d + n - pack4.BYTES
+
+        @unroll(1)
+        while dp < end {
+            storea(dp, pack4.load(sp))
+            dp += pack4.BYTES
+            sp += pack4.BYTES
+        }
+
+        store(end, tail)
+        store(d, head)
+        return d
     }
 
-    store(d + n - 16, tail)
-    store(d, head)
-    return d
+    @inline
+    fn copy_backward(d: *u8, s: *const u8, n: usize) -> *void {
+        let head = pack4.load(s)
+        let tail = vec.load(s + n - vec.BYTES)
+        let end_al: *u8 = align_down(d + n - 1, vec.BYTES)
+        var dp = end_al
+        var sp = s + (end_al - d)
+        let stop = d + pack4.BYTES
+
+        @unroll(1)
+        while dp > stop {
+            dp -= pack4.BYTES
+            sp -= pack4.BYTES
+            let x3 = vec.load(sp + 3 * isa.BYTES)
+            let x2 = vec.load(sp + 2 * isa.BYTES)
+            let x1 = vec.load(sp + isa.BYTES)
+            let x0 = vec.load(sp)
+            let p = pack4(x0, x1, x2, x3)
+
+            comptime for j in (3, 2, 1, 0) {
+                storea(dp + j * isa.BYTES, p[j])
+            }
+        }
+
+        store(d + n - vec.BYTES, tail)
+
+        comptime for j in (3, 2, 1, 0) {
+            store(d + j * isa.BYTES, head[j])
+        }
+
+        return d
+    }
 }
-
-@returns(d)
-fn copy_backward(d: *u8, s: *const u8, n: usize) -> *void {
-    let head = v16.load(s)
-    let tail = v16.load(s + n - 16)
-    var off = n - (usize(d + n) & 15)
-
-    while off >= 64 {
-        off -= 64
-        storea(d + off, pack4.load(s + off))
-    }
-
-    while off >= 16 {
-        off -= 16
-        storea(d + off, v16.load(s + off))
-    }
-
-    store(d, head)
-    store(d + n - 16, tail)
-    return d
-}
-%else
-@inline
-fn copy_forward(d: *u8, s: *const u8, n: usize) -> *void {
-    let head = vec.load(s)
-    let tail = pack4.load(s + n - pack4.BYTES)
-    let skew = vec.BYTES - (usize(d) & (vec.BYTES - 1))
-    var dp = d + skew
-    var sp = s + skew
-    let end = d + n - pack4.BYTES
-
-    @unroll(1)
-    while dp < end {
-        storea(dp, pack4.load(sp))
-        dp += pack4.BYTES
-        sp += pack4.BYTES
-    }
-
-    store(end, tail)
-    store(d, head)
-    return d
-}
-
-@inline
-fn copy_backward(d: *u8, s: *const u8, n: usize) -> *void {
-    let head = pack4.load(s)
-    let tail = vec.load(s + n - vec.BYTES)
-    let end_al: *u8 = align_down(d + n - 1, vec.BYTES)
-    var dp = end_al
-    var sp = s + (end_al - d)
-    let stop = d + pack4.BYTES
-
-    @unroll(1)
-    while dp > stop {
-        dp -= pack4.BYTES
-        sp -= pack4.BYTES
-        %for j in (3, 2, 1, 0)
-        let x{{j}} = vec.load(sp + {{j * isa.BYTES}})
-        %end
-        %for j in (3, 2, 1, 0)
-        storea(dp + {{j * isa.BYTES}}, x{{j}})
-        %end
-    }
-
-    store(d + n - vec.BYTES, tail)
-    %for j in (3, 2, 1, 0)
-    store(d + {{j * isa.BYTES}}, head[{{j}}])
-    %end
-    return d
-}
-%end
 
 @inline
 fn copy_128(d: *u8, s: *const u8, n: usize) {
-    let head = {{H64}}.load(s)
-    let tail = {{H64}}.load(s + n - 64)
+    let head = H64.load(s)
+    let tail = H64.load(s + n - 64)
     store(d, head)
     store(d + n - 64, tail)
 }
 
-%if isa >= avx2
-@inline
-fn copy_256(d: *u8, s: *const u8, n: usize) {
-    let head = {{H128}}.load(s)
-    let tail = {{H128}}.load(s + n - 128)
-    store(d, head)
-    store(d + n - 128, tail)
+comptime if isa >= avx2 {
+    @inline
+    fn copy_256(d: *u8, s: *const u8, n: usize) {
+        let head = H128.load(s)
+        let tail = H128.load(s + n - 128)
+        store(d, head)
+        store(d + n - 128, tail)
+    }
+
+    @inline
+    fn copy_512(d: *u8, s: *const u8, n: usize) {
+        comptime if isa.BYTES == 64 {
+            let head = pack4.load(s)
+            let tail = pack4.load(s + n - 256)
+            store(d, head)
+            store(d + n - 256, tail)
+        } else {
+            let h0 = pack4.load(s)
+            let h1 = pack4.load(s + 128)
+            let t0 = pack4.load(s + n - 256)
+            let t1 = pack4.load(s + n - 128)
+            store(d, h0)
+            store(d + 128, h1)
+            store(d + n - 256, t0)
+            store(d + n - 128, t1)
+        }
+    }
 }
 
 @inline
-fn copy_512(d: *u8, s: *const u8, n: usize) {
-    %if isa.BYTES == 64
-    let head = pack4.load(s)
-    let tail = pack4.load(s + n - 256)
-    store(d, head)
-    store(d + n - 256, tail)
-    %else
-    let h0 = pack4.load(s)
-    let h1 = pack4.load(s + 128)
-    let t0 = pack4.load(s + n - 256)
-    let t1 = pack4.load(s + n - 128)
-    store(d, h0)
-    store(d + 128, h1)
-    store(d + n - 256, t0)
-    store(d + n - 128, t1)
-    %end
-}
-%end
-
-%macro copy_head_cases()
-    if n <= 32 {
-        copy_small(d, s, n)
-    } else if n <= 64 {
-        %if isa.EVEX
+fn copy_64(d: *u8, s: *const u8, n: usize) {
+    comptime if isa.EVEX {
         let x = v32.load(s)
         let y = v32.load(s + n - 32)
         store(d, x)
         store(d + n - 32, y)
-        %else
+    } else {
         copy_33_64(d, s, n)
-        %end
-    } else if n <= 128 {
-        copy_128(d, s, n)
-    %if isa >= avx2
-    } else if n <= 256 {
-        copy_256(d, s, n)
-    } else if n <= 512 {
-        copy_512(d, s, n)
-    %end
-%end
+    }
+}
 
 @returns(dst)
 pub fn memcpy(dst: *void, src: *const void, n: usize) -> *void {
     let d: *u8 = dst
     let s: *const u8 = src
 
-    %call copy_head_cases()
-    %if isa < avx2
-    } else if n <= 512 {
-        return copy_forward(d, s, n)
-    %end
-    } else {
-        return call_copy_no(d, s, n)
+    if n <= 32 {
+        copy_small(d, s, n)
+        return dst
     }
 
-    return dst
+    if n <= 64 {
+        copy_64(d, s, n)
+        return dst
+    }
+
+    if n <= 128 {
+        copy_128(d, s, n)
+        return dst
+    }
+
+    comptime if isa < avx2 {
+        if n <= 512 {
+            return copy_forward(d, s, n)
+        }
+    } else {
+        if n <= 256 {
+            copy_256(d, s, n)
+            return dst
+        }
+
+        if n <= 512 {
+            copy_512(d, s, n)
+            return dst
+        }
+    }
+
+    return call_copy_no(d, s, n)
 }
 
 @returns(dst)
@@ -224,55 +248,89 @@ pub fn memmove(dst: *void, src: *const void, n: usize) -> *void {
     let d: *u8 = dst
     let s: *const u8 = src
 
-    %call copy_head_cases()
-    } else if overlap_back(d, s, n) {
-        %if isa < avx2
-        if n <= 512 {
-            return copy_backward(d, s, n)
-        }
-        %end
-
-        return call_copy_ob(d, s, n)
-    %if isa < avx2
-    } else if n <= 512 {
-        return copy_forward(d, s, n)
-    %end
-    } else if overlap_forth(d, s, n) {
-        return call_copy_of(d, s, n)
-    } else {
-        return call_copy_no(d, s, n)
+    if n <= 32 {
+        copy_small(d, s, n)
+        return dst
     }
 
-    return dst
+    if n <= 64 {
+        copy_64(d, s, n)
+        return dst
+    }
+
+    if n <= 128 {
+        copy_128(d, s, n)
+        return dst
+    }
+
+    comptime if isa < avx2 {
+        if overlap_back(d, s, n) {
+            if n <= 512 {
+                return copy_backward(d, s, n)
+            }
+
+            return call_copy_ob(d, s, n)
+        }
+
+        if n <= 512 {
+            return copy_forward(d, s, n)
+        }
+    } else {
+        if n <= 256 {
+            copy_256(d, s, n)
+            return dst
+        }
+
+        if n <= 512 {
+            copy_512(d, s, n)
+            return dst
+        }
+
+        if overlap_back(d, s, n) {
+            return call_copy_ob(d, s, n)
+        }
+    }
+
+    if overlap_forth(d, s, n) {
+        return call_copy_of(d, s, n)
+    }
+
+    return call_copy_no(d, s, n)
 }
 
-%for fam, helper in (
-    ('copy_no', 'copy_forward'),
-    ('copy_of', 'copy_forward'),
-    ('copy_ob', 'copy_backward'),
-)
-@kernel({{fam}}, 9..63)
+@kernel(copy_no, 9..63)
 @returns(d)
-pub fn {{fam}}_loop(d: *u8, s: *const u8, n: usize) -> *void {
-    return {{helper}}(d, s, n)
+pub fn copy_no_loop(d: *u8, s: *const u8, n: usize) -> *void {
+    return copy_forward(d, s, n)
 }
-%end
+
+@kernel(copy_of, 9..63)
+@returns(d)
+pub fn copy_of_loop(d: *u8, s: *const u8, n: usize) -> *void {
+    return copy_forward(d, s, n)
+}
+
+@kernel(copy_ob, 9..63)
+@returns(d)
+pub fn copy_ob_loop(d: *u8, s: *const u8, n: usize) -> *void {
+    return copy_backward(d, s, n)
+}
 
 @kernel(copy_no, 9..63)
 @returns(d)
 pub fn copy_no_nt(d: *u8, s: *const u8, n: usize) -> *void {
-    let h = {{H64}}.load(s)
-    let tail = pack4.load(s + n - {{isa.PACK4_BYTES}})
+    let h = H64.load(s)
+    let tail = pack4.load(s + n - isa.PACK4_BYTES)
     let skew = 64 - (usize(d) & 63)
     var dp = d + skew
-    let end = d + n - {{isa.PACK4_BYTES}}
+    let end = d + n - isa.PACK4_BYTES
     var sp = s + skew
 
     @unroll(1)
     while dp < end {
         stream(dp, pack4.load(sp))
-        dp += {{isa.PACK4_BYTES}}
-        sp += {{isa.PACK4_BYTES}}
+        dp += isa.PACK4_BYTES
+        sp += isa.PACK4_BYTES
     }
 
     sfence()

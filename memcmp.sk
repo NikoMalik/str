@@ -1,168 +1,216 @@
 // memcmp and cmp size-class kernels across SSE2, AVX2, EVEX-256, and EVEX-512.
 
-%if isa < evex512
-@inline
-fn ne_mask32(a: *const u8, b: *const u8) -> u64 {
-    %if isa < avx2
-    return u64(ne_mask16(v16.load(a), v16.load(b))) |
-           (u64(ne_mask16(v16.load(a + 16), v16.load(b + 16))) << 16)
-    %else
-    return u64((v32.load(a) != v32.load(b)).bits())
-    %end
+comptime if isa < evex512 {
+    @inline
+    fn ne_mask32(a: *const u8, b: *const u8) -> u64 {
+        comptime if isa < avx2 {
+            return u64(ne_mask16(v16.load(a), v16.load(b))) |
+                   (u64(ne_mask16(v16.load(a + 16), v16.load(b + 16))) << 16)
+        } else {
+            return u64((v32.load(a) != v32.load(b)).bits())
+        }
+    }
 }
-%end
 
 @inline
 fn ne_mask64(a: *const u8, b: *const u8) -> u64 {
-    %if isa == evex512
-    return (v64.load(a) != v64.load(b)).bits()
-    %else
-    return ne_mask32(a, b) | (ne_mask32(a + 32, b + 32) << 32)
-    %end
+    comptime if isa == evex512 {
+        return (v64.load(a) != v64.load(b)).bits()
+    } else {
+        return ne_mask32(a, b) | (ne_mask32(a + 32, b + 32) << 32)
+    }
 }
 
-%macro cmp_vec(off)
-    {
-        %if isa == avx2
-        let m = v32.load(a + {{off}}).eq(v32.load(b + {{off}})).movemask() + 1
+@inline
+fn cmp_vec(a: *const u8, b: *const u8, off: usize, out: *i32) -> bool {
+    comptime if isa == avx2 {
+        let m = v32.load(a + off).eq(v32.load(b + off)).movemask() + 1
 
         if m {
-            return byte_diff(a, b, {{off}} + usize(ctz(m)))
+            *out = byte_diff(a, b, off + usize(ctz(m)))
+            return true
         }
-        %else
-        let m = vec.load(a + {{off}}) != vec.load(b + {{off}})
+    } else {
+        let m = vec.load(a + off) != vec.load(b + off)
 
         if m.any() {
-            return byte_diff(a, b, {{off}} + m.first())
+            *out = byte_diff(a, b, off + m.first())
+            return true
         }
-        %end
     }
-%end
 
-%macro cmp_avx2_4(pa, pb, load_a)
-    {
-        let e0 = v32.{{load_a}}({{pa}}).eq(v32.load({{pb}}))
-        let e1 = v32.{{load_a}}({{pa}} + 32).eq(v32.load({{pb}} + 32))
-        let e2 = v32.{{load_a}}({{pa}} + 64).eq(v32.load({{pb}} + 64))
-        let e3 = v32.{{load_a}}({{pa}} + 96).eq(v32.load({{pb}} + 96))
+    return false
+}
+
+comptime if isa == avx2 {
+    @inline
+    fn load_v32(p: *const u8, comptime aligned: bool) -> v32 {
+        comptime if aligned {
+            return v32.loada(p)
+        } else {
+            return v32.load(p)
+        }
+    }
+
+    @inline
+    fn cmp_avx2_4(pa: *const u8, pb: *const u8, comptime aligned: bool, out: *i32) -> bool {
+        let e0 = load_v32(pa, aligned).eq(v32.load(pb))
+        let e1 = load_v32(pa + 32, aligned).eq(v32.load(pb + 32))
+        let e2 = load_v32(pa + 64, aligned).eq(v32.load(pb + 64))
+        let e3 = load_v32(pa + 96, aligned).eq(v32.load(pb + 96))
+        let e = pack4(e0, e1, e2, e3)
         let m = ((e0 & e1) & (e2 & e3)).movemask() + 1
 
         if m {
-            %for off, reg in ((0, 'e0'), (32, 'e1'), (64, 'e2'))
-            let m{{off}} = {{reg}}.movemask() + 1
+            comptime for j in 0..3 {
+                let mj = e[j].movemask() + 1
 
-            if m{{off}} {
-                return byte_diff({{pa}}, {{pb}}, {{off}} + usize(ctz(m{{off}})))
+                if mj {
+                    *out = byte_diff(pa, pb, j * 32 + usize(ctz(mj)))
+                    return true
+                }
             }
-            %end
 
-            return byte_diff({{pa}}, {{pb}}, 96 + usize(ctz(m)))
+            *out = byte_diff(pa, pb, 96 + usize(ctz(m)))
+            return true
         }
+
+        return false
     }
-%end
+}
 
 @kernel(cmp, 7..63)
 pub fn cmp_loop(a: *const u8, b: *const u8, n: usize) -> i32 {
-    %if isa < avx2
-    for var i: usize = 0; i + 16 < n; i += 16 {
-        %call cmp_vec('i')
-    }
+    var diff: i32
 
-    %call cmp_vec('n - 16')
-    return 0
-    %elif isa == avx2
-    let ta = a + (n - 128)
-    let tb = b + (n - 128)
-
-    if n <= 256 {
-        %call cmp_vec(64)
-        %call cmp_vec(96)
-    } else {
-        let i: usize = 64 - (usize(a) & 31)
-        var pa = a + i
-        var pb = b + i
-
-        while pa < ta {
-            %call cmp_avx2_4('pa', 'pb', 'loada')
-            pa += 128
-            pb += 128
-        }
-    }
-
-    %call cmp_avx2_4('ta', 'tb', 'load')
-    return 0
-    %else
-    if n <= 256 {
-        %call cmp_vec(64)
-        %if isa.BYTES == 32
-        %call cmp_vec(96)
-        %else
-        %call cmp_vec('n - 128')
-        %call cmp_vec('n - 64')
-        return 0
-        %end
-    } else {
-        for var i: usize = 64 - (usize(a) & {{isa.BYTES - 1}}); i + {{isa.PACK4_BYTES}} < n; i += {{isa.PACK4_BYTES}} {
-            let x = pack4.loada(a + i) ^ pack4.load(b + i)
-
-            if x.any_nonzero() {
-                return byte_diff(a, b, i + x.first_nonzero())
+    comptime if isa < avx2 {
+        for var i: usize = 0; i + 16 < n; i += 16 {
+            if cmp_vec(a, b, i, &diff) {
+                return diff
             }
         }
+
+        if cmp_vec(a, b, n - 16, &diff) {
+            return diff
+        }
+
+        return 0
+    } else if isa == avx2 {
+        let ta = a + (n - 128)
+        let tb = b + (n - 128)
+
+        if n <= 256 {
+            if cmp_vec(a, b, 64, &diff) {
+                return diff
+            }
+
+            if cmp_vec(a, b, 96, &diff) {
+                return diff
+            }
+        } else {
+            let i: usize = 64 - (usize(a) & 31)
+            var pa = a + i
+            var pb = b + i
+
+            while pa < ta {
+                if cmp_avx2_4(pa, pb, true, &diff) {
+                    return diff
+                }
+
+                pa += 128
+                pb += 128
+            }
+        }
+
+        if cmp_avx2_4(ta, tb, false, &diff) {
+            return diff
+        }
+
+        return 0
+    } else {
+        if n <= 256 {
+            if cmp_vec(a, b, 64, &diff) {
+                return diff
+            }
+
+            comptime if isa.BYTES == 32 {
+                if cmp_vec(a, b, 96, &diff) {
+                    return diff
+                }
+            } else {
+                if cmp_vec(a, b, n - 128, &diff) {
+                    return diff
+                }
+
+                if cmp_vec(a, b, n - 64, &diff) {
+                    return diff
+                }
+
+                return 0
+            }
+        } else {
+            for var i: usize = 64 - (usize(a) & (isa.BYTES - 1)); i + isa.PACK4_BYTES < n; i += isa.PACK4_BYTES {
+                let x = pack4.loada(a + i) ^ pack4.load(b + i)
+
+                if x.any_nonzero() {
+                    return byte_diff(a, b, i + x.first_nonzero())
+                }
+            }
+        }
+
+        let tail = n - isa.PACK4_BYTES
+        let x = pack4.load(a + tail) ^ pack4.load(b + tail)
+
+        if x.any_nonzero() {
+            return byte_diff(a, b, tail + x.first_nonzero())
+        }
+
+        return 0
     }
-
-    let tail = n - {{isa.PACK4_BYTES}}
-    let x = pack4.load(a + tail) ^ pack4.load(b + tail)
-
-    if x.any_nonzero() {
-        return byte_diff(a, b, tail + x.first_nonzero())
-    }
-
-    return 0
-    %end
 }
 
 pub fn memcmp(pa: *const void, pb: *const void, n: usize) -> i32 {
     let a: *const u8 = pa
     let b: *const u8 = pb
+    var lo: u64
 
-    %if isa == evex512
-    if n <= 64 {
+    comptime if isa == evex512 {
+        if n <= 64 {
+            if !n {
+                return 0
+            }
+
+            let k = low_mask64(n)
+            return memcmp_answer(a, b, v64.mload(a, k).ne_mask(v64.mload(b, k), k), n)
+        }
+
+        lo = ne_mask64(a, b)
+    } else {
+        if n - 1 < 32 {
+            likely if both_in_page(a, b, 32) {
+                return memcmp_answer(a, b, ne_mask32(a, b), n)
+            }
+
+            if n <= 16 {
+                return memcmp_le16(a, b, n)
+            }
+
+            return memcmp_17_32(a, b, n)
+        }
+
         if !n {
             return 0
         }
 
-        let k = low_mask64(n)
-        return memcmp_answer(a, b, v64.mload(a, k).ne_mask(v64.mload(b, k), k), n)
-    }
+        lo = ne_mask32(a, b)
 
-    let lo = ne_mask64(a, b)
-    %else
-    if n - 1 < 32 {
-        likely if both_in_page(a, b, 32) {
-            return memcmp_answer(a, b, ne_mask32(a, b), n)
+        if n <= 64 {
+            lo |= ne_mask32(a + n - 32, b + n - 32) << (n - 32)
+            return memcmp_answer(a, b, lo, n)
         }
 
-        if n <= 16 {
-            return memcmp_le16(a, b, n)
-        }
-
-        return memcmp_17_32(a, b, n)
+        lo |= ne_mask32(a + 32, b + 32) << 32
     }
-
-    if !n {
-        return 0
-    }
-
-    var lo = ne_mask32(a, b)
-
-    if n <= 64 {
-        lo |= ne_mask32(a + n - 32, b + n - 32) << (n - 32)
-        return memcmp_answer(a, b, lo, n)
-    }
-
-    lo |= ne_mask32(a + 32, b + 32) << 32
-    %end
 
     if n <= 128 {
         return memcmp_answer2(a, b, lo, ne_mask64(a + n - 64, b + n - 64), n)

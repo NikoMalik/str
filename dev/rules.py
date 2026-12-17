@@ -45,7 +45,6 @@ sys.path.insert(0, str(ROOT / 'dev/lab'))
 import objective  # noqa: E402
 from opt.lang import parse_file  # noqa: E402
 from opt.library import discover_isa_exports  # noqa: E402
-from opt.pp import preprocess_text  # noqa: E402
 
 UNITS = {
     'sse2': (),
@@ -172,9 +171,9 @@ class Sources:
 
     def __init__(self, root):
         self.root = Path(root)
-        disp = preprocess_text((self.root / 'dispatch.sk').read_text(), path=str(self.root / 'dispatch.sk'))
+        disp = (self.root / 'dispatch.sk').read_text()
         self.bits = {k: int(v, 0) for k, v in re.findall(r'STR_(\w+)\s*=\s*(\d+|0x[0-9a-fA-F]+)', disp)}
-        common = preprocess_text((self.root / 'common.sk').read_text(), path=str(self.root / 'common.sk'))
+        common = (self.root / 'common.sk').read_text()
         tbody = re.search(r'struct str_table \{(.*?)\n\}', common, re.S).group(1)
         self.slots = []
         self.params = []
@@ -1964,7 +1963,7 @@ def make(root=ROOT, fleet_dir=None, exclude=(), bootstrap=False):
     text += ['}', '']
 
     text += [
-        'when STR_TEST {',
+        'comptime if defined(STR_TEST) {',
         '    pub const str_candidates: []str_config = {',
     ]
     for unit, facts in UNITS.items():

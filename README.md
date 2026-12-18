@@ -54,10 +54,24 @@ and `tables.S` contains the dispatch table, bundles and constants.
 Numbered assembler subsections keep the measured function order across
 source files. Padding preserves entry alignment and the JCC workaround
 
+The EVEX512 bundle uses a masked load and store for `mempcpy` and `bcopy`
+up to 32 bytes. For 33 to 64 bytes it loads both ends before writing
+either one, so `bcopy` also handles overlapping ranges
+
+For 513 to 1024 bytes, EVEX512 `memmove` loads the first and last
+512 bytes into 16 ZMM registers before storing either half. This works
+for both directions of overlap without checking the pointer order
+
 On CPUs with ZMM, ERMS, FSRM and an inclusive L3 cache, backward
-overlapping moves above 512 bytes use 64-byte vectors. Large fills use
-streaming stores above `1 << (l3_log2 - 1)` bytes. For a 12 MiB L3 cache
-the cutoff is 8 MiB, so an 8 MiB fill still uses `rep stosb`
+overlapping moves above 512 bytes use 64-byte vectors. With a 512 KiB L2
+and a 12 MiB L3, the following thresholds apply
+
+- Non-overlapping copies on non-AMD CPUs switch to `rep movsb` above
+  8 KiB, computed as `1 << (l2_log2 - 6)`
+- `memchr` switches to 32-byte vectors when the remaining scan exceeds
+  16 MiB, computed as `1 << l3_log2`
+- Fills switch to streaming stores above 8 MiB, computed as
+  `1 << (l3_log2 - 1)`
 
 ## Verification
 

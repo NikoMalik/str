@@ -37,21 +37,71 @@ static void check_edges(u8 *end) {
         }
     }
 
-    for (size_t n = 1025; n <= 1088; n++) {
+    assert(block > 1088 + 65);
+
+    for (size_t n = 512; n <= 1088; n++) {
         u8 *d = end - n;
 
         for (size_t delta = 1; delta <= 65; delta++) {
             u8 *s = d - delta;
 
             for (size_t i = 0; i < n + delta; i++) {
-                s[i] = (u8)i;
+                s[i] = (u8)(i + (i >> 8));
             }
 
             assert(str_memmove(d, s, n) == d);
             assert(d[-1] == delta - 1);
 
             for (size_t i = 0; i < n; i++) {
-                assert(d[i] == (u8)i);
+                assert(d[i] == (u8)(i + (i >> 8)));
+            }
+
+            assert(str_memmove(s, d, n) == s);
+
+            for (size_t i = 0; i < n; i++) {
+                assert(s[i] == (u8)(i + (i >> 8)));
+            }
+        }
+    }
+}
+
+static void check_copy_edges(u8 *src_end, u8 *dst_end) {
+    assert(block > 1025 + 65);
+
+    for (size_t n = 0; n <= 1025; n++) {
+        u8 *s = src_end - n;
+        u8 *d = dst_end - n;
+
+        for (size_t i = 0; i < n; i++) {
+            s[i] = (u8)(i + n);
+        }
+
+        d[-1] = 17;
+        assert(str_mempcpy(d, s, n) == dst_end);
+        assert(d[-1] == 17);
+
+        for (size_t i = 0; i < n; i++) {
+            assert(d[i] == (u8)(i + n));
+        }
+
+        for (size_t delta = 0; delta <= 65; delta++) {
+            u8 *p = d - delta;
+
+            for (size_t i = 0; i < n + delta; i++) {
+                p[i] = (u8)i;
+            }
+
+            str_bcopy(p, d, n);
+
+            for (size_t i = 0; i < n + delta; i++) {
+                assert(p[i] == (u8)(i < delta ? i : i - delta));
+                p[i] = (u8)i;
+            }
+
+            str_bcopy(d, p, n);
+
+            for (size_t i = 0; i < n + delta; i++) {
+                assert(p[i] == (u8)(i < n ? i + delta : i));
             }
         }
     }
@@ -78,11 +128,15 @@ int main(void) {
     d[0] = 0;
     assert(str_mempcpy(d, s, size) == d + size);
     assert(str_memcmp(d, s, size) == 0);
+    d[0] = d[size - 1] = 0;
+    str_bcopy(s, d, size);
+    assert(d[0] == 17 && d[size - 1] == 255);
     d[0] = 42;
     assert(str_memmove(d + 1, d, size - 1) == d + 1);
     assert(d[1] == 42 && d[size - 1] == 0);
     assert(str_memmove(d, d + 1, size - 1) == d);
     assert(d[0] == 42 && d[1] == 0);
     check_edges(d + size);
+    check_copy_edges(s + size, d + size);
     return 0;
 }

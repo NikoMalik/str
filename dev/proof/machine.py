@@ -360,6 +360,9 @@ def load(m, st, addr, n, rip, conds=None):
             raise Fault('a load of the stack not written at rsp0%+d' % off)
         return [st.stack[off + i] for i in range(n)]
     sec = m.image.section_at(addr.val) if S.is_const(addr) else None
+    if sec is not None and n == 8 and addr.val in m.bindings:
+        value = m.bindings[addr.val]
+        return [const(8, value >> (8 * i) & 255) for i in range(8)]
     if sec is not None and not sec.flags & 1:
         return [const(8, m.image.byte(addr.val + i)) for i in range(n)]
     if sec is not None and 'str_table' in m.image.symbols:
@@ -743,6 +746,7 @@ def branch_targets(image):
 class Machine:
     def __init__(self, image, bmi=True):
         self.image = image
+        self.bindings = {}
         self.bmi = bmi
         self.fresh_n = 0
         self.decide = None

@@ -92,6 +92,8 @@ pick_rules_copy_no:
     RULE STR_ERMS|STR_AMD, F_L3_SHARE, 1, F_NONE, 0, .Lpick_copy_no_0
     RULE STR_ERMS|STR_AMD, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_1
     RULE STR_ERMS|STR_FSRM, F_L3_SHARE, 2, F_NONE, 0, .Lpick_copy_no_2
+    RULE WIDE_INCLUSIVE, F_L2, -6, F_NONE, 0, .Lpick_copy_no_3
+    RULE WIDE_INCLUSIVE, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_5
     RULE STR_ERMS|STR_FSRM, F_L2, -7, F_NONE, 0, .Lpick_copy_no_3
     RULE STR_ERMS|STR_FSRM, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_5
     RULE STR_ERMS, F_L3_SHARE, 0, F_NONE, 0, .Lpick_copy_no_2
@@ -232,6 +234,8 @@ pick_rules_fill:
     .quad fill_loop_sse2, fill_loop_sse2
 .balign 8
 pick_rules_chr:
+    RULE WIDE_INCLUSIVE, F_L3, 0, F_NONE, 0, .Lpick_chr_0
+    RULE WIDE_INCLUSIVE, F_NONE, 0, F_NONE, 0, .Lpick_chr_1
     RULE STR_AVX512, F_L3, -1, F_NONE, 0, .Lpick_chr_0
     RULE STR_AVX512, F_NONE, 0, F_NONE, 0, .Lpick_chr_1
     RULE 0, F_NONE, 0, F_NONE, 0, .Lpick_chr_2

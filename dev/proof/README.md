@@ -14,7 +14,7 @@ python3 dev/proof/report.py --summary
 
 `proof_check_assembly` links the assembly and the original SysV compiler
 output separately. It checks symbol layouts, data, constructor and dispatch
-pointers. For the 230 bodies outside the picker it compares instruction
+pointers. For the 210 unchanged function bodies it compares instruction
 offsets and bytes, resolving references to moved symbols by name and offset.
 It skips padding NOPs and compares `vmovq` by decoded operands and mnemonic
 
@@ -29,9 +29,11 @@ It does not cover arbitrary cache sizes or inconsistent CPU feature masks
 `proof_large` exercises the public memory operations with a 4 GiB buffer
 and a binary needle ending at the last accessible byte. Its middle blocks
 alias each other to keep the test small. It also checks fills of 0 through
-129 bytes and overlapping backward moves at a protected page boundary
-for every destination alignment modulo 64. Native replay and the symbolic
-proofs cover the individual kernels separately
+129 bytes and overlapping moves of 512 through 1088 bytes in both
+directions at a protected page boundary. It checks `mempcpy` and
+`bcopy` for lengths 0 through 1025 at a guard page, including both
+directions of overlap for `bcopy` with offsets 0 through 65.
+Native replay and symbolic proofs cover the individual kernels separately
 
 `prove_ir` runs the compiler's page-boundary checks, validates transformations
 including the promotion of aligned loads, and checks `@spec` equivalence.
@@ -47,7 +49,16 @@ The machine-code prover requires Z3 and can also use Bitwuzla. The smoke
 cases include bounded checks, individual alignments and unbounded proofs
 by induction. See `targets.py` for the precise scope of each case.
 
-The smoke check for `copy_ob_loop_evex512` covers lengths 513 through
+The `mempcpy` and `bcopy` proofs explore the initial `mempcpy` slot and
+each distinct target in the seven linked dispatch entries. They check
+the active bytes of masked reads against the source range. Larger copies
+use the contracts of `memcpy`, `copy_no` or `memmove` after checking their
+arguments
+
+The `memmove_evex512` smoke check covers all lengths and alignments,
+including the 16-register copy for 513 through 1024 bytes. Above 1024
+bytes it checks the arguments passed to the selected loop against its
+contract. The separate check for `copy_ob_loop_evex512` covers lengths 513 through
 640 with a 64-byte aligned source. To prove the loop for every length
 above 512 with that alignment, run
 
@@ -415,8 +426,10 @@ strspn refuted "no match in the iteration" on that).
 | `strspn_long`, `strcspn_long` | the same for any set longer than the short case allows |
 | `truffle_scan` | for any two 16-byte tables and members 0 or 1, from any pointer, any stop past it: the answer `from - s` plus the offset of the first byte the tables say yes of (members) or no of; loads from from's page up to that byte's; nothing written |
 | `truffle_scan32` | count at most 32: the tables say of every byte whether it is one of the first count lanes of the two registers (or the NUL, for members), truffle_scan is handed them and from, s, members; its answer returned; nothing read but the frame |
-| `bcmp`, `bcopy`, `bzero`, `explicit_bzero` | a jump to memcmp, memmove, memset with the arguments of the definition |
-| `mempcpy`, `strncat`, `strlcpy`, `strlcat` | the answer and every object's bytes the definition's, from the answers of the slots called (strlen's, strnlen's); nothing else written; the function's own loads and stores inside its objects |
+| `bcmp`, `bzero`, `explicit_bzero` | a jump to memcmp or memset with the arguments of the definition |
+| `bcopy` | copies the original source bytes even with overlap, or passes the arguments in destination-first order to memmove |
+| `mempcpy` | copies n bytes between disjoint ranges and returns d + n |
+| `strncat`, `strlcpy`, `strlcat` | the answer and every object's bytes the definition's, from the answers of the slots called (strlen's, strnlen's), nothing else written, the function's own loads and stores inside its objects |
 | `strpbrk`, `strsep`, `strtok_r`, `strtok` | the same past strspn's and strcspn's answers: the token, its end's NUL, the saved pointer; strtok_r and strtok in two classes (s a string; s null and the saved string, or none) |
 
 Every function and configuration is also checked for: aligned accesses

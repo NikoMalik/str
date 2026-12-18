@@ -491,15 +491,26 @@ class LabTest(unittest.TestCase):
         result = tune.choose_winners(runs, {'strlen': {'b': {}, 'c': {}}})
         self.assertEqual(result['strlen']['chosen'][0], 'c')
 
-    def test_wide_fill_threshold_without_training_samples(self):
+    def test_wide_thresholds_without_training_samples(self):
         src = rules.Sources(DEV.parent)
         trees = rules.fit_model(src, {}, {}, [])['class']
         bits = frozenset({'SSE42', 'AVX2', 'AVX512', 'ZMM', 'ERMS', 'FSRM', 'L3_INCL'})
         self.assertTrue(rules.depends_on_k(trees['fill']))
         self.assertEqual(rules.const_for_bits(trees['copy_ob'], bits), 'copy_ob_loop_evex512')
 
+        for log2 in (16, 19, 22):
+            host = {'bits': bits, 'l2_log2': log2, 'l3_share_log2': 20}
+            fns, cuts = rules.compress_regimes(trees['copy_no'], host, 9)
+            self.assertEqual(cuts, [1 << (log2 - 6), 1 << 22])
+            self.assertEqual(fns[0], 'copy_of_loop_evex512')
+            host['bits'] = bits - {'L3_INCL'}
+            self.assertEqual(trees['copy_no'].predict(host, log2 - 7), 'copy_no_rep_avx2')
+
         for log2 in (21, 24, 28):
             host = {'bits': bits, 'l3_log2': log2}
+            fns, cuts = rules.compress_regimes(trees['chr'], host, 9)
+            self.assertEqual(cuts[0], 1 << log2)
+            self.assertEqual(fns[:2], ['chr_loop_evex512', 'chr_loop_evex'])
             fns, cuts = rules.compress_regimes(trees['fill'], host, 9)
             self.assertEqual(cuts[0], 1 << (log2 - 1))
             self.assertEqual(fns[:2], ['fill_loop_evex512', 'fill_nt_evex512'])

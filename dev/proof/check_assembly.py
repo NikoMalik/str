@@ -9,7 +9,7 @@ import x86
 
 PICKERS = ('pick_copy_no', 'pick_copy_of', 'pick_copy_ob', 'pick_fill', 'pick_chr')
 EXTRA = {'pick_walk', 'copy_no_loop_evex512'}
-DIVERGED = ('mempcpy_large', 'str_memcpy', 'str_memmove', 'str_mempcpy', 'str_dispatch') + tuple(
+DIVERGED = ('mempcpy_large', 'str_memcpy', 'str_memmove', 'str_mempcpy', 'str_bcopy', 'str_dispatch') + tuple(
     f'{isa}.{fn}_{kernel}' for fn in ('memcpy', 'memmove') for isa, kernel in (
         ('base', 'sse2'), ('sse42', 'sse2'), ('avx2', 'avx2'), ('avx2_jcc', 'avx2_jcc'),
         ('evex', 'evex'), ('evex_jcc', 'evex_jcc'), ('evex512', 'evex512')))

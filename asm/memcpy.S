@@ -1126,11 +1126,14 @@ evex512.memcpy_evex512:
 .pushsection .data.str_mempcpy, "aw", @progbits
 .balign 8
 .Lslot_mempcpy:
+mempcpy_slot:
     .quad mempcpy_large
 .popsection
 .pushsection .data.rel.ro.str_mempcpy, "aw", @progbits
 .balign 8
 .Lmempcpy_entries:
+mempcpy_entries:
     .quad mempcpy_large, mempcpy_large, .Lmempcpy_avx2, .Lmempcpy_avx2_jcc
     .quad .Lmempcpy_evex, .Lmempcpy_evex_jcc, .Lmempcpy_evex512
+mempcpy_entries_end:
 .popsection

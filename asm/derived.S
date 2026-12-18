@@ -1,3 +1,32 @@
+.macro copy_short dst, src, large, return_end
+    cmp rdx, 64
+    ja \large
+    lea rax, [rip + .Lmempcpy_evex512]
+    cmp qword ptr [rip + .Lslot_mempcpy], rax
+    jne .Lplain\@
+    cmp rdx, 32
+    jbe .Lmasked\@
+    vmovdqu64 ymm16, ymmword ptr [\src]
+    vmovdqu64 ymm17, ymmword ptr [\src + rdx - 32]
+    vmovdqu64 ymmword ptr [\dst], ymm16
+    vmovdqu64 ymmword ptr [\dst + rdx - 32], ymm17
+    jmp .Ldone\@
+.Lmasked\@:
+    mov ecx, -1
+    bzhi ecx, ecx, edx
+    kmovd k1, ecx
+    vmovdqu8 ymm16{k1}{z}, ymmword ptr [\src]
+    vmovdqu8 ymmword ptr [\dst]{k1}, ymm16
+.Ldone\@:
+.if \return_end
+    lea rax, [rdi + rdx]
+.else
+    mov rax, \dst
+.endif
+    ret
+.Lplain\@:
+.endm
+
 .subsection 216
 .balign 64, 0xcc
 .globl str_bcmp
@@ -11,6 +40,8 @@ str_bcmp:
 .globl str_bcopy
 .type str_bcopy, @function
 str_bcopy:
+    copy_short rsi, rdi, .Lbcopy_move, 0
+.Lbcopy_move:
     mov rax, rdi
     mov rdi, rsi
     mov rsi, rax
@@ -37,7 +68,7 @@ str_explicit_bzero:
 mempcpy_large:
     push rbx
     mov rbx, rdx
-    call qword ptr [rip + .Lslot_memcpy]
+    call .Llocal_str_memcpy
     lea rax, [rax + rbx]
     pop rbx
     ret
@@ -48,6 +79,7 @@ mempcpy_large:
 .globl str_mempcpy
 .type str_mempcpy, @function
 str_mempcpy:
+    copy_short rdi, rsi, .Lstr_mempcpy_4, 1
     cmp rdx, 32
     ja .Lstr_mempcpy_1
     cmp rdx, 8
@@ -62,8 +94,6 @@ str_mempcpy:
     lea rax, [rdi + rdx]
     ret
 .Lstr_mempcpy_1:
-    cmp rdx, 64
-    ja .Lstr_mempcpy_4
     movdqu xmm3, xmmword ptr [rsi]
     movdqu xmm2, xmmword ptr [rsi + 16]
     movdqu xmm1, xmmword ptr [rsi + rdx - 32]

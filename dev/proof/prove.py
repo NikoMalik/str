@@ -16,6 +16,7 @@ sys.path.insert(0, str(HERE.parent))
 import smt as S
 from smt import const, var
 import machine as X
+import targets as proof_targets
 
 threading.stack_size(64 << 20)
 
@@ -687,8 +688,11 @@ class Writer:
         i = self.i
         return [S.ule(lo, i), S.ult(i, hi)] + [S.not_(S.and_(c, S.ule(a, i), S.ult(i, b))) for a, b, c in ivs]
 
+    def return_pointer(self):
+        return self.d
+
     def obligations(self, st):
-        out = [('the answer is d', [S.not_(S.eq(st.gpr['rax'], self.d))])]
+        out = [('the return pointer', [S.not_(S.eq(st.gpr['rax'], self.return_pointer()))])]
         wv = self.wrong_values(st.stores)
         if wv is not S.FALSE:
             out.append(('every store writes the expected bytes', [wv]))
@@ -2240,11 +2244,29 @@ class OverBcmp(OverTail):
     callee = 'memcmp'
 
 
-class OverBcopy(OverTail):
-    callee = 'memmove'
+class CopyWrapper:
+    def early(self, a, n):
+        return S.not_(fits(S.sub(a, self.s), const(64, n), self.n))
 
-    def jump_ok(self, st):
-        return S.and_(S.eq(st.gpr['rdi'], self.p[1]), S.eq(st.gpr['rsi'], self.p[0]), S.eq(st.gpr['rdx'], self.p[2]))
+    def copy_args(self, st):
+        if st.stores or st.cover:
+            raise Failure('stores before the copy')
+        return [('copy receives ' + name, [S.not_(S.eq(st.gpr[reg], arg))])
+                for name, reg, arg in (('d', 'rdi', self.d), ('s', 'rsi', self.s), ('n', 'rdx', self.n))]
+
+
+class OverBcopy(CopyWrapper, Move):
+    table_slots = ()
+
+    def setup(self, a, align):
+        (d, s, n), assume = super().setup(a, align)
+        return [s, d, n], assume
+
+    def contracts(self, img, entry):
+        return {t: self.move for t in named_targets(img, entry, ('str_memmove',))}
+
+    def move(self, prover, st):
+        return tail_call(self, prover, st, self.copy_args(st))
 
 
 class OverBzero(OverTail):
@@ -2255,17 +2277,20 @@ class OverBzero(OverTail):
         return S.and_(S.eq(st.gpr['rdi'], self.p[0]), S.is_zero(S.extract(st.gpr['rsi'], 7, 0)), S.eq(st.gpr['rdx'], self.p[1]))
 
 
-class OverMempcpy(Over):
+class OverMempcpy(CopyWrapper, Copy):
+    def return_pointer(self):
+        return S.add(self.d, self.n)
 
-    def objects(self, a):
-        self.n = var('n', 64)
-        self.d, self.s = self.buffer('d', self.n), self.buffer('s', self.n, readable=True)
-        return [self.d.base, self.s.base, self.n]
+    def contracts(self, img, entry):
+        return {t: self.c_large for t in named_targets(img, img.symbols['mempcpy_large'], ('str_memcpy',))}
 
-    def obligations(self, st):
-        want = lambda x: S.ite(S.ult(x, self.n), S.select(self.s.arr, x), S.select(self.d.arr, x))
-        return (self.answer(st, S.add(self.d.base, self.n), 'the answer d + n') + self.memory_is(st, self.d, want, 'd: s\'s n bytes, nothing else')
-                + self.unchanged(st, self.d)), self.show()
+    def c_large(self, prover, st, slot=None):
+        out = self.copy_args(st)
+        if slot == 'copy_no':
+            out.append(('copy_no length above 512', [S.ule(self.n, const(64, 512))]))
+        prover.prove(st, out, self.show())
+        st.cover.append((const(64, 0), self.n, S.TRUE))
+        X.call_return(st, self.d, 'copy_')
 
 
 class OverStrncat(Over):
@@ -3362,7 +3387,20 @@ class Prover:
             self.backs = X.backward_targets(self.mach.image, entry)
         if self.args.workers > 1:
             self.pool = Pool(self, self.args.workers)
-        self.explore(st)
+        if isinstance(self.spec, CopyWrapper):
+            img = self.mach.image
+            start, end = img.symbols['mempcpy_entries'], img.symbols['mempcpy_entries_end']
+            slot = img.symbols['mempcpy_slot']
+            if end - start != 8 * len(proof_targets.CONFIGS):
+                raise Failure('invalid mempcpy dispatch table size')
+            targets = {int.from_bytes(bytes(img.byte(at + i) for i in range(8)), 'little')
+                       for at in (slot, *range(start, end, 8))}
+            for target in sorted(targets):
+                self.mach.bindings[slot] = target
+                self.explore(st.copy())
+            del self.mach.bindings[slot]
+        else:
+            self.explore(st)
         if self.pool is not None:
             self.pool.finish()
 
@@ -3572,7 +3610,7 @@ class Prover:
                     else:
                         some = S.or_(*[lc for _, _, _, lc in new])
                         off = S.or_(*[S.and_(lc, S.not_(S.and_(S.eq(page(la), p0), S.eq(page(last_of(la, ln)), p0)))) for la, ln, _, lc in new])
-                    if self.solver.check(*self.plain(st), off, bare=True, timeout=AUX) == 'unsat':
+                    if not isinstance(self.spec, CopyWrapper) and self.solver.check(*self.plain(st), off, bare=True, timeout=AUX) == 'unsat':
                         self.later(self.never, st, [some, self.spec.early(la0, 1)], what, False, stop_end(la0, 1))
                     else:
                         self.later(self.never, st, [S.or_(*[S.and_(lc, self.spec.early(la, ln)) for la, ln, _, lc in new])], what)

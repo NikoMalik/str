@@ -82,7 +82,14 @@ def derived_requirements(img, spec, func):
     import prove
     import targets
     slots = table_slots()
-    for t in prove.contract_callees(spec, img, img.symbols[func]):
+    entry = img.symbols[func]
+    callees = prove.contract_callees(spec, img, entry)
+    if spec in ('bzero', 'explicit_bzero'):
+        k = entry_slot(img, entry)
+        if k is None or not 0 <= k < len(slots) or slots[k] != 'memset':
+            raise ValueError(f'{func}: expected the memset slot')
+        callees.add(img.symbols['str_memset'])
+    for t in callees:
         n = img.names.get(t, hex(t))
         k = entry_slot(img, t)
         if k is None or not 0 <= k < len(slots) or n != 'str_' + slots[k]:

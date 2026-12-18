@@ -2272,6 +2272,8 @@ class OverBcopy(CopyWrapper, Move):
 class OverBzero(OverTail):
     callee = 'memset'
     arity = 2
+    table_slots = ('memset',)
+    c_large = Over.c_memset
 
     def jump_ok(self, st):
         return S.and_(S.eq(st.gpr['rdi'], self.p[0]), S.is_zero(S.extract(st.gpr['rsi'], 7, 0)), S.eq(st.gpr['rdx'], self.p[1]))

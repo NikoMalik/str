@@ -65,6 +65,26 @@ static void check_edges(u8 *end) {
     }
 }
 
+static void check_zero_edges(u8 *end, void (*zero)(void *, size_t)) {
+    assert(block > 1025);
+
+    for (size_t n = 0; n <= 1025; n++) {
+        u8 *d = end - n;
+        d[-1] = 17;
+
+        for (size_t i = 0; i < n; i++) {
+            d[i] = 255;
+        }
+
+        zero(d, n);
+        assert(d[-1] == 17);
+
+        for (size_t i = 0; i < n; i++) {
+            assert(d[i] == 0);
+        }
+    }
+}
+
 static void check_copy_edges(u8 *src_end, u8 *dst_end) {
     assert(block > 1025 + 65);
 
@@ -136,7 +156,12 @@ int main(void) {
     assert(d[1] == 42 && d[size - 1] == 0);
     assert(str_memmove(d, d + 1, size - 1) == d);
     assert(d[0] == 42 && d[1] == 0);
+    d[size - 1] = 255;
+    str_explicit_bzero(d, size);
+    assert(d[0] == 0 && d[size - 1] == 0);
     check_edges(d + size);
+    check_zero_edges(d + size, str_bzero);
+    check_zero_edges(d + size, str_explicit_bzero);
     check_copy_edges(s + size, d + size);
     return 0;
 }

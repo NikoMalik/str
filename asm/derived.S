@@ -58,7 +58,7 @@ str_bzero:
 str_explicit_bzero:
     mov rdx, rsi
     xor esi, esi
-    jmp .Llocal_str_memset
+    jmp qword ptr [rip + .Lslot_memset]
 .size str_bzero, . - str_bzero
 .size str_explicit_bzero, . - str_explicit_bzero
 

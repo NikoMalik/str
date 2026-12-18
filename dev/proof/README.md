@@ -14,9 +14,11 @@ python3 dev/proof/report.py --summary
 
 `proof_check_assembly` links the assembly and the original SysV compiler
 output separately. It checks symbol layouts, data, constructor and dispatch
-pointers. For the 210 unchanged function bodies it compares instruction
+pointers. For 210 function bodies it compares instruction
 offsets and bytes, resolving references to moved symbols by name and offset.
-It skips padding NOPs and compares `vmovq` by decoded operands and mnemonic
+It skips padding NOPs and compares `vmovq` by decoded operands and mnemonic.
+For `bzero` and `explicit_bzero` it checks the original argument setup and
+the exact indirect jump from the reference `memset` entry
 
 The five `pick_*` entries now walk tables. `pick.c` checks the complete
 table built on the host, including each function pointer and size threshold.
@@ -29,7 +31,8 @@ It does not cover arbitrary cache sizes or inconsistent CPU feature masks
 `proof_large` exercises the public memory operations with a 4 GiB buffer
 and a binary needle ending at the last accessible byte. Its middle blocks
 alias each other to keep the test small. It also checks fills of 0 through
-129 bytes and overlapping moves of 512 through 1088 bytes in both
+129 bytes, both zeroing wrappers for lengths 0 through 1025 and
+overlapping moves of 512 through 1088 bytes in both
 directions at a protected page boundary. It checks `mempcpy` and
 `bcopy` for lengths 0 through 1025 at a guard page, including both
 directions of overlap for `bcopy` with offsets 0 through 65.

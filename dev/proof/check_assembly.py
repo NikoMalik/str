@@ -77,6 +77,15 @@ def check(actual, reference):
             raise ValueError(f'{name} changed type, binding or section')
         if name in PICKERS or name in DIVERGED:
             continue
+        if name in ('str_bzero', 'str_explicit_bzero'):
+            before = list(instructions(expected['.text'], ref, exports))
+            jump, = instructions(expected['.text'], exports['str_memset'], exports)
+            if not before or before[-1] != (5, 'e9', 'str_memset') or sym.size != 5 + exports['str_memset'].size:
+                raise ValueError(f'{name} changed its tail jump')
+            if list(instructions(sections['.text'], sym, symbols)) != before[:-1] + [(5, *jump[1:])]:
+                raise ValueError(f'{name} differs from the reference with the memset jump inlined')
+            checked.add((sym.value, ref.value))
+            continue
         if sym.size != ref.size:
             raise ValueError(f'{name} changed size')
         if sym.type == 'STT_OBJECT':

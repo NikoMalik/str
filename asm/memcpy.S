@@ -1100,17 +1100,44 @@ evex512.memcpy_evex512:
     mov rax, rdi
     ret
 .Levex512.memcpy_evex512_9:
+    cmp rdx, 1024
+    jbe .Lcopy_evex512_513_1024
     cmp rax, rdi
     jne .Lmempcpy_big_evex512
-.Levex512.memcpy_evex512_12:
+.Lcopy_evex512_no_overlap:
     cmp rdx, qword ptr [rip + .Lslot_copy_no_cut_0]
-    ja .Levex512.memcpy_evex512_10
+    ja .Lcopy_evex512_bulk
     jmp qword ptr [rip + .Lslot_copy_no_0]
-.Levex512.memcpy_evex512_10:
+.Lcopy_evex512_bulk:
     cmp rdx, qword ptr [rip + .Lslot_copy_no_cut_1]
-    ja .Levex512.memcpy_evex512_11
+    ja .Lcopy_evex512_stream
+    lea rcx, [rip + copy_no_rep_avx2]
+    cmp qword ptr [rip + .Lslot_copy_no_1], rcx
+    jne .Lcopy_evex512_other
+    mov ecx, edi
+    sub ecx, esi
+    dec ecx
+    cmp ecx, 255
+    jb copy_ob_loop_evex512
+    mov rax, rdi
+    test edi, 63
+    je .Lcopy_evex512_aligned
+    vmovdqu64 zmm16, zmmword ptr [rsi]
+    mov rcx, rdi
+    or rcx, -64
+    sub rdi, rcx
+    sub rsi, rcx
+    add rcx, rdx
+    rep movsb
+    vmovdqu64 zmmword ptr [rax], zmm16
+    ret
+.Lcopy_evex512_aligned:
+    mov rcx, rdx
+    rep movsb
+    ret
+.Lcopy_evex512_other:
     jmp qword ptr [rip + .Lslot_copy_no_1]
-.Levex512.memcpy_evex512_11:
+.Lcopy_evex512_stream:
     jmp qword ptr [rip + .Lslot_copy_no_2]
     .p2align 4
 .Lmempcpy_evex512:
@@ -1118,7 +1145,7 @@ evex512.memcpy_evex512:
     jmp .Levex512.memcpy_evex512_13
 .Lmempcpy_big_evex512:
     push rax
-    call .Levex512.memcpy_evex512_12
+    call .Lcopy_evex512_no_overlap
     pop rax
     ret
 .size evex512.memcpy_evex512, . - evex512.memcpy_evex512
@@ -1136,4 +1163,13 @@ mempcpy_entries:
     .quad mempcpy_large, mempcpy_large, .Lmempcpy_avx2, .Lmempcpy_avx2_jcc
     .quad .Lmempcpy_evex, .Lmempcpy_evex_jcc, .Lmempcpy_evex512
 mempcpy_entries_end:
+.popsection
+.pushsection .data.str_copy_of, "aw", @progbits
+.balign 8
+.Lslot_copy_of_3:
+copy_of_slot_3:
+    .quad copy_of_rep_sse2
+.Lslot_copy_of_cut_2:
+copy_of_cut_2:
+    .quad -1
 .popsection

@@ -91,12 +91,19 @@ def derived_requirements(img, spec, func):
         callees.add(img.symbols['str_memset'])
     for t in callees:
         n = img.names.get(t, hex(t))
+        if spec == 'mempcpy' and n == 'copy_ob_loop_evex512':
+            yield n, 'copy_no'
+            continue
         k = entry_slot(img, t)
         if k is None or not 0 <= k < len(slots) or n != 'str_' + slots[k]:
             raise ValueError('%s: not the jump through its slot' % n)
         for impl in slot_implementations(img, slots[k]):
             for requirement in targets.SLOT_SPECS.get(slots[k], (slots[k],)):
                 yield impl, requirement
+    if spec == 'mempcpy':
+        for impl in sorted(set(targets.FUNCS['copy_no'].values())):
+            if img.symbols[impl] not in callees:
+                yield impl, 'copy_no'
 
 
 def derived_callees(img, spec, func, callees):

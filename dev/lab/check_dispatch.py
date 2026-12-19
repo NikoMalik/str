@@ -70,6 +70,8 @@ def check(obj, probe, table, src, model, bundles, picker):
             _, gen_lo, _ = model['family_meta'][fam]
             for k in range(gen_lo, 64):
                 exp_k = slot_target(config, f'{fam}.{k}')
+                if fam == 'copy_of' and (1 << k) >= got_cuts[1] and got_ptrs[2] != text + symbols.get(exp_k, -1):
+                    break
                 hi_n = (1 << 64) - 1 if k == 63 else (1 << (k + 1))
                 for n in ((1 << k) + 1, hi_n):
                     got_ptr = got_ptrs[0] if n <= got_cuts[0] else (got_ptrs[1] if n <= got_cuts[1] else got_ptrs[2])

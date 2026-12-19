@@ -58,16 +58,30 @@ The EVEX512 bundle uses a masked load and store for `mempcpy` and `bcopy`
 up to 32 bytes. For 33 to 64 bytes it loads both ends before writing
 either one, so `bcopy` also handles overlapping ranges
 
-For 513 to 1024 bytes, EVEX512 `memmove` loads the first and last
-512 bytes into 16 ZMM registers before storing either half. This works
-for both directions of overlap without checking the pointer order
+For 513 to 1024 bytes, EVEX512 `memcpy`, `mempcpy` and `memmove` share a
+block that loads the first and last 512 bytes into 16 ZMM registers before
+writing either half. Each entry sets its own return pointer. The load
+order lets `memmove` handle overlap in both directions
+
+EVEX512 `memset` fills the first and last 512 bytes with eight vector
+stores each for lengths from 513 to 1024. For 1025 to 2048 bytes it
+fills the first and last 1024 bytes with 16 vector stores each.
+Larger fills use the selected loop
 
 On CPUs with ZMM, ERMS, FSRM and an inclusive L3 cache, backward
 overlapping moves above 512 bytes use 64-byte vectors. With a 512 KiB L2
 and a 12 MiB L3, the following thresholds apply
 
 - Non-overlapping copies on non-AMD CPUs switch to `rep movsb` above
-  8 KiB, computed as `1 << (l2_log2 - 6)`
+  8 KiB, computed as `1 << (l2_log2 - 6)`. When the middle slot selects
+  `copy_no_rep_avx2`, EVEX512 shares this path across `memcpy`, `mempcpy`
+  and non-overlapping `memmove`. If the low 32 bits of `dst - src` are
+  in 1..255, it copies backwards with 64-byte vectors to avoid a slow
+  `rep movsb` when the addresses are nearly 4 GiB apart or a multiple
+  of that distance. Otherwise an aligned
+  destination goes straight to `rep movsb`. For an unaligned destination,
+  it saves the first 64 bytes in one ZMM register, copies from the next
+  cache line and writes the saved bytes last
 - `memchr` switches to 32-byte vectors when the remaining scan exceeds
   16 MiB, computed as `1 << l3_log2`
 - Fills switch to streaming stores above 8 MiB, computed as

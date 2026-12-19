@@ -77,6 +77,15 @@ def check(actual, reference):
             raise ValueError(f'{name} changed type, binding or section')
         if name in PICKERS or name in DIVERGED:
             continue
+        if name == 'evex512.memset_evex512':
+            before = list(instructions(expected['.text'], ref, exports))
+            after = list(instructions(sections['.text'], sym, symbols))
+            split = next(i for i, (_, _, target) in enumerate(before) if target is not None)
+            dispatch = [(pos + sym.size - ref.size, raw, target) for pos, raw, target in before[split:]]
+            if after[:split] != before[:split] or after[-len(dispatch):] != dispatch:
+                raise ValueError(f'{name} changed outside the unrolled fills')
+            checked.add((sym.value, ref.value))
+            continue
         if name in ('str_bzero', 'str_explicit_bzero'):
             before = list(instructions(expected['.text'], ref, exports))
             jump, = instructions(expected['.text'], exports['str_memset'], exports)

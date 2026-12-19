@@ -574,6 +574,28 @@ str_dispatch:
     mov rsi, r9
     mov ecx, 51
     rep movsq
+    mov qword ptr [rip + .Lslot_copy_of_cut_2], -1
+    mov rax, qword ptr [rip + chosen_cfg + 344]
+    cmp rax, -1
+    je .Lstr_dispatch_of3_done
+    tzcnt esi, eax
+    inc esi
+.Lstr_dispatch_of3:
+    lea rdi, [rsp + 76]
+    call pick_copy_of
+    cmp rax, qword ptr [rip + chosen_cfg + 216]
+    jne .Lstr_dispatch_of3_found
+    inc esi
+    cmp esi, 64
+    jb .Lstr_dispatch_of3
+    jmp .Lstr_dispatch_of3_done
+.Lstr_dispatch_of3_found:
+    mov qword ptr [rip + .Lslot_copy_of_3], rax
+    mov ecx, esi
+    mov eax, 1
+    shl rax, cl
+    mov qword ptr [rip + .Lslot_copy_of_cut_2], rax
+.Lstr_dispatch_of3_done:
     mov dword ptr [rip + chosen_ready], 1
     add rsp, 96
     pop r13

@@ -365,6 +365,11 @@ def load(m, st, addr, n, rip, conds=None):
         return [const(8, value >> (8 * i) & 255) for i in range(8)]
     if sec is not None and not sec.flags & 1:
         return [const(8, m.image.byte(addr.val + i)) for i in range(n)]
+    cut = getattr(m.image, 'symbols', {}).get('copy_of_cut_2')
+    if sec is not None and cut is not None and cut <= addr.val and addr.val + n <= cut + 8:
+        if st.cmem is None:
+            return [var('copy_of_cut_2_%d' % (addr.val - cut + i), 8) for i in range(n)]
+        return [const(8, m.image.byte(addr.val + i)) for i in range(n)]
     if sec is not None and 'str_table' in m.image.symbols:
         tb = m.image.symbols['str_table']
         if tb <= addr.val and addr.val + n <= tb + m.image.object_sizes.get('str_table', 0):

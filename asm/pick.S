@@ -145,6 +145,7 @@ pick_rules_copy_no:
 pick_rules_copy_of:
     RULE STR_ERMS|STR_AMD, F_L3_SHARE, 2, F_NONE, 0, .Lpick_copy_of_0
     RULE STR_ERMS|STR_AMD, F_NONE, 0, F_NONE, 0, .Lpick_copy_of_1
+    RULE STR_ERMS|STR_FSRM, F_L3_SHARE, 3, F_NONE, 0, .Lpick_copy_of_2
     RULE STR_ERMS|STR_FSRM, F_L2, -4, F_NONE, 0, .Lpick_copy_of_4
     RULE STR_ERMS|STR_FSRM, F_L2, -7, F_NONE, 0, .Lpick_copy_of_2
     RULE STR_ERMS|STR_FSRM, F_NONE, 0, F_NONE, 0, .Lpick_copy_of_4

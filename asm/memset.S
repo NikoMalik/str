@@ -768,6 +768,30 @@ evex512.memset_evex512:
     mov rax, rdi
     ret
 .Levex512.memset_evex512_5:
+    cmp rdx, 1024
+    ja .Lfill_evex512_2048
+    vpbroadcastb zmm16, esi
+    .irp offset, 0, 64, 128, 192, 256, 320, 384, 448
+        vmovdqu64 zmmword ptr [rdi + \offset], zmm16
+    .endr
+    .irp offset, 512, 448, 384, 320, 256, 192, 128, 64
+        vmovdqu64 zmmword ptr [rdi + rdx - \offset], zmm16
+    .endr
+    mov rax, rdi
+    ret
+.Lfill_evex512_2048:
+    cmp rdx, 2048
+    ja .Lfill_evex512_large
+    vpbroadcastb zmm16, esi
+    .irp offset, 0, 64, 128, 192, 256, 320, 384, 448, 512, 576, 640, 704, 768, 832, 896, 960
+        vmovdqu64 zmmword ptr [rdi + \offset], zmm16
+    .endr
+    .irp offset, 1024, 960, 896, 832, 768, 704, 640, 576, 512, 448, 384, 320, 256, 192, 128, 64
+        vmovdqu64 zmmword ptr [rdi + rdx - \offset], zmm16
+    .endr
+    mov rax, rdi
+    ret
+.Lfill_evex512_large:
     cmp rdx, qword ptr [rip + .Lslot_fill_cut_0]
     ja .Levex512.memset_evex512_6
     jmp qword ptr [rip + .Lslot_fill_0]

@@ -20,6 +20,10 @@ It skips padding NOPs and compares `vmovq` by decoded operands and mnemonic.
 For `bzero` and `explicit_bzero` it checks the original argument setup and
 the exact indirect jump from the reference `memset` entry
 
+For `evex512.memset_evex512` it compares the code through 512 bytes and
+the dispatch to the fill loops, allowing for the change in offset.
+The machine-code proof checks the extra stores for 513 through 2048 bytes
+
 The five `pick_*` entries now walk tables. `pick.c` checks the complete
 table built on the host, including each function pointer and size threshold.
 It then compares the returned kernel offsets with the reference tree for all 64 size classes, five ISA
@@ -31,10 +35,12 @@ It does not cover arbitrary cache sizes or inconsistent CPU feature masks
 `proof_large` exercises the public memory operations with a 4 GiB buffer
 and a binary needle ending at the last accessible byte. Its middle blocks
 alias each other to keep the test small. It also checks fills of 0 through
-129 bytes, both zeroing wrappers for lengths 0 through 1025 and
+2049 bytes, both zeroing wrappers for lengths 0 through 2049 and
 overlapping moves of 512 through 1088 bytes in both
-directions at a protected page boundary. It checks `mempcpy` and
-`bcopy` for lengths 0 through 1025 at a guard page, including both
+directions at a protected page boundary. It checks `memcpy`, `mempcpy` and
+`memmove` with the destination 4 GiB plus 0, 1, 63, 64, 65, 127, 128,
+255, 256 or 257 bytes above the source at all 64 destination alignments.
+It also tests those copies and `bcopy` for lengths 0 through 1025 at a guard page, including both
 directions of overlap for `bcopy` with offsets 0 through 65.
 Native replay and symbolic proofs cover the individual kernels separately
 
@@ -58,11 +64,19 @@ the active bytes of masked reads against the source range. Larger copies
 use the contracts of `memcpy`, `copy_no` or `memmove` after checking their
 arguments
 
-The `memmove_evex512` smoke check covers all lengths and alignments,
-including the 16-register copy for 513 through 1024 bytes. Above 1024
-bytes it checks the arguments passed to the selected loop against its
-contract. The separate check for `copy_ob_loop_evex512` covers lengths 513 through
-640 with a 64-byte aligned source. To prove the loop for every length
+The EVEX512 checks for `memcpy`, `mempcpy` and `memmove` follow the shared
+16-register copy for 513 through 1024 bytes and check each return pointer.
+For larger disjoint copies the checks follow both inline `rep movsb`
+paths, including the saved first cache line for unaligned destinations.
+A direct branch to `copy_ob_loop_evex512` requires disjoint buffers and
+more than 512 bytes. The `copy_no_back_evex512` proof checks the loop
+under those conditions for every alignment and length. Indirect jumps
+through `copy_ob` still require backward overlap.
+The `memset_evex512` check covers the unrolled stores through 2048 bytes.
+For transfers to a kernel the proofs check the arguments against its
+contract. The separate check for `copy_ob_loop_evex512`
+covers lengths 513 through 640 with a 64-byte aligned source.
+To prove the loop for every length
 above 512 with that alignment, run
 
 ```fish

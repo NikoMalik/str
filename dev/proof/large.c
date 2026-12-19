@@ -26,14 +26,16 @@ static u8 *buffer(void) {
 }
 
 static void check_edges(u8 *end) {
-    for (size_t n = 0; n <= 129; n++) {
+    assert(block > 2049);
+
+    for (size_t n = 0; n <= 2049; n++) {
         u8 *d = end - n;
-        d[-1] = 17;
+        d[-1] = (u8)~n;
         assert(str_memset(d, 0x100 + (int)n, n) == d);
-        assert(d[-1] == 17);
+        assert(d[-1] == (u8)~n);
 
         for (size_t i = 0; i < n; i++) {
-            assert(d[i] == n);
+            assert(d[i] == (u8)n);
         }
     }
 
@@ -66,9 +68,9 @@ static void check_edges(u8 *end) {
 }
 
 static void check_zero_edges(u8 *end, void (*zero)(void *, size_t)) {
-    assert(block > 1025);
+    assert(block > 2049);
 
-    for (size_t n = 0; n <= 1025; n++) {
+    for (size_t n = 0; n <= 2049; n++) {
         u8 *d = end - n;
         d[-1] = 17;
 
@@ -85,6 +87,57 @@ static void check_zero_edges(u8 *end, void (*zero)(void *, size_t)) {
     }
 }
 
+static void check_copy(u8 *d, u8 *s, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        s[i] = (u8)(i + n + (i >> 8));
+        d[i] = (u8)~s[i];
+    }
+
+    d[-1] = 17;
+    assert(str_memcpy(d, s, n) == d);
+    assert(d[-1] == 17);
+
+    for (size_t i = 0; i < n; i++) {
+        assert(d[i] == s[i]);
+        d[i] = (u8)~s[i];
+    }
+
+    assert(str_mempcpy(d, s, n) == d + n);
+    assert(d[-1] == 17);
+
+    for (size_t i = 0; i < n; i++) {
+        assert(d[i] == s[i]);
+        d[i] = (u8)~s[i];
+    }
+
+    assert(str_memmove(d, s, n) == d);
+    assert(d[-1] == 17);
+
+    for (size_t i = 0; i < n; i++) {
+        assert(d[i] == (u8)(i + n + (i >> 8)));
+    }
+}
+
+static void check_copy_gap(void) {
+    const size_t room = 65536;
+    const size_t gap[] = {0, 1, 63, 64, 65, 127, 128, 255, 256, 257};
+    u8 *p = mmap(NULL, size + room + PAGE_SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(p != MAP_FAILED);
+    assert(mprotect(p, room, PROT_READ | PROT_WRITE) == 0);
+    assert(mprotect(p + size, room, PROT_READ | PROT_WRITE) == 0);
+
+    for (size_t n = 16384; n <= 16447; n++) {
+        for (size_t i = 0; i < sizeof gap / sizeof *gap; i++) {
+            assert(n + gap[i] < room);
+            u8 *d = p + size + room - n;
+            u8 *s = p + room - n - gap[i];
+            check_copy(d, s, n);
+        }
+    }
+
+    assert(munmap(p, size + room + PAGE_SIZE) == 0);
+}
+
 static void check_copy_edges(u8 *src_end, u8 *dst_end) {
     assert(block > 1025 + 65);
 
@@ -92,17 +145,7 @@ static void check_copy_edges(u8 *src_end, u8 *dst_end) {
         u8 *s = src_end - n;
         u8 *d = dst_end - n;
 
-        for (size_t i = 0; i < n; i++) {
-            s[i] = (u8)(i + n);
-        }
-
-        d[-1] = 17;
-        assert(str_mempcpy(d, s, n) == dst_end);
-        assert(d[-1] == 17);
-
-        for (size_t i = 0; i < n; i++) {
-            assert(d[i] == (u8)(i + n));
-        }
+        check_copy(d, s, n);
 
         for (size_t delta = 0; delta <= 65; delta++) {
             u8 *p = d - delta;
@@ -163,5 +206,6 @@ int main(void) {
     check_zero_edges(d + size, str_bzero);
     check_zero_edges(d + size, str_explicit_bzero);
     check_copy_edges(s + size, d + size);
+    check_copy_gap();
     return 0;
 }

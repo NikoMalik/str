@@ -271,7 +271,11 @@ base.memmove_sse2:
     ja .Lbase.memmove_sse2_21
     jmp qword ptr [rip + .Lslot_copy_no_1]
 .Lbase.memmove_sse2_20:
+    cmp rdx, qword ptr [rip + .Lslot_copy_of_cut_2]
+    ja 1f
     jmp qword ptr [rip + .Lslot_copy_of_2]
+1:
+    jmp qword ptr [rip + .Lslot_copy_of_3]
 .Lbase.memmove_sse2_21:
     jmp qword ptr [rip + .Lslot_copy_no_2]
 .size base.memmove_sse2, . - base.memmove_sse2
@@ -478,7 +482,11 @@ sse42.memmove_sse2:
     ja .Lsse42.memmove_sse2_21
     jmp qword ptr [rip + .Lslot_copy_no_1]
 .Lsse42.memmove_sse2_20:
+    cmp rdx, qword ptr [rip + .Lslot_copy_of_cut_2]
+    ja 1f
     jmp qword ptr [rip + .Lslot_copy_of_2]
+1:
+    jmp qword ptr [rip + .Lslot_copy_of_3]
 .Lsse42.memmove_sse2_21:
     jmp qword ptr [rip + .Lslot_copy_no_2]
 .size sse42.memmove_sse2, . - sse42.memmove_sse2
@@ -658,7 +666,11 @@ avx2.memmove_avx2:
     ja .Lavx2.memmove_avx2_17
     jmp qword ptr [rip + .Lslot_copy_no_1]
 .Lavx2.memmove_avx2_16:
+    cmp rdx, qword ptr [rip + .Lslot_copy_of_cut_2]
+    ja 1f
     jmp qword ptr [rip + .Lslot_copy_of_2]
+1:
+    jmp qword ptr [rip + .Lslot_copy_of_3]
 .Lavx2.memmove_avx2_17:
     jmp qword ptr [rip + .Lslot_copy_no_2]
 .size avx2.memmove_avx2, . - avx2.memmove_avx2
@@ -845,7 +857,12 @@ avx2_jcc.memmove_avx2_jcc:
     ja .Lavx2_jcc.memmove_avx2_jcc_17
     jmp qword ptr [rip + .Lslot_copy_no_1]
 .Lavx2_jcc.memmove_avx2_jcc_16:
+    .p2align 5
+    cmp rdx, qword ptr [rip + .Lslot_copy_of_cut_2]
+    ja 1f
     jmp qword ptr [rip + .Lslot_copy_of_2]
+1:
+    jmp qword ptr [rip + .Lslot_copy_of_3]
 .Lavx2_jcc.memmove_avx2_jcc_17:
     .balign 32
     jmp qword ptr [rip + .Lslot_copy_no_2]
@@ -1019,7 +1036,11 @@ evex.memmove_evex:
     ja .Levex.memmove_evex_17
     jmp qword ptr [rip + .Lslot_copy_no_1]
 .Levex.memmove_evex_16:
+    cmp rdx, qword ptr [rip + .Lslot_copy_of_cut_2]
+    ja 1f
     jmp qword ptr [rip + .Lslot_copy_of_2]
+1:
+    jmp qword ptr [rip + .Lslot_copy_of_3]
 .Levex.memmove_evex_17:
     jmp qword ptr [rip + .Lslot_copy_no_2]
 .size evex.memmove_evex, . - evex.memmove_evex
@@ -1198,7 +1219,12 @@ evex_jcc.memmove_evex_jcc:
     .balign 32
     jmp qword ptr [rip + .Lslot_copy_no_1]
 .Levex_jcc.memmove_evex_jcc_16:
+    .p2align 5
+    cmp rdx, qword ptr [rip + .Lslot_copy_of_cut_2]
+    ja 1f
     jmp qword ptr [rip + .Lslot_copy_of_2]
+1:
+    jmp qword ptr [rip + .Lslot_copy_of_3]
 .Levex_jcc.memmove_evex_jcc_17:
     jmp qword ptr [rip + .Lslot_copy_no_2]
 .size evex_jcc.memmove_evex_jcc, . - evex_jcc.memmove_evex_jcc
@@ -1311,6 +1337,8 @@ evex512.memmove_evex512:
 .Levex512.memmove_evex512_9:
     cmp rdx, 1024
     ja .Lmemmove_evex512_large
+    mov rax, rdi
+.Lcopy_evex512_513_1024:
     .irp reg, 16, 17, 18, 19, 20, 21, 22, 23
         vmovdqu64 zmm\reg, zmmword ptr [rsi + (\reg - 16) * 64]
     .endr
@@ -1323,7 +1351,6 @@ evex512.memmove_evex512:
     .irp reg, 24, 25, 26, 27, 28, 29, 30, 31
         vmovdqu64 zmmword ptr [rdi + rdx - (32 - \reg) * 64], zmm\reg
     .endr
-    mov rax, rdi
     ret
 .Lmemmove_evex512_large:
     mov rax, rdi
@@ -1337,7 +1364,7 @@ evex512.memmove_evex512:
     mov rax, rsi
     sub rax, rdi
     cmp rax, rdx
-    jae .Levex512.memmove_evex512_12
+    jae .Lcopy_evex512_no_overlap
     cmp rdx, qword ptr [rip + .Lslot_copy_of_cut_0]
     ja .Levex512.memmove_evex512_13
     jmp qword ptr [rip + .Lslot_copy_of_0]
@@ -1345,22 +1372,16 @@ evex512.memmove_evex512:
     cmp rdx, qword ptr [rip + .Lslot_copy_ob_cut_1]
     ja .Levex512.memmove_evex512_14
     jmp qword ptr [rip + .Lslot_copy_ob_1]
-.Levex512.memmove_evex512_12:
-    cmp rdx, qword ptr [rip + .Lslot_copy_no_cut_0]
-    ja .Levex512.memmove_evex512_15
-    jmp qword ptr [rip + .Lslot_copy_no_0]
 .Levex512.memmove_evex512_13:
     cmp rdx, qword ptr [rip + .Lslot_copy_of_cut_1]
     ja .Levex512.memmove_evex512_16
     jmp qword ptr [rip + .Lslot_copy_of_1]
 .Levex512.memmove_evex512_14:
     jmp qword ptr [rip + .Lslot_copy_ob_2]
-.Levex512.memmove_evex512_15:
-    cmp rdx, qword ptr [rip + .Lslot_copy_no_cut_1]
-    ja .Levex512.memmove_evex512_17
-    jmp qword ptr [rip + .Lslot_copy_no_1]
 .Levex512.memmove_evex512_16:
+    cmp rdx, qword ptr [rip + .Lslot_copy_of_cut_2]
+    ja 1f
     jmp qword ptr [rip + .Lslot_copy_of_2]
-.Levex512.memmove_evex512_17:
-    jmp qword ptr [rip + .Lslot_copy_no_2]
+1:
+    jmp qword ptr [rip + .Lslot_copy_of_3]
 .size evex512.memmove_evex512, . - evex512.memmove_evex512

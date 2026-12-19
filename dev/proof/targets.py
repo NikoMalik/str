@@ -37,7 +37,7 @@ FUNCS = {
     'strcmp_tail': kernels('strcmp_tail'),
     'strcpy_long': kernels('strcpy_long', evex='evex'),
     # Representative loops. The runtime table also selects other kernels by size.
-    'copy_no': kernels('copy_no_loop', evex='avx2', evex512='avx2'),
+    'copy_no': {**kernels('copy_no_loop', evex='avx2'), 'evex512': 'copy_ob_loop_evex512'},
     'fill_large': kernels('fill_loop', evex='evex', evex512='evex'),
     'memcmp_large': kernels('cmp_loop'),
     'memchr_large': kernels('chr_loop'),
@@ -54,6 +54,7 @@ SPLIT = {
 KERNEL_LO = {
     'copy_no_loop_sse2': 9,
     'copy_no_loop_avx2': 9,
+    'copy_ob_loop_evex512': 9,
 }
 
 SETMAX = {
@@ -74,7 +75,7 @@ DERIVED_DEPS = {
     'bcopy': ('memmove',),
     'bzero': ('memset',),
     'explicit_bzero': ('memset',),
-    'mempcpy': ('memcpy',),
+    'mempcpy': ('memcpy', 'copy_no'),
     'strncat': ('strlen', 'strnlen', 'memcpy'),
     'strlcpy': ('strlen', 'memcpy'),
     'strlcat': ('strnlen', 'strlen', 'memcpy'),
@@ -143,6 +144,7 @@ SMOKE = (
     ('copy_no_loop_avx2', 'copy_no_loop_avx2', 'copy_no', ('--induct', '--class-lo', '9', '--align', '0')),
     ('copy_ob_loop_evex', 'copy_ob_loop_evex', 'copy_ob', ('--max', '640', '--class-lo', '9', '--align', '0')),
     ('copy_ob_loop_evex512', 'copy_ob_loop_evex512', 'copy_ob', ('--max', '640', '--class-lo', '9', '--align', '0')),
+    ('copy_no_back_evex512', 'copy_ob_loop_evex512', 'copy_no', ('--induct', '--class-lo', '9', '--classes', '1')),
     ('fill_nt_evex512', 'fill_nt_evex512', 'fill_large', ('--induct', '--class-lo', '9', '--align', '0')),
     ('fill_loop_evex', 'fill_loop_evex', 'fill_large', ('--induct', '--class-lo', '9', '--align', '0')),
     ('derived_bcmp', 'str_bcmp', 'bcmp', ('--induct', '--classes', '1')),

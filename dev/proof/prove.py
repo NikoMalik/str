@@ -803,7 +803,13 @@ class Copy(Writer):
         for slot in ('copy_no', 'copy_of', 'copy_ob'):
             for t in named_targets(img, entry, (slot + '_',)):
                 out[t] = (lambda s: lambda prover, st: self.c_large(prover, st, s))(slot)
+        if img.symbols.get('copy_ob_loop_evex512') in out:
+            out[img.symbols['copy_ob_loop_evex512']] = self.c_disjoint_backward
         return out
+
+    def c_disjoint_backward(self, prover, st):
+        prover.prove(st, [('backward disjoint copy above 512', [S.ule(self.n, const(64, 512))])], self.show())
+        return self.c_large(prover, st, 'copy_no')
 
     def c_large(self, prover, st, slot=None):
         if getattr(self, 'window', False) and st.stores:
@@ -2246,7 +2252,8 @@ class OverBcmp(OverTail):
 
 class CopyWrapper:
     def early(self, a, n):
-        return S.not_(fits(S.sub(a, self.s), const(64, n), self.n))
+        length = n if isinstance(n, S.T) else const(64, n)
+        return S.not_(fits(S.sub(a, self.s), length, self.n))
 
     def copy_args(self, st):
         if st.stores or st.cover:
@@ -2284,7 +2291,10 @@ class OverMempcpy(CopyWrapper, Copy):
         return S.add(self.d, self.n)
 
     def contracts(self, img, entry):
-        return {t: self.c_large for t in named_targets(img, img.symbols['mempcpy_large'], ('str_memcpy',))}
+        out = {t: self.c_large for t in named_targets(img, img.symbols['mempcpy_large'], ('str_memcpy',))}
+        if 'copy_ob_loop_evex512' in img.symbols:
+            out[img.symbols['copy_ob_loop_evex512']] = self.c_disjoint_backward
+        return out
 
     def c_large(self, prover, st, slot=None):
         out = self.copy_args(st)
@@ -3520,14 +3530,17 @@ class Prover:
         if not hasattr(self, '_table_ranges'):
             from opt.lang import parse_file
             rec = parse_file(HERE.parent.parent / 'common.sk', isa='sse2').records['str_table']
-            self._table_ranges = {fn: (tbase + foff, tbase + foff + fty.size) for fn, fty, foff in rec.fields}
+            self._table_ranges = {fn: [(tbase + foff, tbase + foff + fty.size)] for fn, fty, foff in rec.fields}
+            extra = self.mach.image.symbols.get('copy_of_slot_3')
+            if extra is not None:
+                self._table_ranges['copy_of'].append((extra, extra + 8))
         addr = X.mem_addr(st, j, j['ops'][0]['mem'])
         aligned8 = S.is_zero(S.band(addr, const(64, 7)))
         for s in slots:
             if s not in self._table_ranges:
                 continue
-            lo_a, hi_a = self._table_ranges[s]
-            in_slot = S.and_(S.ule(const(64, lo_a), addr), S.ult(addr, const(64, hi_a)), aligned8)
+            in_slot = S.or_(*(S.and_(S.ule(const(64, lo_a), addr), S.ult(addr, const(64, hi_a)), aligned8)
+                              for lo_a, hi_a in self._table_ranges[s]))
             if self.solver.check(*st.pc, S.not_(in_slot)) == 'unsat':
                 if s.startswith('copy_'):
                     return lambda prover, st, s=s: self.spec.c_large(prover, st, s)

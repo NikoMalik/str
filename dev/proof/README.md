@@ -20,9 +20,12 @@ It skips padding NOPs and compares `vmovq` by decoded operands and mnemonic.
 For `bzero` and `explicit_bzero` it checks the original argument setup and
 the exact indirect jump from the reference `memset` entry
 
-For `evex512.memset_evex512` it compares the code through 512 bytes and
-the dispatch to the fill loops, allowing for the change in offset.
-The machine-code proof checks the extra stores for 513 through 2048 bytes
+For `evex512.memset_evex512` the checker adds the 32-byte case to the
+reference zero-length path and adjusts the two jumps over it. It also
+swaps the halves of each group of 2, 4 or 8 ZMM stores to match the
+tail-first order. It compares the resulting bytes through 512 bytes and
+the dispatch to the fill loops at its new offset. The machine-code proof
+checks all lengths, including the aligned stores for 513 through 2048 bytes
 
 The five `pick_*` entries now walk tables. `pick.c` checks the complete
 table built on the host, including each function pointer and size threshold.

@@ -63,10 +63,15 @@ block that loads the first and last 512 bytes into 16 ZMM registers before
 writing either half. Each entry sets its own return pointer. The load
 order lets `memmove` handle overlap in both directions
 
-EVEX512 `memset` fills the first and last 512 bytes with eight vector
-stores each for lengths from 513 to 1024. For 1025 to 2048 bytes it
-fills the first and last 1024 bytes with 16 vector stores each.
-Larger fills use the selected loop
+For lengths up to 64 bytes, EVEX512 `memset` checks for 0 and 32 together.
+It returns immediately for 0, uses one unmasked YMM store for 32 and
+uses a masked ZMM store for the remaining lengths
+
+For 65 to 2048 bytes, EVEX512 `memset` fills the tail before the head.
+For 513 to 1024 bytes each block covers 512 bytes, and for 1025 to 2048
+each covers 1024 bytes. In these two ranges, the first and last stores
+of each block cover its edges and the interior stores use 64-byte
+aligned addresses. Larger fills use the selected loop
 
 On CPUs with ZMM, ERMS, FSRM and an inclusive L3 cache, backward
 overlapping moves above 512 bytes use 64-byte vectors. With a 512 KiB L2

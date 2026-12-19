@@ -1,6 +1,7 @@
 import subprocess
 import sys
 import tempfile
+from itertools import groupby
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -22,12 +23,45 @@ def image(path):
     return sections, symbols
 
 
-def instructions(text, fn, symbols):
+def tail_first_stores(ops):
+    for stores, run in groupby(ops, lambda op: op['mnemonic'] == 'vmovdqu64'):
+        if not stores:
+            yield from run
+            continue
+        block = list(run)
+        assert len(block) in (2, 4, 8)
+        offset = block[0]['offset']
+        mid = len(block) // 2
+        for op in block[mid:] + block[:mid]:
+            yield {**op, 'offset': offset}
+            offset += op['len']
+
+
+def fill_prefix(reference):
+    code = bytearray.fromhex(''.join(raw for _, raw, _ in reference))
+    ops = x86.decode(code)
+    test, = (op for op in ops if op['mnemonic'] == 'test')
+    zero, = (op['ops'][0]['branch'] for op in ops if op['mnemonic'] == 'je')
+    fill32 = bytes.fromhex('85d2 740c 62e27d287ac6 62e1fe287f07')
+    assert test['gas'] == 'testq %rdx,%rdx' and test['len'] == 3
+    code[test['offset']:test['offset'] + 3] = bytes.fromhex('f6c25f')
+    for op in ops:
+        if op['mnemonic'] == 'ja' and op['offset'] < zero < op['ops'][0]['branch']:
+            assert op['len'] == 2
+            code[op['offset'] + 1] += len(fill32)
+    code[zero:zero] = fill32
+    return [(op['offset'], op['bytes'], None) for op in x86.decode(code)]
+
+
+def instructions(text, fn, symbols, *, tail_first=False):
     start = fn.value - text.addr
     assert 0 <= start < start + fn.size <= len(text.data)
     targets = {s.value: name for name, s in sorted(symbols.items())}
     objects = [s for s in symbols.values() if s.type == 'STT_OBJECT']
-    for op in x86.decode(text.data[start:start + fn.size], fn.value):
+    ops = x86.decode(text.data[start:start + fn.size], fn.value)
+    if tail_first:
+        ops = tail_first_stores(ops)
+    for op in ops:
         if op['mnemonic'] == 'nop':
             continue
         pos = op['offset'] - fn.value
@@ -78,11 +112,12 @@ def check(actual, reference):
         if name in PICKERS or name in DIVERGED:
             continue
         if name == 'evex512.memset_evex512':
-            before = list(instructions(expected['.text'], ref, exports))
+            before = list(instructions(expected['.text'], ref, exports, tail_first=True))
             after = list(instructions(sections['.text'], sym, symbols))
             split = next(i for i, (_, _, target) in enumerate(before) if target is not None)
+            prefix = fill_prefix(before[:split])
             dispatch = [(pos + sym.size - ref.size, raw, target) for pos, raw, target in before[split:]]
-            if after[:split] != before[:split] or after[-len(dispatch):] != dispatch:
+            if after[:len(prefix)] != prefix or after[-len(dispatch):] != dispatch:
                 raise ValueError(f'{name} changed outside the unrolled fills')
             checked.add((sym.value, ref.value))
             continue

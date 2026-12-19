@@ -709,16 +709,16 @@ evex_jcc.memset_evex_jcc:
     lea r8, [rdi + rdx - \width]
     and rcx, -64
     and r8, -64
-    vmovdqu64 zmmword ptr [rdi + rdx - \width], zmm16
-    .irp offset, \offsets
-        vmovdqu64 zmmword ptr [r8 + \offset], zmm16
-    .endr
-    vmovdqu64 zmmword ptr [rdi + rdx - 64], zmm16
+    cmp r8, rdi
+    cmovb r8, rdi
     vmovdqu64 zmmword ptr [rdi], zmm16
     .irp offset, \offsets
         vmovdqu64 zmmword ptr [rcx + \offset], zmm16
     .endr
-    vmovdqu64 zmmword ptr [rdi + \width - 64], zmm16
+    .irp offset, 0, \offsets
+        vmovdqu64 zmmword ptr [r8 + \offset], zmm16
+    .endr
+    vmovdqu64 zmmword ptr [rdi + rdx - 64], zmm16
     mov rax, rdi
     ret
 .endm

@@ -76,11 +76,12 @@ For lengths up to 64 bytes, EVEX512 `memset` checks for 0 and 32 together.
 It returns immediately for 0, uses one unmasked YMM store for 32 and
 uses a masked ZMM store for the remaining lengths
 
-For 65 to 2048 bytes, EVEX512 `memset` fills the tail before the head.
-For 513 to 1024 bytes each block covers 512 bytes, and for 1025 to 2048
-each covers 1024 bytes. In these two ranges, the first and last stores
-of each block cover its edges and the interior stores use 64-byte
-aligned addresses. Larger fills use the selected loop
+For 65 to 512 bytes, EVEX512 `memset` fills the tail before the head.
+For 513 to 1024 bytes it uses 17 ZMM stores, and for 1025 to 2048
+it uses 33. The head starts at the destination and continues at the
+next cache line. The tail starts at the last 512 or 1024 bytes,
+rounded down to a cache line and clamped to the destination.
+One final store covers the last 64 bytes. Larger fills use the selected loop
 
 On CPUs with ZMM, ERMS, FSRM and an inclusive L3 cache, backward
 overlapping moves above 512 bytes use 64-byte vectors. With a 512 KiB L2
@@ -107,8 +108,8 @@ and a 12 MiB L3, the following thresholds apply
   Gaps below 64 bytes use the ZMM loop in both `rep movsb` ranges
 - `memchr` switches to 32-byte vectors when the remaining scan exceeds
   16 MiB, computed as `1 << l3_log2`
-- Fills switch to streaming stores above 8 MiB, computed as
-  `1 << (l3_log2 - 1)`
+- Fills switch to `rep stosb` above 4 KiB and to streaming stores
+  above 8 MiB, computed as `1 << (l3_log2 - 1)`
 
 ## Verification
 

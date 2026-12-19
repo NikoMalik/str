@@ -26,16 +26,27 @@ static u8 *buffer(void) {
 }
 
 static void check_edges(u8 *end) {
-    assert(block > 2049);
+    assert(block > 2049 + 64);
 
     for (size_t n = 0; n <= 2049; n++) {
-        u8 *d = end - n;
-        d[-1] = (u8)~n;
-        assert(str_memset(d, 0x100 + (int)n, n) == d);
-        assert(d[-1] == (u8)~n);
+        size_t padding = n > 512 && n <= 2048 ? 64 : 0;
 
-        for (size_t i = 0; i < n; i++) {
-            assert(d[i] == (u8)n);
+        for (size_t gap = 0; gap <= padding; gap++) {
+            u8 *d = end - n - gap;
+            u8 value = (u8)(n + gap);
+            d[-1] = (u8)~value;
+
+            if (gap) {
+                d[n] = (u8)~value;
+            }
+
+            assert(str_memset(d, 0x100 + value, n) == d);
+            assert(d[-1] == (u8)~value);
+            assert(!gap || d[n] == (u8)~value);
+
+            for (size_t i = 0; i < n; i++) {
+                assert(d[i] == value);
+            }
         }
     }
 

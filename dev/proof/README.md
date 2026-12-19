@@ -40,8 +40,9 @@ It does not cover arbitrary cache sizes or inconsistent CPU feature masks
 
 `proof_large` exercises the public memory operations with a 4 GiB buffer
 and a binary needle ending at the last accessible byte. Its middle blocks
-alias each other to keep the test small. It also checks fills of 0 through
-2049 bytes, both zeroing wrappers for lengths 0 through 2049 and
+alias each other to keep the test small. It checks fills of 0 through
+2049 bytes and tests all 64 destination alignments for each length from
+513 through 2048. It also checks both zeroing wrappers for lengths 0 through 2049 and
 overlapping moves of 512 through 1088 bytes in both
 directions at a protected page boundary. It checks `memcpy`, `mempcpy` and
 `memmove` with the destination 4 GiB plus 0, 1, 63, 64, 65, 127, 128,

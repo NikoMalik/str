@@ -32,6 +32,15 @@ threads. `str_choose()->name` gives the active bundle
 The default symbols have the `str_` prefix, for example `str_memcpy`
 and `str_strlen`. See [the C declarations](dev/lab/str_abi.h)
 
+Every function is also exported under its libc name, so linking the object
+replaces the libc versions in the program and in the shared libraries it
+loads. Fortified calls such as `__memcpy_chk` still go to libc.
+Assemble with `-DSTR_PREFIX_ONLY` to keep only the `str_` names
+
+```fish
+cc -DSTR_PREFIX_ONLY -c str.S -o libstr.o
+```
+
 - Memory operations include `memcpy`, `memmove`, `memset`, `memcmp`, `memchr`,
   `memmem`, `mempcpy`, `bcmp`, `bcopy`, `bzero` and `explicit_bzero`
 - String operations include `strlen`, `strnlen`, `strcmp`, `strcpy`, `strcat`,

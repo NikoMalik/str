@@ -22,3 +22,11 @@
 #include "asm/derived.S"
 #include "asm/strstr.S"
 #include "asm/tables.S"
+
+#if !defined(STR_BENCH) && !defined(STR_PREFIX_ONLY)
+.irp name, memcpy, memmove, memset, memcmp, memchr, memmem, mempcpy, bcmp, bcopy, bzero, explicit_bzero, strlen, strnlen, strcmp, strcpy, strcat, strncat, strlcpy, strlcat, strspn, strcspn, strpbrk, strsep, strtok, strtok_r, strstr
+.globl \name
+.type \name, @function
+.set \name, str_\name
+.endr
+#endif

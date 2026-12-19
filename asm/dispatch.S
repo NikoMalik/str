@@ -431,47 +431,7 @@ str_dispatch:
     cmp esi, 64
     jb .Lstr_dispatch_17
     lea rdi, [rsp + 76]
-    mov esi, 9
-    call pick_copy_of
-    mov r8, rax
-    mov qword ptr [rip + chosen_cfg + 200], r8
-    mov qword ptr [rip + chosen_cfg + 208], r8
-    mov qword ptr [rip + chosen_cfg + 216], r8
-    mov qword ptr [rip + chosen_cfg + 336], -1
-    mov qword ptr [rip + chosen_cfg + 344], -1
-    xor edx, edx
-    mov esi, 10
-    .balign 32
-.Lstr_dispatch_20:
-    lea rdi, [rsp + 76]
-    call pick_copy_of
-    cmp rax, r8
-    je .Lstr_dispatch_22
-    cmp edx, 2
-    jae .Lstr_dispatch_22
-    mov ecx, esi
-    mov edi, 1
-    shl rdi, cl
-    lea rcx, [rip + chosen_cfg]
-    mov qword ptr [rcx + rdx*8 + 336], rdi
-    inc edx
-    mov ecx, edx
-    cmp edx, 3
-    jae .Lstr_dispatch_42
-    .balign 32
-.Lstr_dispatch_21:
-    lea rdi, [rip + chosen_cfg]
-    mov qword ptr [rdi + rcx*8 + 200], rax
-    inc ecx
-    mov r8, rax
-    cmp ecx, 3
-    jb .Lstr_dispatch_21
-    .balign 32
-.Lstr_dispatch_22:
-    inc esi
-    cmp esi, 64
-    jb .Lstr_dispatch_20
-    lea rdi, [rsp + 76]
+    call init_copy_of
     mov esi, 9
     call pick_copy_ob
     mov qword ptr [rip + chosen_cfg + 224], rax
@@ -574,28 +534,6 @@ str_dispatch:
     mov rsi, r9
     mov ecx, 51
     rep movsq
-    mov qword ptr [rip + .Lslot_copy_of_cut_2], -1
-    mov rax, qword ptr [rip + chosen_cfg + 344]
-    cmp rax, -1
-    je .Lstr_dispatch_of3_done
-    tzcnt esi, eax
-    inc esi
-.Lstr_dispatch_of3:
-    lea rdi, [rsp + 76]
-    call pick_copy_of
-    cmp rax, qword ptr [rip + chosen_cfg + 216]
-    jne .Lstr_dispatch_of3_found
-    inc esi
-    cmp esi, 64
-    jb .Lstr_dispatch_of3
-    jmp .Lstr_dispatch_of3_done
-.Lstr_dispatch_of3_found:
-    mov qword ptr [rip + .Lslot_copy_of_3], rax
-    mov ecx, esi
-    mov eax, 1
-    shl rax, cl
-    mov qword ptr [rip + .Lslot_copy_of_cut_2], rax
-.Lstr_dispatch_of3_done:
     mov dword ptr [rip + chosen_ready], 1
     add rsp, 96
     pop r13
@@ -803,9 +741,6 @@ str_dispatch:
 .Lstr_dispatch_41:
     mov r8, rax
     jmp .Lstr_dispatch_19
-.Lstr_dispatch_42:
-    mov r8, rax
-    jmp .Lstr_dispatch_22
 .Lstr_dispatch_43:
     mov r8, rax
     jmp .Lstr_dispatch_25
@@ -864,6 +799,45 @@ str_dispatch:
     mov eax, edi
     jmp .Lstr_dispatch_10
 .size str_dispatch, . - str_dispatch
+
+.balign 16
+.type init_copy_of, @function
+init_copy_of:
+    mov esi, 9
+    call pick_copy_of
+    lea r11, [rip + chosen_cfg]
+    mov qword ptr [r11 + 200], rax
+    mov qword ptr [r11 + 208], rax
+    mov qword ptr [r11 + 216], rax
+    mov qword ptr [r11 + 336], -1
+    mov qword ptr [r11 + 344], -1
+    mov qword ptr [rip + .Lslot_copy_of_cut_2], -1
+    mov r8, rax
+    xor edx, edx
+.Lcopy_of_next:
+    inc esi
+    cmp esi, 64
+    je .Lcopy_of_done
+    call pick_copy_of
+    cmp rax, r8
+    je .Lcopy_of_next
+    mov ecx, esi
+    mov r8d, 1
+    shl r8, cl
+    cmp edx, 2
+    je .Lcopy_of_fourth
+    mov qword ptr [r11 + rdx*8 + 336], r8
+    mov qword ptr [r11 + rdx*8 + 208], rax
+    mov qword ptr [r11 + 216], rax
+    mov r8, rax
+    inc edx
+    jmp .Lcopy_of_next
+.Lcopy_of_fourth:
+    mov qword ptr [rip + .Lslot_copy_of_3], rax
+    mov qword ptr [rip + .Lslot_copy_of_cut_2], r8
+.Lcopy_of_done:
+    ret
+.size init_copy_of, . - init_copy_of
 
 .subsection 209
 .balign 64, 0xcc

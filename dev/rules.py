@@ -1369,15 +1369,16 @@ def fit_model(src, hosts, wls, train_machines):
         loop = compose_mode_and_isa(Node(choice='loop'), isa_by_fam['copy_of'], known_bits=fsrm_bits)
         if 'copy_of_loop_evex512' in src.base_needs:
             loop = Node(pred=('bit', 'ZMM'), yes=Node(choice='copy_of_loop_evex512', known_bits={'ZMM'}), no=loop)
+        rep = compose_mode_and_isa(Node(choice='rep'), isa_by_fam['copy_of'], known_bits=fsrm_bits)
+
+        def forward_ranges(middle, large):
+            return Node(pred=('cache_ge', 'l3_share_log2', large), yes=rep, no=Node(
+                pred=('cache_ge', 'l2_log2', middle), yes=loop, no=Node(
+                    pred=('cache_ge', 'l2_log2', -7), yes=rep, no=loop)))
+
+        forward = Node(pred=wide, yes=forward_ranges(-3, 2), no=forward_ranges(-4, 3))
         class_trees['copy_of'] = Node(pred=('bit', 'AMD'), yes=class_trees['copy_of'], no=Node(
-            pred=fsrm, no=class_trees['copy_of'], yes=Node(
-                pred=('cache_ge', 'l3_share_log2', 3),
-                yes=compose_mode_and_isa(Node(choice='rep'), isa_by_fam['copy_of'], known_bits=fsrm_bits),
-                no=Node(
-                    pred=('cache_ge', 'l2_log2', -4), yes=loop, no=Node(
-                        pred=('cache_ge', 'l2_log2', -7),
-                        yes=compose_mode_and_isa(Node(choice='rep'), isa_by_fam['copy_of'], known_bits=fsrm_bits),
-                        no=loop)))))
+            pred=fsrm, no=class_trees['copy_of'], yes=forward))
     if {'chr_loop_evex512', 'chr_loop_evex'} <= src.base_needs.keys():
         scan = Node(pred=('cache_ge', 'l3_log2', 0),
                     yes=Node(choice='chr_loop_evex', known_bits={'AVX512'}),

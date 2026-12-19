@@ -1375,6 +1375,12 @@ evex512.memmove_evex512:
 .Levex512.memmove_evex512_13:
     cmp rdx, qword ptr [rip + .Lslot_copy_of_cut_1]
     ja .Levex512.memmove_evex512_16
+    cmp rax, 64
+    jb .Lmove_evex512_other
+    lea rcx, [rip + copy_of_rep_evex512]
+    cmp qword ptr [rip + .Lslot_copy_of_1], rcx
+    je .Lcopy_evex512_rep
+.Lmove_evex512_other:
     jmp qword ptr [rip + .Lslot_copy_of_1]
 .Levex512.memmove_evex512_14:
     jmp qword ptr [rip + .Lslot_copy_ob_2]

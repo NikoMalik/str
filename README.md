@@ -87,6 +87,12 @@ and a 12 MiB L3, the following thresholds apply
   destination goes straight to `rep movsb`. For an unaligned destination,
   it saves the first 64 bytes in one ZMM register, copies from the next
   cache line and writes the saved bytes last
+- Forward overlapping moves on non-AMD CPUs use four ranges above 1024
+  bytes. With a 1 MiB L3 share, the ZMM loop runs through 4 KiB, then
+  `rep movsb` through 64 KiB, the ZMM loop through 4 MiB and `rep movsb`
+  above 4 MiB. The cuts are L2 / 128, L2 / 8 and 4 * the L3 share.
+  The second range shares the destination alignment code with `memcpy`.
+  Gaps below 64 bytes use the ZMM loop in both `rep movsb` ranges
 - `memchr` switches to 32-byte vectors when the remaining scan exceeds
   16 MiB, computed as `1 << l3_log2`
 - Fills switch to streaming stores above 8 MiB, computed as
@@ -120,7 +126,9 @@ python3 dev/lab/lab.py report .lab/asm/out.txt
 The original `.sk` package and Python compiler remain the reference for
 IR proofs, [tuning](dev/lab/README.md) and the separate `libstr_wasm2o` ABI.
 `proof_check_assembly` links the reference and compares it with the assembly
-build. `prove_symbolic` includes that comparison, the IR proofs and the
+build. It also checks both ends of each size class against the assembled
+forward move table, including its private fourth slot. `prove_symbolic`
+includes that comparison, the IR proofs and the
 machine-code smoke tests. `prove` also runs native replay, which needs AVX-512.
 See [the proof guide](dev/proof/README.md) for coverage and limitations
 

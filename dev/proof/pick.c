@@ -6,6 +6,10 @@ extern picker pick_copy_no, pick_copy_of, pick_copy_ob, pick_fill, pick_chr;
 extern picker ref_pick_copy_no, ref_pick_copy_of, ref_pick_copy_ob, ref_pick_fill, ref_pick_chr;
 extern struct str_table ref_str_table;
 extern void *ref_str_memcpy(void *, const void *, size_t);
+extern void init_copy_of(const struct str_facts *);
+extern struct str_config chosen_cfg;
+extern uintptr_t copy_of_slot_3;
+extern size_t copy_of_cut_2;
 
 static const struct {
     const char *name;
@@ -30,11 +34,38 @@ static uintptr_t to_ref(uintptr_t off) {
     return i >= 0 && i < 2 * XLAT_BIAS ? (uintptr_t)xlat[i] : off;
 }
 
+static uintptr_t forward_kernel(size_t n) {
+    const struct str_table *t = &chosen_cfg.table;
+
+    if (n <= t->copy_of_cut[0]) {
+        return (uintptr_t)t->copy_of[0];
+    }
+
+    if (n <= t->copy_of_cut[1]) {
+        return (uintptr_t)t->copy_of[1];
+    }
+
+    return n <= copy_of_cut_2 ? (uintptr_t)t->copy_of[2] : copy_of_slot_3;
+}
+
 static int check(const struct str_facts *f) {
+    init_copy_of(f);
+
     for (unsigned k = 0; k < 64; k++) {
         for (size_t i = 0; i < sizeof families / sizeof families[0]; i++) {
-            uintptr_t got = to_ref(families[i].actual(f, k) - (uintptr_t)str_memcpy);
+            uintptr_t kernel = families[i].actual(f, k);
+            uintptr_t got = to_ref(kernel - (uintptr_t)str_memcpy);
             uintptr_t want = families[i].reference(f, k) - (uintptr_t)ref_str_memcpy;
+
+            if (families[i].actual == pick_copy_of && k >= 9) {
+                size_t lo = ((size_t)1 << k) + 1;
+                size_t hi = k == 63 ? SIZE_MAX : (size_t)2 << k;
+
+                if (forward_kernel(lo) != kernel || forward_kernel(hi) != kernel) {
+                    fprintf(stderr, "copy_of slots bits=%#x l2=%u share=%u k=%u\n", f->bits, f->l2_log2, f->l3_share_log2, k);
+                    return 1;
+                }
+            }
 
             if (got != want) {
                 fprintf(stderr, "%s bits=%#x caches=%u,%u,%u,%u k=%u got=%#lx want=%#lx\n",

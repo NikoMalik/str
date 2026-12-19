@@ -1119,6 +1119,7 @@ evex512.memcpy_evex512:
     dec ecx
     cmp ecx, 255
     jb copy_ob_loop_evex512
+.Lcopy_evex512_rep:
     mov rax, rdi
     test edi, 63
     je .Lcopy_evex512_aligned

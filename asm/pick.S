@@ -91,6 +91,8 @@ pick_\fam:
 pick_rules_copy_no:
     RULE STR_ERMS|STR_AMD, F_L3_SHARE, 1, F_NONE, 0, .Lpick_copy_no_0
     RULE STR_ERMS|STR_AMD, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_1
+    RULE WIDE_INCLUSIVE, F_L3_SHARE, 1, F_NONE, 0, .Lpick_copy_no_2
+    RULE WIDE_INCLUSIVE, F_L3_SHARE, 0, F_NONE, 0, .Lpick_copy_no_5
     RULE STR_ERMS|STR_FSRM, F_L3_SHARE, 2, F_NONE, 0, .Lpick_copy_no_2
     RULE WIDE_INCLUSIVE, F_L2, -6, F_NONE, 0, .Lpick_copy_no_3
     RULE WIDE_INCLUSIVE, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_5

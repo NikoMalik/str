@@ -3531,9 +3531,10 @@ class Prover:
             from opt.lang import parse_file
             rec = parse_file(HERE.parent.parent / 'common.sk', isa='sse2').records['str_table']
             self._table_ranges = {fn: [(tbase + foff, tbase + foff + fty.size)] for fn, fty, foff in rec.fields}
-            extra = self.mach.image.symbols.get('copy_of_slot_3')
-            if extra is not None:
-                self._table_ranges['copy_of'].append((extra, extra + 8))
+            for family in ('copy_no', 'copy_of'):
+                extra = self.mach.image.symbols.get(family + '_slot_3')
+                if extra is not None:
+                    self._table_ranges[family].append((extra, extra + 8))
         addr = X.mem_addr(st, j, j['ops'][0]['mem'])
         aligned8 = S.is_zero(S.band(addr, const(64, 7)))
         for s in slots:

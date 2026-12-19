@@ -77,8 +77,11 @@ On CPUs with ZMM, ERMS, FSRM and an inclusive L3 cache, backward
 overlapping moves above 512 bytes use 64-byte vectors. With a 512 KiB L2
 and a 12 MiB L3, the following thresholds apply
 
-- Non-overlapping copies on non-AMD CPUs switch to `rep movsb` above
-  8 KiB, computed as `1 << (l2_log2 - 6)`. When the middle slot selects
+- Non-overlapping copies on non-AMD CPUs use four ranges above 1024
+  bytes. With a 1 MiB L3 share, the ZMM loop runs through 8 KiB, then
+  `rep movsb` through 1 MiB, the ZMM loop through 2 MiB and streaming
+  stores above 2 MiB. The cuts are L2 / 64, the L3 share and twice
+  the L3 share. When the second slot selects
   `copy_no_rep_avx2`, EVEX512 shares this path across `memcpy`, `mempcpy`
   and non-overlapping `memmove`. If the low 32 bits of `dst - src` are
   in 1..255, it copies backwards with 64-byte vectors to avoid a slow
@@ -127,7 +130,8 @@ The original `.sk` package and Python compiler remain the reference for
 IR proofs, [tuning](dev/lab/README.md) and the separate `libstr_wasm2o` ABI.
 `proof_check_assembly` links the reference and compares it with the assembly
 build. It also checks both ends of each size class against the assembled
-forward move table, including its private fourth slot. `prove_symbolic`
+tables for non-overlapping copies and forward moves, including their
+private fourth slots. `prove_symbolic`
 includes that comparison, the IR proofs and the
 machine-code smoke tests. `prove` also runs native replay, which needs AVX-512.
 See [the proof guide](dev/proof/README.md) for coverage and limitations

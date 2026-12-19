@@ -173,6 +173,17 @@ static void check_forward_ranges(void) {
 }
 
 static void check_copy_edges(u8 *src_end, u8 *dst_end) {
+    const size_t cuts[] = {8192, 1 << 20, 2 << 20};
+
+    for (size_t c = 0; c < sizeof cuts / sizeof *cuts; c++) {
+        for (size_t n = cuts[c] - 1; n <= cuts[c] + 1; n++) {
+            assert(n + 64 < 2 * block);
+            check_copy(dst_end - n, src_end - n, n);
+            check_copy(dst_end - n - 63, src_end - n, n);
+            check_copy(dst_end - n, src_end - n - 1, n);
+        }
+    }
+
     assert(block > 1025 + 65);
 
     for (size_t n = 0; n <= 1025; n++) {

@@ -500,15 +500,19 @@ class LabTest(unittest.TestCase):
 
         for log2 in (16, 19, 22):
             host = {'bits': bits, 'l2_log2': log2, 'l3_share_log2': 20}
-            fns, cuts = rules.compress_regimes(trees['copy_no'], host, 9)
-            self.assertEqual(cuts, [1 << (log2 - 6), 1 << 22])
-            self.assertEqual(fns[0], 'copy_of_loop_evex512')
+            copy = trees['copy_no']
+            fns, cuts = rules.compress_regimes(copy, host, 9, spill=True)
+            self.assertEqual(cuts, [1 << (log2 - 6), 1 << 20])
+            self.assertEqual(fns, ['copy_of_loop_evex512', 'copy_no_rep_avx2', 'copy_of_loop_evex512'])
+            self.assertEqual(copy.predict(host, 21), 'copy_no_nt2_evex512')
             forward = trees['copy_of']
             for k, mode in ((log2 - 8, 'loop'), (log2 - 7, 'rep'), (log2 - 4, 'rep'),
                             (log2 - 3, 'loop'), (21, 'loop'), (22, 'rep')):
                 self.assertEqual(forward.predict(host, k), f'copy_of_{mode}_evex512')
             host['bits'] = bits - {'L3_INCL'}
             self.assertEqual(trees['copy_no'].predict(host, log2 - 7), 'copy_no_rep_avx2')
+            self.assertEqual(copy.predict(host, 21), 'copy_no_rep_avx2')
+            self.assertEqual(copy.predict(host, 22), 'copy_no_nt2_evex512')
             self.assertEqual(forward.predict(host, log2 - 4), 'copy_of_loop_evex512')
             self.assertEqual(forward.predict(host, 22), 'copy_of_loop_evex512')
             self.assertEqual(forward.predict(host, 23), 'copy_of_rep_evex512')

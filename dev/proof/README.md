@@ -33,6 +33,9 @@ It then compares the returned kernel offsets with the reference tree for all 64 
 levels and 128 combinations of other flags. The grid covers log2 cache sizes
 13..17 for L1, 16..22 for L2, 21..28 for L3 and 17..28 for the share.
 This exercises 688,128,000 selections without running foreign ISA kernels.
+For each configuration it also builds the assembly ranges for `copy_no`
+and `copy_of` and checks both ends of classes 9 through 63. Each family
+keeps its fourth pointer and third cut outside the 408-byte reference table.
 It does not cover arbitrary cache sizes or inconsistent CPU feature masks
 
 `proof_large` exercises the public memory operations with a 4 GiB buffer
@@ -45,6 +48,8 @@ directions at a protected page boundary. It checks `memcpy`, `mempcpy` and
 255, 256 or 257 bytes above the source at all 64 destination alignments.
 It also tests those copies and `bcopy` for lengths 0 through 1025 at a guard page, including both
 directions of overlap for `bcopy` with offsets 0 through 65.
+For disjoint copies it checks the byte before, at and after the 8 KiB,
+1 MiB and 2 MiB size thresholds with a guard page after either buffer.
 Native replay and symbolic proofs cover the individual kernels separately
 
 `prove_ir` runs the compiler's page-boundary checks, validates transformations
@@ -484,8 +489,9 @@ same page. On the long path the caller must prove that the argument to
 `strlen` has not advanced beyond the first NUL, then the contract gives
 the remaining length
 
-The symbolic machine reads runtime thresholds inside `str_table` as unknown
-bytes, allowing every possible size decision. Concrete replay reads the
+The symbolic machine reads runtime thresholds inside `str_table` and the
+two private copy cuts as unknown bytes, allowing every possible size
+decision. Concrete replay reads the
 initialized table. Other writable data such as `strtok_last` stays in the
 symbolic memory model
 

@@ -1360,12 +1360,13 @@ def fit_model(src, hosts, wls, train_machines):
         if 'copy_of_loop_evex512' in src.base_needs:
             no_loop = Node(pred=('bit', 'ZMM'), yes=Node(choice='copy_of_loop_evex512', known_bits={'ZMM'}), no=no_loop)
         no_mode = {m: compose_mode_and_isa(Node(choice=m), isa_by_fam['copy_no'], known_bits=fsrm_bits) for m in ('nt2', 'rep')}
-        cached = Node(pred=wide,
-                      yes=Node(pred=('cache_ge', 'l2_log2', -6), yes=no_mode['rep'], no=no_loop),
-                      no=Node(pred=('cache_ge', 'l2_log2', -7), yes=no_mode['rep'], no=no_loop))
+        wide_copy = Node(pred=('cache_ge', 'l3_share_log2', 1), yes=no_mode['nt2'], no=Node(
+            pred=('cache_ge', 'l3_share_log2', 0), yes=no_loop, no=Node(
+                pred=('cache_ge', 'l2_log2', -6), yes=no_mode['rep'], no=no_loop)))
+        other_copy = Node(pred=('cache_ge', 'l3_share_log2', 2), yes=no_mode['nt2'], no=Node(
+            pred=('cache_ge', 'l2_log2', -7), yes=no_mode['rep'], no=no_loop))
         class_trees['copy_no'] = Node(pred=('bit', 'AMD'), yes=class_trees['copy_no'], no=Node(
-            pred=fsrm, no=class_trees['copy_no'], yes=Node(
-                pred=('cache_ge', 'l3_share_log2', 2), yes=no_mode['nt2'], no=cached)))
+            pred=fsrm, no=class_trees['copy_no'], yes=Node(pred=wide, yes=wide_copy, no=other_copy)))
         loop = compose_mode_and_isa(Node(choice='loop'), isa_by_fam['copy_of'], known_bits=fsrm_bits)
         if 'copy_of_loop_evex512' in src.base_needs:
             loop = Node(pred=('bit', 'ZMM'), yes=Node(choice='copy_of_loop_evex512', known_bits={'ZMM'}), no=loop)
@@ -1517,7 +1518,7 @@ def compress_regimes(tree, host, gen_lo, jcc=False, spill=False):
             cuts.append(1 << k)
             fns.append(nxt)
             cur = nxt
-    if spill:
+    if spill and len(fns) == STR_REGIMES + 1:
         fns, cuts = fns[:STR_REGIMES], cuts[:STR_CUTS]
     if len(fns) > STR_REGIMES:
         raise ValueError('exceeded STR_REGIMES=%d (%d regimes: %s, cuts=%s) for %s' % (
@@ -1536,7 +1537,7 @@ def predict_regimes(src, model, host):
     out = {}
     for fam in FAMILIES:
         _, gen_lo, _ = model['family_meta'][fam]
-        out[fam] = compress_regimes(model['class'][fam], host, gen_lo, jcc=jcc, spill=fam == 'copy_of')
+        out[fam] = compress_regimes(model['class'][fam], host, gen_lo, jcc=jcc, spill=fam in ('copy_no', 'copy_of'))
     return out
 
 

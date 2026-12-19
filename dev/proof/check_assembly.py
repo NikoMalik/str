@@ -9,7 +9,7 @@ import elf
 import x86
 
 PICKERS = ('pick_copy_no', 'pick_copy_of', 'pick_copy_ob', 'pick_fill', 'pick_chr')
-EXTRA = {'pick_walk', 'copy_no_loop_evex512', 'init_copy_of'}
+EXTRA = {'pick_walk', 'copy_no_loop_evex512', 'init_copy_no', 'init_copy_of'}
 DIVERGED = ('mempcpy_large', 'str_memcpy', 'str_memmove', 'str_mempcpy', 'str_bcopy', 'str_dispatch') + tuple(
     f'{isa}.{fn}_{kernel}' for fn in ('memcpy', 'memmove') for isa, kernel in (
         ('base', 'sse2'), ('sse42', 'sse2'), ('avx2', 'avx2'), ('avx2_jcc', 'avx2_jcc'),
@@ -148,7 +148,7 @@ def check(actual, reference):
 
 def check_pickers(obj, reference, tmp):
     flags = ['--globalize-symbol=' + name for name in PICKERS]
-    slots = ('init_copy_of', 'chosen_cfg', 'copy_of_slot_3', 'copy_of_cut_2')
+    slots = ('chosen_cfg', 'init_copy_no', 'copy_no_slot_3', 'copy_no_cut_2', 'init_copy_of', 'copy_of_slot_3', 'copy_of_cut_2')
     subprocess.run(['objcopy', *flags, *('--globalize-symbol=' + name for name in slots), obj, tmp / 'actual.o'], check=True)
     subprocess.run(['objcopy', *flags, reference, tmp / 'original.a'], check=True)
     subprocess.run(['objcopy', '--prefix-symbols=ref_', tmp / 'original.a', tmp / 'ref.a'], check=True)

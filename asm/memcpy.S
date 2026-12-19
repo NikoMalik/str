@@ -1139,7 +1139,11 @@ evex512.memcpy_evex512:
 .Lcopy_evex512_other:
     jmp qword ptr [rip + .Lslot_copy_no_1]
 .Lcopy_evex512_stream:
+    cmp rdx, qword ptr [rip + .Lslot_copy_no_cut_2]
+    ja 1f
     jmp qword ptr [rip + .Lslot_copy_no_2]
+1:
+    jmp qword ptr [rip + .Lslot_copy_no_3]
     .p2align 4
 .Lmempcpy_evex512:
     lea rax, [rdi + rdx]
@@ -1165,12 +1169,14 @@ mempcpy_entries:
     .quad .Lmempcpy_evex, .Lmempcpy_evex_jcc, .Lmempcpy_evex512
 mempcpy_entries_end:
 .popsection
-.pushsection .data.str_copy_of, "aw", @progbits
+.irp family, copy_no, copy_of
+.pushsection .data.str_\family, "aw", @progbits
 .balign 8
-.Lslot_copy_of_3:
-copy_of_slot_3:
-    .quad copy_of_rep_sse2
-.Lslot_copy_of_cut_2:
-copy_of_cut_2:
+.Lslot_\family\()_3:
+\family\()_slot_3:
+    .quad \family\()_rep_sse2
+.Lslot_\family\()_cut_2:
+\family\()_cut_2:
     .quad -1
 .popsection
+.endr

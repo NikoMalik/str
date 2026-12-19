@@ -68,17 +68,16 @@ def check(obj, probe, table, src, model, bundles, picker):
                 got_fns = [names.get(p, hex(p)) for p in got_ptrs]
                 raise ValueError(f'{host}: {fam} expected fns={exp_syms} cuts={exp_cuts}, found fns={got_fns} cuts={got_cuts}')
             _, gen_lo, _ = model['family_meta'][fam]
+            last_class = exp_cuts[-1].bit_length() - 1 if fam in ('copy_no', 'copy_of') else 63
             for k in range(gen_lo, 64):
-                exp_k = slot_target(config, f'{fam}.{k}')
-                if fam == 'copy_of' and (1 << k) >= got_cuts[1] and got_ptrs[2] != text + symbols.get(exp_k, -1):
-                    break
+                exp_k = slot_target(config, f'{fam}.{min(k, last_class)}')
                 hi_n = (1 << 64) - 1 if k == 63 else (1 << (k + 1))
                 for n in ((1 << k) + 1, hi_n):
                     got_ptr = got_ptrs[0] if n <= got_cuts[0] else (got_ptrs[1] if n <= got_cuts[1] else got_ptrs[2])
                     if exp_k not in symbols or got_ptr != text + symbols[exp_k]:
                         got = names.get(got_ptr, hex(got_ptr))
                         raise ValueError(f'{host}: {fam} at k={k} n={n} expected {exp_k}, got {got}')
-    print(f'checked {len(hosts)} CPU and cache combinations (table={table.size}B, exact boundary dispatch across all k)')
+    print(f'checked {len(hosts)} CPU and cache combinations (reference table={table.size}B, {rules.STR_REGIMES} slots per family)')
 
 
 def host_headers():

@@ -268,6 +268,10 @@ fn str_host_of(c: *const str_cpuid) -> u32 {
         have |= u32(STR_L3_INCL)
     }
 
+    if is_amd(c) && family >= 0x1au32 {
+        have |= u32(STR_FAST_REP)
+    }
+
     if intel {
         for var i: u32 = 0; i < u32(len(jcc_erratum)); i += 1 {
             if (c.eax1 & 0xfff0fffu32) == jcc_erratum[i] {

@@ -96,6 +96,12 @@ def words(sec, symbols, start):
 def check(actual, reference):
     sections, symbols = image(actual)
     expected, exports = image(reference)
+    aliases = {name for name in symbols if 'str_' + name in symbols and name not in exports}
+    for name in aliases:
+        alias, own = symbols[name], symbols['str_' + name]
+        if (alias.value, alias.size, alias.type, alias.bind) != (own.value, own.size, own.type, own.bind):
+            raise ValueError(f'{name} is not an alias of str_{name}')
+    symbols = {name: s for name, s in symbols.items() if name not in aliases}
     if sections.keys() != expected.keys() or symbols.keys() != exports.keys() | EXTRA:
         raise ValueError('unexpected sections or symbols')
     for name, ref in expected.items():

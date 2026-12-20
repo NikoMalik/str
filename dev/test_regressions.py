@@ -526,6 +526,22 @@ class LabTest(unittest.TestCase):
             self.assertEqual(cuts[0], 1 << (log2 - 1))
             self.assertEqual(fns[:2], ['fill_loop_evex512', 'fill_nt_evex512'])
 
+        amd = (bits - {'L3_INCL'}) | {'AMD'}
+        forward = trees['copy_of']
+        self.assertFalse(rules.depends_on_k(trees['copy_ob']))
+        self.assertIsNone(rules.const_for_bits(forward, amd))
+        for l2 in (19, 20):
+            share = l2 + 3
+            host = {'bits': amd, 'l2_log2': l2, 'l3_share_log2': share}
+            self.assertEqual(trees['copy_ob'].predict(host, 9), 'copy_ob_loop_evex512')
+            self.assertEqual(trees['copy_no'].predict(host, share), 'copy_of_loop_evex512')
+            self.assertEqual(trees['copy_no'].predict(host, share + 1), 'copy_no_nt_evex')
+            for k, mode in ((l2 - 8, 'loop'), (l2 - 7, 'rep'), (share - 2, 'rep'),
+                            (share - 1, 'loop'), (share + 1, 'loop'), (share + 2, 'rep')):
+                self.assertEqual(forward.predict(host, k), f'copy_of_{mode}_evex512')
+            host['l3_share_log2'] -= 1
+            self.assertNotEqual(forward.predict(host, l2 - 7), 'copy_of_rep_evex512')
+
     def test_rules_capability_and_fsrm_guards(self):
         hosts = {
             'amd': {'bits': frozenset({'SSE42', 'AVX2', 'AVX512', 'ZMM', 'ERMS', 'FSRM', 'AMD'}), 'l1_log2': 16, 'l2_log2': 19, 'l3_log2': 24},

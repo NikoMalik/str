@@ -11,6 +11,11 @@
 .set STR_L3_INCL, 1024
 .set WIDE_INCLUSIVE, STR_ZMM|STR_ERMS|STR_FSRM|STR_L3_INCL
 
+/* Local to pick_walk. The AMD machines in the fleet have the same ISA
+   flags as the 9800X3D, but a smaller L3 share relative to L2. */
+.set LARGE_L3_SHARE, 1 << 31
+.set AMD_WIDE_L3, STR_AMD|STR_ZMM|STR_ERMS|STR_FSRM|LARGE_L3_SHARE
+
 .set F_NONE, -1
 .set F_L1, 4
 .set F_L2, 8
@@ -28,6 +33,11 @@
 .type pick_walk, @function
 pick_walk:
     mov r8d, dword ptr [rdi]
+    mov eax, dword ptr [rdi + F_L2]
+    add eax, 3
+    cmp dword ptr [rdi + F_L3_SHARE], eax
+    jb .Lpick_try
+    or r8d, LARGE_L3_SHARE
     jmp .Lpick_try
 .Lpick_next:
     add rdx, 16
@@ -90,6 +100,7 @@ pick_\fam:
 .balign 8
 pick_rules_copy_no:
     RULE STR_ERMS|STR_AMD, F_L3_SHARE, 1, F_NONE, 0, .Lpick_copy_no_0
+    RULE AMD_WIDE_L3, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_5
     RULE STR_ERMS|STR_AMD, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_1
     RULE WIDE_INCLUSIVE, F_L3_SHARE, 1, F_NONE, 0, .Lpick_copy_no_2
     RULE WIDE_INCLUSIVE, F_L3_SHARE, 0, F_NONE, 0, .Lpick_copy_no_5
@@ -146,6 +157,9 @@ pick_rules_copy_no:
 .balign 8
 pick_rules_copy_of:
     RULE STR_ERMS|STR_AMD, F_L3_SHARE, 2, F_NONE, 0, .Lpick_copy_of_0
+    RULE AMD_WIDE_L3, F_L3_SHARE, -1, F_NONE, 0, .Lpick_copy_of_4
+    RULE AMD_WIDE_L3, F_L2, -7, F_NONE, 0, .Lpick_copy_of_0
+    RULE AMD_WIDE_L3, F_NONE, 0, F_NONE, 0, .Lpick_copy_of_4
     RULE STR_ERMS|STR_AMD, F_NONE, 0, F_NONE, 0, .Lpick_copy_of_1
     RULE WIDE_INCLUSIVE, F_L3_SHARE, 2, F_NONE, 0, .Lpick_copy_of_2
     RULE WIDE_INCLUSIVE, F_L2, -3, F_NONE, 0, .Lpick_copy_of_4
@@ -188,6 +202,7 @@ pick_rules_copy_of:
     .quad copy_of_loop_sse2, copy_of_loop_sse2
 .balign 8
 pick_rules_copy_ob:
+    RULE AMD_WIDE_L3, F_NONE, 0, F_NONE, 0, .Lpick_copy_ob_wide
     RULE WIDE_INCLUSIVE, F_NONE, 0, F_NONE, 0, .Lpick_copy_ob_wide
     RULE 0, F_NONE, 0, F_NONE, 0, .Lpick_copy_ob_0
 .Lpick_copy_ob_wide:

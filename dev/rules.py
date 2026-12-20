@@ -356,6 +356,8 @@ def eval_pred(pred, host, k=None):
         return k >= pred[1]
     if kind == 'cache_ge':
         return k >= host[pred[1]] + pred[2]
+    if kind == 'cache_diff_ge':
+        return host[pred[1]] >= host[pred[2]] + pred[3]
     raise ValueError(pred)
 
 
@@ -369,6 +371,8 @@ def fmt_pred_why(pred):
         return 'k >= %d (%dB)' % (pred[1], 1 << pred[1])
     if kind == 'cache_ge':
         return 'k >= %s' % pred[1] if pred[2] == 0 else 'k >= %s%+d' % (pred[1], pred[2])
+    if kind == 'cache_diff_ge':
+        return '%s >= %s+%d' % pred[1:]
     return str(pred)
 
 
@@ -380,6 +384,8 @@ def fmt_pred_sk(pred):
         return 'f.bits & u32(STR_%s)' % pred[1]
     if kind == 'k_ge':
         return 'k >= %du32' % pred[1]
+    if kind == 'cache_diff_ge':
+        return 'f.%s >= f.%s + %du32' % pred[1:]
     if kind == 'cache_ge':
         field, off = pred[1], pred[2]
         if off == 0:
@@ -1352,6 +1358,8 @@ def fit_model(src, hosts, wls, train_machines):
             class_trees[fam] = compose_mode_and_isa(mtree, isa_trees)
 
     wide = ('all', ('bit', 'ZMM'), ('bit', 'ERMS'), ('bit', 'FSRM'), ('bit', 'L3_INCL'))
+    amd_wide_l3 = ('all', ('bit', 'AMD'), ('bit', 'ZMM'), ('bit', 'ERMS'), ('bit', 'FSRM'),
+                   ('cache_diff_ge', 'l3_share_log2', 'l2_log2', 3))
     fsrm = ('all', ('bit', 'ERMS'), ('bit', 'FSRM'))
     fsrm_bits = frozenset({'ERMS', 'FSRM'})
 
@@ -1383,6 +1391,18 @@ def fit_model(src, hosts, wls, train_machines):
         amd_forward = Node(pred=('cache_ge', 'l2_log2', -5), yes=rep, no=loop)
         class_trees['copy_of'] = Node(pred=amd_zmm, yes=amd_forward, no=Node(pred=('bit', 'AMD'), yes=class_trees['copy_of'], no=Node(
             pred=fsrm, no=class_trees['copy_of'], yes=forward)))
+
+        if {'copy_of_loop_evex512', 'copy_of_rep_evex512', 'copy_no_nt_evex'} <= src.base_needs.keys():
+            # The reference shares the forward ZMM loop between both families.
+            zmm = Node(choice='copy_of_loop_evex512', known_bits={'ZMM'})
+            amd_rep = Node(choice='copy_of_rep_evex512', known_bits={'ZMM'})
+            amd_copy = Node(pred=('cache_ge', 'l3_share_log2', 1),
+                            yes=Node(choice='copy_no_nt_evex', known_bits={'AMD'}), no=zmm)
+            amd_forward = Node(pred=('cache_ge', 'l3_share_log2', 2), yes=amd_rep, no=Node(
+                pred=('cache_ge', 'l3_share_log2', -1), yes=zmm, no=Node(
+                    pred=('cache_ge', 'l2_log2', -7), yes=amd_rep, no=zmm)))
+            class_trees['copy_no'] = Node(pred=amd_wide_l3, yes=amd_copy, no=class_trees['copy_no'])
+            class_trees['copy_of'] = Node(pred=amd_wide_l3, yes=amd_forward, no=class_trees['copy_of'])
     if {'chr_loop_evex512', 'chr_loop_evex'} <= src.base_needs.keys():
         scan = Node(pred=('cache_ge', 'l3_log2', 0),
                     yes=Node(choice='chr_loop_evex', known_bits={'AVX512'}),
@@ -1498,12 +1518,26 @@ def pred_depends_on_k(pred):
     return pred[0] in ('k_ge', 'cache_ge')
 
 
+def pred_for_bits(pred, bits):
+    """Return None if the CPU flags alone cannot decide the predicate."""
+    if pred[0] == 'bit':
+        return pred[1] in bits
+    if pred[0] == 'all':
+        values = [pred_for_bits(term, bits) for term in pred[1:]]
+        if False in values:
+            return False
+        if all(values):
+            return True
+    return None
+
+
 def const_for_bits(node, bits):
     """If a decision tree depends only on CPU feature bits under bits (independent of k/caches), return its leaf."""
     if node.choice is not None:
         return node.choice
-    if not pred_depends_on_k(node.pred):
-        return const_for_bits(node.yes if eval_pred(node.pred, {'bits': bits}) else node.no, bits)
+    match = pred_for_bits(node.pred, bits)
+    if match is not None:
+        return const_for_bits(node.yes if match else node.no, bits)
     y = const_for_bits(node.yes, bits)
     n = const_for_bits(node.no, bits)
     return y if y is not None and y == n else None

@@ -116,6 +116,11 @@ Other CPUs use rules from the GitHub runner measurements
 - AMD CPUs with ZMM, such as Zen 5, copy without overlap with `rep movsb`
   from L2 / 64 and forward overlapping moves from L2 / 32. Smaller copies
   use the ZMM loop
+- AMD CPUs with ZMM, FSRM and an L3 share of at least 8 times the L2,
+  such as the Ryzen 7 9800X3D, copy without overlap with the ZMM loop
+  and use streaming stores above twice the L3 share. Forward overlapping
+  moves use `rep movsb` from L2 / 128 to half the L3 share and above
+  4 times the L3 share, and the ZMM loop elsewhere
 - CPUs with ZMM use the ZMM loop for all backward overlapping moves
 - Intel CPUs that report FZRM without FSRM fill with `rep stosb` from
   4 KiB to L2 / 8, then with the vector loop. From a quarter of the L3

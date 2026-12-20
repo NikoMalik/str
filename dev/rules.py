@@ -1365,8 +1365,10 @@ def fit_model(src, hosts, wls, train_machines):
                 pred=('cache_ge', 'l2_log2', -6), yes=no_mode['rep'], no=no_loop)))
         other_copy = Node(pred=('cache_ge', 'l3_share_log2', 2), yes=no_mode['nt2'], no=Node(
             pred=('cache_ge', 'l2_log2', -7), yes=no_mode['rep'], no=no_loop))
-        class_trees['copy_no'] = Node(pred=('bit', 'AMD'), yes=class_trees['copy_no'], no=Node(
-            pred=fsrm, no=class_trees['copy_no'], yes=Node(pred=wide, yes=wide_copy, no=other_copy)))
+        amd_zmm = ('all', ('bit', 'ERMS'), ('bit', 'AMD'), ('bit', 'ZMM'))
+        amd_copy = Node(pred=('cache_ge', 'l2_log2', -6), yes=no_mode['rep'], no=no_loop)
+        class_trees['copy_no'] = Node(pred=amd_zmm, yes=amd_copy, no=Node(pred=('bit', 'AMD'), yes=class_trees['copy_no'], no=Node(
+            pred=fsrm, no=class_trees['copy_no'], yes=Node(pred=wide, yes=wide_copy, no=other_copy))))
         loop = compose_mode_and_isa(Node(choice='loop'), isa_by_fam['copy_of'], known_bits=fsrm_bits)
         if 'copy_of_loop_evex512' in src.base_needs:
             loop = Node(pred=('bit', 'ZMM'), yes=Node(choice='copy_of_loop_evex512', known_bits={'ZMM'}), no=loop)
@@ -1378,8 +1380,9 @@ def fit_model(src, hosts, wls, train_machines):
                     pred=('cache_ge', 'l2_log2', -7), yes=rep, no=loop)))
 
         forward = Node(pred=wide, yes=forward_ranges(-3, 2), no=forward_ranges(-4, 3))
-        class_trees['copy_of'] = Node(pred=('bit', 'AMD'), yes=class_trees['copy_of'], no=Node(
-            pred=fsrm, no=class_trees['copy_of'], yes=forward))
+        amd_forward = Node(pred=('cache_ge', 'l2_log2', -5), yes=rep, no=loop)
+        class_trees['copy_of'] = Node(pred=amd_zmm, yes=amd_forward, no=Node(pred=('bit', 'AMD'), yes=class_trees['copy_of'], no=Node(
+            pred=fsrm, no=class_trees['copy_of'], yes=forward)))
     if {'chr_loop_evex512', 'chr_loop_evex'} <= src.base_needs.keys():
         scan = Node(pred=('cache_ge', 'l3_log2', 0),
                     yes=Node(choice='chr_loop_evex', known_bits={'AVX512'}),
@@ -1387,11 +1390,19 @@ def fit_model(src, hosts, wls, train_machines):
         class_trees['chr'] = Node(pred=wide, yes=scan, no=class_trees['chr'])
     if 'copy_ob_loop_evex512' in src.base_needs:
         backward = Node(choice='copy_ob_loop_evex512', known_bits={'ZMM'})
-        class_trees['copy_ob'] = Node(pred=wide, yes=backward, no=class_trees['copy_ob'])
+        class_trees['copy_ob'] = Node(pred=('bit', 'ZMM'), yes=backward, no=class_trees['copy_ob'])
     if 'fill_nt_evex512' in src.base_needs:
         stream = Node(choice='fill_nt_evex512', known_bits={'ZMM'})
         large = (*wide, ('cache_ge', 'l3_log2', -1))
-        class_trees['fill'] = Node(pred=large, yes=stream, no=class_trees['fill'])
+        fill_mode = {m: compose_mode_and_isa(Node(choice=m), isa_by_fam['fill'], known_bits=frozenset({'ERMS', 'FZRM'}))
+                     for m in ('nt', 'rep', 'loop')}
+        zero_fill = Node(pred=('cache_ge', 'l3_share_log2', 2), yes=fill_mode['nt'], no=Node(
+            pred=('cache_ge', 'l3_share_log2', -2), yes=fill_mode['rep'], no=Node(
+                pred=('cache_ge', 'l2_log2', -3), yes=fill_mode['loop'], no=Node(
+                    pred=('k_ge', 12), yes=fill_mode['rep'], no=class_trees['fill']))))
+        fzrm = ('all', ('bit', 'ERMS'), ('bit', 'FZRM'))
+        fitted = Node(pred=fsrm, yes=class_trees['fill'], no=Node(pred=fzrm, yes=zero_fill, no=class_trees['fill']))
+        class_trees['fill'] = Node(pred=large, yes=stream, no=fitted)
 
     return {
         'scalar': scalar_trees,

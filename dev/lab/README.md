@@ -35,6 +35,18 @@ dev/lab/lab.py report .lab/t1/out.txt       # the host, the validation, the acce
 dev/lab/lab.py solve .lab/t1/out.txt        # the slots it decided, against configs.sk
 ```
 
+The manual `Fleet` workflow in `.github/workflows/fleet.yml` builds the
+static bench once and runs `--validate --trace --accept` on 20 GitHub
+runners, 10 on Ubuntu 24.04 and 10 on 22.04. The runners land on
+different CPUs, for example AMD EPYC 7763, 9V74 and 9V45 and Intel Xeon
+6975P and Platinum 8573C. Start it from the Actions tab with Run workflow.
+The `fleet-probes` artifact holds one `SLUG-gha.SLOT.txt.xz` per runner
+and its `.meta` file. The job summary lists the CPU, its facts, the
+selected bundle and the validation result of every runner. The `W` lines
+give the winning kernel of each size class on that CPU and the `A` lines
+compare the library with glibc. To load a run with `objective.load_fleet`,
+replace the dots in the slot part of each file name with dashes
+
 Remote hosts live in `.lab/hosts.json`, which is not tracked. Each key is a
 host name for `--hosts`, `ssh` is the ssh destination, `cpu` is the measured
 core and `slug` names its fleet file. An entry named `local` replaces the

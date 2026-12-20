@@ -111,6 +111,17 @@ and a 12 MiB L3, the following thresholds apply
 - Fills switch to `rep stosb` above 4 KiB and to streaming stores
   above 8 MiB, computed as `1 << (l3_log2 - 1)`
 
+Other CPUs use rules from the GitHub runner measurements
+
+- AMD CPUs with ZMM, such as Zen 5, copy without overlap with `rep movsb`
+  from L2 / 64 and forward overlapping moves from L2 / 32. Smaller copies
+  use the ZMM loop
+- CPUs with ZMM use the ZMM loop for all backward overlapping moves
+- Intel CPUs that report FZRM without FSRM fill with `rep stosb` from
+  4 KiB to L2 / 8, then with the vector loop. From a quarter of the L3
+  share they use `rep stosb` again and from 4 times the L3 share
+  streaming stores, as other ERMS CPUs do
+
 ## Verification
 
 ```fish

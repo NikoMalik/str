@@ -89,6 +89,8 @@ pick_\fam:
 .pushsection .data.rel.ro.str_pick, "aw", @progbits
 .balign 8
 pick_rules_copy_no:
+    RULE STR_ERMS|STR_AMD|STR_ZMM, F_L2, -6, F_NONE, 0, .Lpick_copy_no_3
+    RULE STR_ERMS|STR_AMD|STR_ZMM, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_5
     RULE STR_ERMS|STR_AMD, F_L3_SHARE, 1, F_NONE, 0, .Lpick_copy_no_0
     RULE STR_ERMS|STR_AMD, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_1
     RULE WIDE_INCLUSIVE, F_L3_SHARE, 1, F_NONE, 0, .Lpick_copy_no_2
@@ -145,6 +147,8 @@ pick_rules_copy_no:
     .quad copy_no_loop_sse2, copy_no_loop_sse2
 .balign 8
 pick_rules_copy_of:
+    RULE STR_ERMS|STR_AMD|STR_ZMM, F_L2, -5, F_NONE, 0, .Lpick_copy_of_2
+    RULE STR_ERMS|STR_AMD|STR_ZMM, F_NONE, 0, F_NONE, 0, .Lpick_copy_of_4
     RULE STR_ERMS|STR_AMD, F_L3_SHARE, 2, F_NONE, 0, .Lpick_copy_of_0
     RULE STR_ERMS|STR_AMD, F_NONE, 0, F_NONE, 0, .Lpick_copy_of_1
     RULE WIDE_INCLUSIVE, F_L3_SHARE, 2, F_NONE, 0, .Lpick_copy_of_2
@@ -188,7 +192,7 @@ pick_rules_copy_of:
     .quad copy_of_loop_sse2, copy_of_loop_sse2
 .balign 8
 pick_rules_copy_ob:
-    RULE WIDE_INCLUSIVE, F_NONE, 0, F_NONE, 0, .Lpick_copy_ob_wide
+    RULE STR_ZMM, F_NONE, 0, F_NONE, 0, .Lpick_copy_ob_wide
     RULE 0, F_NONE, 0, F_NONE, 0, .Lpick_copy_ob_0
 .Lpick_copy_ob_wide:
     .rept 5
@@ -205,6 +209,10 @@ pick_rules_fill:
     RULE WIDE_INCLUSIVE, F_L3, -1, F_NONE, 0, .Lpick_fill_2
     RULE STR_ERMS|STR_FSRM, F_NONE, 12, F_NONE, 0, .Lpick_fill_0
     RULE STR_ERMS|STR_FSRM, F_NONE, 0, F_NONE, 0, .Lpick_fill_1
+    RULE STR_ERMS|STR_FZRM, F_L3_SHARE, 2, F_NONE, 0, .Lpick_fill_2
+    RULE STR_ERMS|STR_FZRM, F_L3_SHARE, -2, F_NONE, 0, .Lpick_fill_0
+    RULE STR_ERMS|STR_FZRM, F_L2, -3, F_NONE, 0, .Lpick_fill_1
+    RULE STR_ERMS|STR_FZRM, F_NONE, 12, F_NONE, 0, .Lpick_fill_0
     RULE STR_ERMS, F_L3_SHARE, 2, F_NONE, 0, .Lpick_fill_2
     RULE STR_ERMS, F_L3_SHARE, -2, F_NONE, 0, .Lpick_fill_0
     RULE STR_ERMS|STR_L3_INCL, F_L2, -6, F_NONE, 0, .Lpick_fill_0

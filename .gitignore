@@ -1,11 +1,8 @@
 /.build*/
 /.lab/
 /arch_pkg_*
-/configs
 /lab
 /lab_*
 /libstr
-/libstr_wasm2o
 /proof_*
-/prove_ir
 __pycache__/

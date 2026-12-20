@@ -1,9 +1,8 @@
-# SMT verification of the SSA IR and linked x86-64 code
+# SMT verification of the linked x86-64 code
 
 ```sh
-./build -j8 prove            # both layers and hardware replay
-./build -j8 prove_symbolic   # both layers without hardware replay (CI)
-./build -j8 prove_ir         # compiler proofs
+./build -j8 prove            # all checks and hardware replay
+./build -j8 prove_symbolic   # all checks without hardware replay (CI)
 ./build proof_check_targets  # check symbols and contract dependencies
 ./build -j8 prove_asm        # machine-code smoke suite and replay
 ./build -j8 proof_mempcpy    # a single extended graph with all its dependencies
@@ -12,30 +11,18 @@ python3 dev/proof/report.py --check-smoke  # require all requested alignments
 python3 dev/proof/report.py --summary
 ```
 
-`proof_check_assembly` links the assembly and the original SysV compiler
-output separately. It checks symbol layouts, data, constructor and dispatch
-pointers. For 210 function bodies it compares instruction
-offsets and bytes, resolving references to moved symbols by name and offset.
-It skips padding NOPs and compares `vmovq` by decoded operands and mnemonic.
-For `bzero` and `explicit_bzero` it checks the original argument setup and
-the exact indirect jump from the reference `memset` entry
-
-For `evex512.memset_evex512` the checker adds the 32-byte case to the
-reference zero-length path and adjusts the two jumps over it. It also
-swaps the halves of each group of 2, 4 or 8 ZMM stores to match the
-tail-first order. It compares the resulting bytes through 512 bytes and
-the dispatch to the fill loops at its new offset. The machine-code proof
-checks all lengths, including the aligned stores for 513 through 2048 bytes
-
-The five `pick_*` entries now walk tables. `pick.c` checks the complete
-table built on the host, including each function pointer and size threshold.
-It then compares the returned kernel offsets with the reference tree for all 64 size classes, five ISA
-levels and 128 combinations of other flags. The grid covers log2 cache sizes
-13..17 for L1, 16..22 for L2, 21..28 for L3 and 17..28 for the share.
-This exercises 688,128,000 selections without running foreign ISA kernels.
+`proof_check_assembly` checks the kernel choice of `asm/pick.S`. `./build`
+writes the `dev/rules.py` model as C to `.build/proof/model.c`, one
+`ref_pick_*` function per family that returns a kernel name. `pick.c` calls
+the five `pick_*` entries of the assembly and the model with the same facts
+and compares the returned kernel with the named symbol, `jcc.X` in the
+assembly being `X_jcc` in the model. It covers all 64 size classes, five ISA
+levels and 256 combinations of other flags. The grid covers log2 cache
+sizes 13..17 for L1, 16..22 for L2, 21..28 for L3 and 17..28 for the share.
+This exercises 1,376,256,000 selections without running foreign ISA kernels.
 For each configuration it also builds the assembly ranges for `copy_no`
 and `copy_of` and checks both ends of classes 9 through 63. Each family
-keeps its fourth pointer and third cut outside the 408-byte reference table.
+keeps its fourth pointer and third cut outside the 408-byte table.
 It does not cover arbitrary cache sizes or inconsistent CPU feature masks
 
 `proof_large` exercises the public memory operations with a 4 GiB buffer
@@ -53,13 +40,7 @@ For disjoint copies it checks the byte before, at and after the 8 KiB,
 1 MiB and 2 MiB size thresholds with a guard page after either buffer.
 Native replay and symbolic proofs cover the individual kernels separately
 
-`prove_ir` runs the compiler's page-boundary checks, validates transformations
-including the promotion of aligned loads, and checks `@spec` equivalence.
-The current package has 142 checks across SSE2, AVX2, EVEX and EVEX512.
-Install Bitwuzla or Z3 for these checks. To choose the solver explicitly,
-use `python3 dev/strcc.py . -I .build/configs.sk --prove --solver z3`.
-
-`prove_symbolic` runs `prove_ir` and `proof_check_assembly`, links the assembly archive with `ld.lld`,
+`prove_symbolic` runs `proof_check_assembly`, links the assembly archive with `ld.lld`,
 checks the proof targets and runs all cases in `targets.SMOKE` through
 the x86-64 emulator. It also checks the SMT rewrites on 3,000 random
 expressions against Z3. A difference or an undecided query fails that check.
@@ -94,7 +75,7 @@ python3 dev/proof/prove.py --elf .build/proof/libstr.elf \
 ```
 
 `prove_asm` runs the machine-code checks and compares the emulator with
-the native oracle. `prove` adds `prove_ir` to that suite. Both targets need
+the native oracle. Both `prove_asm` and `prove` need
 Clang, LLVM tools, host libc headers and a CPU that can execute the
 selected kernels, including AVX-512. The standalone `oracle.py` also
 accepts the lab sysroot through `--sysroot`

@@ -24,7 +24,7 @@ REQUIRED_META = (
 
 
 def l3_share_kb_of(l2_kb, l3_kb, l3_sharing, ecx1):
-    """Matches l3_share_kb_of() in dispatch.sk bit-for-bit."""
+    """Matches the l3 share computation in asm/dispatch.S bit-for-bit."""
     kb = int(l3_kb)
     if kb:
         if (int(ecx1) >> 31) & 1:
@@ -38,7 +38,7 @@ def l3_share_kb_of(l2_kb, l3_kb, l3_sharing, ecx1):
 
 
 def log2_kb_bytes(kb, fallback):
-    """Nearest power-of-two log2(kb * 1024); matches log2_kb_bytes() in dispatch.sk."""
+    """Nearest power-of-two log2(kb * 1024); matches the log2 rounding in asm/dispatch.S."""
     if not kb or kb <= 0:
         return fallback
     b = int(kb) << 10

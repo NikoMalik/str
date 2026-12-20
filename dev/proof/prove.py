@@ -13,6 +13,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
+import layout
 import smt as S
 from smt import const, var
 import machine as X
@@ -2514,7 +2515,7 @@ def preserved_gprs(img, addr):
     import node as proof_node
     slots = proof_node.table_slots()
     table_base = img.symbols.get('str_table')
-    bundle_fields = {name for name, _, _ in proof_node.records()['str_bundle'].fields}
+    bundle_fields = {name for name, _, _, _, _ in layout.BUNDLE}
     seen = set()
     written = set()
     todo = [addr]
@@ -3528,9 +3529,7 @@ class Prover:
         if tbase is None:
             return None
         if not hasattr(self, '_table_ranges'):
-            from opt.lang import parse_file
-            rec = parse_file(HERE.parent.parent / 'common.sk', isa='sse2').records['str_table']
-            self._table_ranges = {fn: [(tbase + foff, tbase + foff + fty.size)] for fn, fty, foff in rec.fields}
+            self._table_ranges = {fn: [(tbase + foff, tbase + foff + size)] for fn, foff, size, _, _ in layout.TABLE}
             for family in ('copy_no', 'copy_of'):
                 extra = self.mach.image.symbols.get(family + '_slot_3')
                 if extra is not None:

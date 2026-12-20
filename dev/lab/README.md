@@ -1,7 +1,8 @@
 # The bench
 
 `dev/rules.py` learns the dispatch decisions from saved measurements in
-`dev/lab/fleet/`. It generates `.build/configs.sk` for `dispatch.sk`. The
+`dev/lab/fleet/`. The tables in `asm/pick.S` follow its model, and
+`./build` writes a C copy of it to `.build/proof/model.c` for the checks. The
 bench measures individual functions and size classes and compares the
 resulting table with glibc. A local run writes `.lab/TAG/out.txt`.
 `run.py` can also send the same binary and workload to the configured SSH
@@ -29,10 +30,9 @@ dev/lab/lab.py run --tag t1                 # validation, trace, acceptance on l
 dev/lab/run.py --tag r1 --hosts local,box1 --runs 3 --only validate,accept,accept-prims --clock free
 dev/lab/lab.py compare r1 r2                # after measuring a second build with --tag r2
 dev/lab/real_bench.py --pairs 15            # paired A/B LD_PRELOAD benchmark inside .build/lab/arch chroot
-dev/lab/tune.py --tag run1 --hosts local,box1 --runs 3 --clock free
-dev/lab/invariance.py --hosts local,box1 --mode cold
+dev/lab/lomo.py                             # leave-one-machine-out check of the model
 dev/lab/lab.py report .lab/t1/out.txt       # the host, the validation, the acceptance
-dev/lab/lab.py solve .lab/t1/out.txt        # the slots it decided, against configs.sk
+dev/lab/lab.py solve .lab/t1/out.txt        # the slots it decided, against the shipped table
 ```
 
 The manual `Fleet` workflow in `.github/workflows/fleet.yml` builds the
@@ -56,7 +56,7 @@ default one
 {"box1": {"ssh": "root@box1", "cpu": 2, "slug": "intel-xeon-gold-6148-box1", "note": "Skylake-SP"}}
 ```
 
-`run.py` and `tune.py` default to `--clock hold`, which uses `freq.py` and
+`run.py` defaults to `--clock hold`, which uses `freq.py` and
 requires privileges. Choose `--clock free` to leave frequency settings
 untouched. `lab.py compare` uses each run's final acceptance line per metric,
 reports the change in net time and converts the log ratios to raw relative
@@ -64,16 +64,9 @@ times. Negative values favor the library. It flags changes in log time
 larger than both 0.3% and 2.5 combined standard errors. Check the governor
 and clock warnings before interpreting small differences.
 
-The tuner measures compiler options in stage 1 and entry phases in stage 2.
-Each stage keeps its inputs and proposed `winners.json` in `.lab/TAG_s1/` or
-`.lab/TAG_s2/`. Hosts sharing an entry must agree on a winner. An entry
-that inherits a profile, such as a JCC-padded copy, keeps its old settings
-unless it wins its own change. The benchmark variants live in a temporary directory.
-Only `--apply` writes `dev/profiles.json`. To test a proposal separately,
-pass `--profiles .lab/TAG_s2/winners.json --out .lab/trial` to `lab.py build`.
-
 `real_bench.py --mode direct` links the twelve primitive aliases to the
-bundle selected by the library's own `str_choose()`. An explicit
+bundle selected by the library's own `str_choose()`, with the kernel names
+taken from the `dev/rules.py` bundles. An explicit
 `--config NAME` builds a separate shim for that bundle. Use `--no-lock` to
 leave the CPU frequency alone.
 
@@ -86,10 +79,6 @@ are the ones glibc's own startup dispatched on this CPU, and ours come
 from `str.S`. The bench adds a copy of the CPU facts at dispatch time and
 lists only the bundles and kernels present in the assembly. It finds local
 function names by their offsets from `str_memcpy` in the same object
-
-`lab.py build --reference` builds the original `.sk` package with `STR_TEST`
-to include all compiler candidates. The tuning options `-I`, `--variants`
-and `--profiles` also select this mode
 
 ## What a slot is
 

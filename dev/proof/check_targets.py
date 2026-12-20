@@ -6,6 +6,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
+import layout
 import machine
 import node
 import prove
@@ -26,7 +27,7 @@ def check(img):
         if func not in img.sizes or spec not in prove.SPECS:
             raise ValueError(f'unknown smoke target {spec}:{func}')
     # Size-class arrays are filled at runtime and have no corresponding scalar in str_bundle.
-    fields = {name for name, _, _ in node.records()['str_bundle'].fields}
+    fields = {name for name, _, _, _, _ in layout.BUNDLE}
     for slot in sorted(targets.FUNCS.keys() & fields):
         actual = list(node.slot_implementations(img, slot))
         expected = [targets.FUNCS[slot][c] for c in targets.CONFIGS]

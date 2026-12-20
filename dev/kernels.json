@@ -1,0 +1,547 @@
+{
+ "bits": {
+  "SSE42": 1,
+  "AVX2": 2,
+  "AVX512": 4,
+  "ZMM": 8,
+  "ERMS": 16,
+  "AMD": 32,
+  "JCC": 64,
+  "FSRM": 128,
+  "FSRS": 256,
+  "FZRM": 512,
+  "L3_INCL": 1024,
+  "FAST_REP": 2048
+ },
+ "slots": [
+  "memcpy",
+  "memmove",
+  "memset",
+  "memcmp",
+  "strlen",
+  "strcpy",
+  "strcat",
+  "strcmp",
+  "strspn",
+  "strcspn",
+  "memchr",
+  "strnlen",
+  "strlen_tail",
+  "strcmp_tail",
+  "strcpy_long",
+  "strnlen_large",
+  "strspn_1",
+  "strspn_2",
+  "strcspn_1",
+  "strcspn_2"
+ ],
+ "params": [
+  "scan_tables"
+ ],
+ "units": {
+  "chr_loop_sse2": "sse2",
+  "memchr_sse2": "sse2",
+  "cmp_loop_sse2": "sse2",
+  "memcmp_sse2": "sse2",
+  "copy_no_rep_sse2": "sse2",
+  "copy_of_rep_sse2": "sse2",
+  "memcpy_sse2": "sse2",
+  "memmove_sse2": "sse2",
+  "copy_no_loop_sse2": "sse2",
+  "copy_of_loop_sse2": "sse2",
+  "copy_ob_loop_sse2": "sse2",
+  "copy_no_nt_sse2": "sse2",
+  "fill_rep": "sse2",
+  "fill_loop_sse2": "sse2",
+  "fill_nt_sse2": "sse2",
+  "memset_sse2": "sse2",
+  "strcat_sse2": "sse2",
+  "strcmp_sse2": "sse2",
+  "strcmp_tail_sse2": "sse2",
+  "strcpy_long_sse2": "sse2",
+  "strcpy_sse2": "sse2",
+  "strlen_tail_sse2": "sse2",
+  "strlen_sse2": "sse2",
+  "strnlen_sse2": "sse2",
+  "strnlen_large_sse2": "sse2",
+  "strcspn_1_sse2": "sse2",
+  "strcspn_2_sse2": "sse2",
+  "strspn_1_sse2": "sse2",
+  "strspn_2_sse2": "sse2",
+  "strspn_sse2": "sse2",
+  "strcspn_sse2": "sse2",
+  "chr_loop_sse42": "sse42",
+  "memchr_sse42": "sse42",
+  "fill_loop_sse42": "sse42",
+  "fill_nt_sse42": "sse42",
+  "memset_sse42": "sse42",
+  "strcspn_1_sse42": "sse42",
+  "strcspn_2_sse42": "sse42",
+  "strspn_1_sse42": "sse42",
+  "strspn_2_sse42": "sse42",
+  "strspn_sse42": "sse42",
+  "strcspn_sse42": "sse42",
+  "strcspn_sse42_flags": "sse42",
+  "chr_loop_avx2": "avx2",
+  "memchr_avx2": "avx2",
+  "cmp_loop_avx2": "avx2",
+  "memcmp_avx2": "avx2",
+  "copy_no_rep_avx2": "avx2",
+  "copy_of_rep_avx2": "avx2",
+  "memcpy_avx2": "avx2",
+  "memmove_avx2": "avx2",
+  "copy_no_loop_avx2": "avx2",
+  "copy_of_loop_avx2": "avx2",
+  "copy_ob_loop_avx2": "avx2",
+  "copy_no_nt_avx2": "avx2",
+  "copy_no_nt2_avx2": "avx2",
+  "fill_loop_avx2": "avx2",
+  "fill_nt_avx2": "avx2",
+  "memset_avx2": "avx2",
+  "strcat_avx2": "avx2",
+  "strcmp_avx2": "avx2",
+  "strcmp_tail_avx2": "avx2",
+  "strcpy_long_avx2": "avx2",
+  "strcpy_avx2": "avx2",
+  "strlen_tail_avx2": "avx2",
+  "strlen_avx2": "avx2",
+  "strnlen_avx2": "avx2",
+  "strnlen_large_avx2": "avx2",
+  "strcspn_1_avx2": "avx2",
+  "strcspn_2_avx2": "avx2",
+  "strspn_1_avx2": "avx2",
+  "strspn_2_avx2": "avx2",
+  "strspn_avx2": "avx2",
+  "strcspn_avx2": "avx2",
+  "strcspn_avx2_flags": "avx2",
+  "chr_loop_evex": "evex",
+  "memchr_evex": "evex",
+  "cmp_loop_evex": "evex",
+  "memcmp_evex": "evex",
+  "copy_of_rep_evex": "evex",
+  "memcpy_evex": "evex",
+  "memmove_evex": "evex",
+  "copy_no_loop_evex": "evex",
+  "copy_of_loop_evex": "evex",
+  "copy_ob_loop_evex": "evex",
+  "copy_no_nt_evex": "evex",
+  "copy_no_nt2_evex": "evex",
+  "fill_loop_evex": "evex",
+  "fill_nt_evex": "evex",
+  "memset_evex": "evex",
+  "strcat_evex": "evex",
+  "strcmp_evex": "evex",
+  "strcmp_tail_evex": "evex",
+  "strcpy_long_evex": "evex",
+  "strcpy_evex": "evex",
+  "strlen_tail_evex": "evex",
+  "strlen_evex": "evex",
+  "strnlen_evex": "evex",
+  "strnlen_large_evex": "evex",
+  "strcspn_1_evex": "evex",
+  "strcspn_2_evex": "evex",
+  "strspn_1_evex": "evex",
+  "strspn_2_evex": "evex",
+  "strspn_evex": "evex",
+  "strcspn_evex": "evex",
+  "strcspn_evex_flags": "evex",
+  "chr_loop_evex512": "evex512",
+  "memchr_evex512": "evex512",
+  "cmp_loop_evex512": "evex512",
+  "memcmp_evex512": "evex512",
+  "copy_of_rep_evex512": "evex512",
+  "memcpy_evex512": "evex512",
+  "memmove_evex512": "evex512",
+  "copy_no_loop_evex512": "evex512",
+  "copy_of_loop_evex512": "evex512",
+  "copy_ob_loop_evex512": "evex512",
+  "copy_no_nt_evex512": "evex512",
+  "copy_no_nt2_evex512": "evex512",
+  "fill_loop_evex512": "evex512",
+  "fill_nt_evex512": "evex512",
+  "memset_evex512": "evex512",
+  "strcat_evex512": "evex512",
+  "strcmp_evex512": "evex512",
+  "strcmp_tail_evex512": "evex512",
+  "strcpy_long_evex512": "evex512",
+  "strcpy_evex512": "evex512",
+  "strlen_tail_evex512": "evex512",
+  "strlen_evex512": "evex512",
+  "strnlen_evex512": "evex512",
+  "strnlen_large_evex512": "evex512",
+  "strcspn_1_evex512": "evex512",
+  "strcspn_2_evex512": "evex512",
+  "strspn_1_evex512": "evex512",
+  "strspn_2_evex512": "evex512"
+ },
+ "kernels": {
+  "copy_no": [
+   [
+    "copy_no_rep_sse2",
+    9,
+    63
+   ],
+   [
+    "copy_no_loop_sse2",
+    9,
+    63
+   ],
+   [
+    "copy_no_nt_sse2",
+    9,
+    63
+   ],
+   [
+    "copy_no_rep_avx2",
+    9,
+    63
+   ],
+   [
+    "copy_no_loop_avx2",
+    9,
+    63
+   ],
+   [
+    "copy_no_nt_avx2",
+    9,
+    63
+   ],
+   [
+    "copy_no_nt2_avx2",
+    9,
+    63
+   ],
+   [
+    "copy_no_loop_evex",
+    9,
+    63
+   ],
+   [
+    "copy_no_nt_evex",
+    9,
+    63
+   ],
+   [
+    "copy_no_nt2_evex",
+    9,
+    63
+   ],
+   [
+    "copy_no_loop_evex512",
+    9,
+    63
+   ],
+   [
+    "copy_no_nt_evex512",
+    9,
+    63
+   ],
+   [
+    "copy_no_nt2_evex512",
+    9,
+    63
+   ]
+  ],
+  "copy_of": [
+   [
+    "copy_of_rep_sse2",
+    9,
+    63
+   ],
+   [
+    "copy_of_loop_sse2",
+    9,
+    63
+   ],
+   [
+    "copy_of_rep_avx2",
+    9,
+    63
+   ],
+   [
+    "copy_of_loop_avx2",
+    9,
+    63
+   ],
+   [
+    "copy_of_rep_evex",
+    9,
+    63
+   ],
+   [
+    "copy_of_loop_evex",
+    9,
+    63
+   ],
+   [
+    "copy_of_rep_evex512",
+    9,
+    63
+   ],
+   [
+    "copy_of_loop_evex512",
+    9,
+    63
+   ]
+  ],
+  "copy_ob": [
+   [
+    "copy_ob_loop_sse2",
+    9,
+    63
+   ],
+   [
+    "copy_ob_loop_avx2",
+    9,
+    63
+   ],
+   [
+    "copy_ob_loop_evex",
+    9,
+    63
+   ],
+   [
+    "copy_ob_loop_evex512",
+    9,
+    63
+   ]
+  ],
+  "fill": [
+   [
+    "fill_rep",
+    9,
+    63
+   ],
+   [
+    "fill_loop_sse2",
+    9,
+    63
+   ],
+   [
+    "fill_nt_sse2",
+    9,
+    63
+   ],
+   [
+    "fill_loop_sse42",
+    9,
+    63
+   ],
+   [
+    "fill_nt_sse42",
+    9,
+    63
+   ],
+   [
+    "fill_loop_avx2",
+    9,
+    63
+   ],
+   [
+    "fill_nt_avx2",
+    9,
+    63
+   ],
+   [
+    "fill_loop_evex",
+    9,
+    63
+   ],
+   [
+    "fill_nt_evex",
+    9,
+    63
+   ],
+   [
+    "fill_loop_evex512",
+    9,
+    63
+   ],
+   [
+    "fill_nt_evex512",
+    9,
+    63
+   ]
+  ],
+  "cmp": [
+   [
+    "cmp_loop_sse2",
+    7,
+    63
+   ],
+   [
+    "cmp_loop_avx2",
+    7,
+    63
+   ],
+   [
+    "cmp_loop_evex",
+    7,
+    63
+   ],
+   [
+    "cmp_loop_evex512",
+    7,
+    63
+   ]
+  ],
+  "chr": [
+   [
+    "chr_loop_sse2",
+    4,
+    63
+   ],
+   [
+    "chr_loop_sse42",
+    4,
+    63
+   ],
+   [
+    "chr_loop_avx2",
+    4,
+    63
+   ],
+   [
+    "chr_loop_evex",
+    4,
+    63
+   ],
+   [
+    "chr_loop_evex512",
+    4,
+    63
+   ]
+  ]
+ },
+ "candidates": {
+  "memcpy": [
+   "memcpy_evex512",
+   "memcpy_evex",
+   "memcpy_avx2",
+   "memcpy_sse2"
+  ],
+  "memmove": [
+   "memmove_evex512",
+   "memmove_evex",
+   "memmove_avx2",
+   "memmove_sse2"
+  ],
+  "memset": [
+   "memset_evex512",
+   "memset_evex",
+   "memset_avx2",
+   "memset_sse42",
+   "memset_sse2"
+  ],
+  "memcmp": [
+   "memcmp_evex512",
+   "memcmp_evex",
+   "memcmp_avx2",
+   "memcmp_sse2"
+  ],
+  "strlen": [
+   "strlen_evex512",
+   "strlen_evex",
+   "strlen_avx2",
+   "strlen_sse2"
+  ],
+  "strcpy": [
+   "strcpy_evex512",
+   "strcpy_evex",
+   "strcpy_avx2",
+   "strcpy_sse2"
+  ],
+  "strcat": [
+   "strcat_evex512",
+   "strcat_evex",
+   "strcat_avx2",
+   "strcat_sse2"
+  ],
+  "strcmp": [
+   "strcmp_evex512",
+   "strcmp_evex",
+   "strcmp_avx2",
+   "strcmp_sse2"
+  ],
+  "strspn": [
+   "strspn_evex",
+   "strspn_avx2",
+   "strspn_sse42",
+   "strspn_sse2"
+  ],
+  "strcspn": [
+   "strcspn_evex",
+   "strcspn_evex_flags",
+   "strcspn_avx2",
+   "strcspn_avx2_flags",
+   "strcspn_sse42",
+   "strcspn_sse42_flags",
+   "strcspn_sse2"
+  ],
+  "memchr": [
+   "memchr_evex512",
+   "memchr_evex",
+   "memchr_avx2",
+   "memchr_sse42",
+   "memchr_sse2"
+  ],
+  "strnlen": [
+   "strnlen_evex512",
+   "strnlen_evex",
+   "strnlen_avx2",
+   "strnlen_sse2"
+  ],
+  "strlen_tail": [
+   "strlen_tail_evex512",
+   "strlen_tail_evex",
+   "strlen_tail_avx2",
+   "strlen_tail_sse2"
+  ],
+  "strcmp_tail": [
+   "strcmp_tail_evex512",
+   "strcmp_tail_evex",
+   "strcmp_tail_avx2",
+   "strcmp_tail_sse2"
+  ],
+  "strcpy_long": [
+   "strcpy_long_evex512",
+   "strcpy_long_evex",
+   "strcpy_long_avx2",
+   "strcpy_long_sse2"
+  ],
+  "strnlen_large": [
+   "strnlen_large_evex512",
+   "strnlen_large_evex",
+   "strnlen_large_avx2",
+   "strnlen_large_sse2"
+  ],
+  "strspn_1": [
+   "strspn_1_evex512",
+   "strspn_1_evex",
+   "strspn_1_avx2",
+   "strspn_1_sse42",
+   "strspn_1_sse2"
+  ],
+  "strspn_2": [
+   "strspn_2_evex512",
+   "strspn_2_evex",
+   "strspn_2_avx2",
+   "strspn_2_sse42",
+   "strspn_2_sse2"
+  ],
+  "strcspn_1": [
+   "strcspn_1_evex512",
+   "strcspn_1_evex",
+   "strcspn_1_avx2",
+   "strcspn_1_sse42",
+   "strcspn_1_sse2"
+  ],
+  "strcspn_2": [
+   "strcspn_2_evex512",
+   "strcspn_2_evex",
+   "strcspn_2_avx2",
+   "strcspn_2_sse42",
+   "strcspn_2_sse2"
+  ]
+ }
+}

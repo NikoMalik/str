@@ -22,12 +22,12 @@ jobs:
       - name: Style
         run: python3 dev/style.py --check
 
-      - name: Compiler and lab regressions
+      - name: Lab and proof regressions
         run: python3 -m unittest discover -s dev -v
 
-      - name: Build the library and the wasm2o object
+      - name: Build the library
         run: |
-          ./build -j"$(nproc)" libstr libstr_wasm2o proof_large
+          ./build -j"$(nproc)" libstr proof_large
           cc -E -P str.S -o .build/standalone.S
           clang -c .build/standalone.S -o .build/clang.o
           cc -c str.S -o .build/str.o
@@ -43,7 +43,7 @@ jobs:
       - name: Check generated dispatch tables
         run: python3 dev/lab/check_dispatch.py
 
-      - name: Verify the IR and linked x86-64 code
+      - name: Verify the linked x86-64 code
         run: |
           if ! command -v ld.lld || ! command -v z3; then
             sudo apt-get update
@@ -57,15 +57,8 @@ jobs:
           chmod +x "$RUNNER_TEMP/bitwuzla"
           "$RUNNER_TEMP/bitwuzla" --version
           z3 --version
-          PATH="$RUNNER_TEMP:$PATH" ./build -j2 prove_symbolic proof_reference proof_elf
-          python3 dev/proof/check_assembly.py .build/clang.o .build/reference/libstr.a
+          PATH="$RUNNER_TEMP:$PATH" ./build -j2 prove_symbolic proof_elf proof_model
+          python3 dev/proof/check_assembly.py .build/clang.o .build/proof/model.c
           cat .build/proof/assembly.txt
-          head -n 1 .build/proof/ir_report.txt
           cat .build/proof/targets.txt .build/proof/check_smt.txt
           python3 dev/proof/report.py --check-smoke
-
-      - name: Reports
-        if: always()
-        run: |
-          cat .build/reference/report.txt
-          cat .build/wasm2o/report.txt

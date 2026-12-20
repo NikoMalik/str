@@ -4,37 +4,29 @@ import json
 import os
 import subprocess
 import sys
-from functools import lru_cache
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
-
-
-@lru_cache(maxsize=1)
-def records():
-    from opt.lang import parse_file
-    return parse_file(HERE.parent.parent / 'common.sk', isa='sse2').records
+import layout
 
 
 def table_slots():
     out = []
-    for fn, fty, offset in records()['str_table'].fields:
-        ty = fty.base if fty.kind == 'array' else fty
-        if ty.kind == 'ptr' and ty.base.kind == 'function':
+    for fn, offset, _, count, function in layout.TABLE:
+        if function:
             assert offset == 8 * len(out)
-            out.extend([fn] * (fty.count if fty.kind == 'array' else 1))
+            out.extend([fn] * count)
     return out
 
 
 def slot_implementations(img, slot):
-    bundle = records()['str_bundle']
-    offset = next(off for name, _, off in bundle.fields if name == slot)
+    offset = next(off for name, off, _, _, _ in layout.BUNDLE if name == slot)
     size = img.object_sizes['str_bundles']
-    if not size or size % bundle.size:
+    if not size or size % layout.BUNDLE_SIZE:
         raise ValueError('str_bundles does not match the str_bundle layout')
-    for start in range(0, size, bundle.size):
+    for start in range(0, size, layout.BUNDLE_SIZE):
         at = img.symbols['str_bundles'] + start + offset
         target = int.from_bytes(bytes(img.byte(at + i) for i in range(8)), 'little')
         yield img.names[target]

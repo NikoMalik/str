@@ -52,11 +52,9 @@ def detect_host_config(archive, sysroot):
         return subprocess.check_output([probe], text=True).strip()
 
 
-def build_so(archive=None, out_so=None, direct_cfg=None, sysroot=None, configs_sk=None):
+def build_so(archive=None, out_so=None, direct_cfg=None, sysroot=None):
     if not archive:
         targets = ['libstr']
-        if direct_cfg and not configs_sk:
-            targets.append('configs')
         if not sysroot:
             targets.append('lab_sysroot')
         subprocess.run([ROOT / 'build', *targets], cwd=ROOT, check=True)
@@ -75,21 +73,13 @@ def build_so(archive=None, out_so=None, direct_cfg=None, sysroot=None, configs_s
         dev_dir = str(ROOT / 'dev')
         if dev_dir not in sys.path:
             sys.path.insert(0, dev_dir)
-        from opt.library import PUBLIC, read_configs, slot_target
-        from opt.module import Module
-        if configs_sk:
-            incs = [Path(configs_sk).absolute()]
-        elif (ROOT / '.build' / 'configs.sk').exists():
-            incs = [ROOT / '.build' / 'configs.sk']
-        else:
-            incs = ()
-        m = Module(ROOT / 'dispatch.sk', 'sse2', None, includes=incs)
-        configs, _, _ = read_configs(m)
-        cfg = next((c for c in configs if c.name == direct_cfg), None)
+        import rules
+        bundles = rules.decide(ROOT)[4]
+        cfg = next((b for b in bundles if b['name'] == direct_cfg), None)
         if cfg is None:
-            raise SystemExit('unknown direct config %r (available: %s)' % (direct_cfg, ', '.join(c.name for c in configs)))
-        print('direct config: %s' % cfg.name)
-        dmap = {slot: slot_target(cfg, slot) for slot in PUBLIC}
+            raise SystemExit('unknown direct config %r (available: %s)' % (direct_cfg, ', '.join(b['name'] for b in bundles)))
+        print('direct config: %s' % cfg['name'])
+        dmap = {slot: '%s.%s' % (cfg['name'], cfg['table'][slot]) for slot in EXPORT_SYMS if slot in cfg['table']}
         exports.update(dmap, bcmp=dmap['memcmp'])
         work = Path(tempfile.mkdtemp(prefix='.so_work.', dir=str(out_so.parent)))
         try:
@@ -395,7 +385,6 @@ def main():
     ap.add_argument('--build-corpora', action='store_true', help='generate deterministic real_data corpora and exit')
     ap.add_argument('--smoke-check', action='store_true', help='verify SHA-256 output parity across all chroot apps and exit')
     ap.add_argument('--archive', default='', help='path to libstr.a for --build-preload')
-    ap.add_argument('--configs', default='', help='path to configs.sk for --build-preload')
     ap.add_argument('--sysroot', default='', help='path to Arch glibc sysroot for --build-preload')
     ap.add_argument('--out', default='', help='primary output path for build submodes')
     ap.add_argument('--out-direct', default='', help='direct .so output path for --build-preload')
@@ -415,11 +404,9 @@ def main():
     args = ap.parse_args()
 
     if args.build_preload:
-        build_so(archive=args.archive, out_so=args.out, direct_cfg=None,
-                 sysroot=args.sysroot, configs_sk=args.configs)
+        build_so(archive=args.archive, out_so=args.out, direct_cfg=None, sysroot=args.sysroot)
         if args.out_direct:
-            build_so(archive=args.archive, out_so=args.out_direct, direct_cfg=args.config,
-                     sysroot=args.sysroot, configs_sk=args.configs)
+            build_so(archive=args.archive, out_so=args.out_direct, direct_cfg=args.config, sysroot=args.sysroot)
         return 0
 
     if args.build_corpora:

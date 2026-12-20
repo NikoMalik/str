@@ -9,25 +9,10 @@ from proof import targets as proof_targets
 
 FLEET = [*build.glob("$(S)/dev/lab/fleet/*")]
 
-SK_SOURCES = [*build.glob("$(S)/*.sk")]
-
 RULES_SOURCES = [
-    *SK_SOURCES,
-    "$(S)/dev/rules.py", "$(S)/dev/lab/objective.py", "$(S)/dev/lab/bench.c", "$(S)/dev/lab/run.py",
-    *build.glob("$(S)/dev/opt/*.py"), *FLEET,
+    "$(S)/dev/kernels.json", "$(S)/dev/rules.py", "$(S)/dev/lab/objective.py", "$(S)/dev/lab/bench.c", "$(S)/dev/lab/run.py",
+    *FLEET,
 ]
-
-SOURCES = [*SK_SOURCES, "$(S)/dev/phases.json", "$(S)/dev/profiles.json", "$(S)/dev/strcc.py",
-           "$(S)/dev/encode.py", "$(S)/dev/x86.py", *build.glob("$(S)/dev/opt/*.py")]
-
-configs = command(
-    name="configs",
-    inputs=RULES_SOURCES,
-    outputs=["$(B)/configs.sk"],
-    cmd=["python3", "$(S)/dev/rules.py", "$(B)/configs.sk"],
-    descr="GN",
-    color="yellow",
-)
 
 ASM_SOURCES = ["$(S)/str.S", *build.glob("$(S)/asm/*.S")]
 
@@ -41,16 +26,6 @@ libstr = command(
     color="cyan",
 )
 install(libstr)
-
-libstr_wasm2o = command(
-    name="libstr_wasm2o",
-    deps=[configs],
-    inputs=[*SOURCES, "$(B)/configs.sk"],
-    outputs=["$(B)/wasm2o/libstr.a", "$(B)/wasm2o/libstr.o", "$(B)/wasm2o/report.txt"],
-    cmd=["python3", "$(S)/dev/strcc.py", "$(S)", "-I", "$(B)/configs.sk", "--abi", "wasm2o", "-o", "$(B)/wasm2o/libstr.a", "--out", "$(B)/wasm2o"],
-    descr="CC",
-    color="cyan",
-)
 
 arch_pkgs = {
     name: command(
@@ -114,16 +89,16 @@ lab_arch_exec = command(
 lab_preload = command(
     name="lab_preload",
     local=True,
-    deps=[configs, libstr, lab_sysroot],
+    deps=[libstr, lab_sysroot],
     inputs=[
-        *SOURCES, "$(B)/configs.sk", "$(B)/libstr.a", "$(B)/lab/sysroot",
+        *RULES_SOURCES, "$(B)/libstr.a", "$(B)/lab/sysroot",
         "$(S)/dev/lab/preload.c", "$(S)/dev/lab/choose.c", "$(S)/dev/lab/stubs.c", "$(S)/dev/lab/str_abi.h",
         "$(S)/dev/lab/real_bench.py", "$(S)/dev/lab/lab.py",
     ],
     outputs=["$(B)/lab/libstr.so", "$(B)/lab/libstr_direct.so"],
     cmd=[
         "python3", "$(S)/dev/lab/real_bench.py", "--build-preload",
-        "--archive", "$(B)/libstr.a", "--configs", "$(B)/configs.sk", "--sysroot", "$(B)/lab/sysroot",
+        "--archive", "$(B)/libstr.a", "--sysroot", "$(B)/lab/sysroot",
         "--out", "$(B)/lab/libstr.so", "--out-direct", "$(B)/lab/libstr_direct.so",
     ],
     descr="LD",
@@ -189,21 +164,9 @@ lab_traces = command(
 group("lab_real", lab_arch_root, lab_arch_exec, lab_preload, lab_real_data, lab_real_check)
 group("lab_all", lab, lab_arch_root, lab_arch_exec, lab_preload, lab_record_so, lab_real_data, lab_real_check, lab_traces)
 
-# Two-layer formal SMT verification (`./build -j8 prove`):
-#   1. `prove_ir`: SSA IR page-boundary safety (QF_ABV), pre-opt vs post-opt
-#      translation validation + promoted alignment checks, and @spec equivalence.
-#   2. `prove_asm`: symbolic execution + Houdini loop induction directly on the
-#      linked x86-64 machine code (`$(B)/proof/libstr.elf`) + hardware oracle replay.
-prove_ir = command(
-    name="prove_ir",
-    deps=[configs],
-    inputs=[*SOURCES, "$(B)/configs.sk"],
-    outputs=["$(B)/proof/ir_report.txt"],
-    cmd=["python3", "$(S)/dev/strcc.py", "$(S)", "-I", "$(B)/configs.sk", "--prove", "--prove-out", "$(B)/proof/ir_report.txt"],
-    descr="PR",
-    color="light-magenta",
-)
-
+# Formal SMT verification (`./build -j8 prove`): symbolic execution + Houdini
+# loop induction directly on the linked x86-64 machine code
+# (`$(B)/proof/libstr.elf`) + hardware oracle replay.
 proof_elf = command(
     name="proof_elf",
     deps=[libstr],
@@ -214,24 +177,23 @@ proof_elf = command(
     color="cyan",
 )
 
-proof_reference = command(
-    name="proof_reference",
-    deps=[configs],
-    inputs=[*SOURCES, "$(B)/configs.sk"],
-    outputs=["$(B)/reference/libstr.a", "$(B)/reference/report.txt"],
-    cmd=["python3", "$(S)/dev/strcc.py", "$(S)", "-I", "$(B)/configs.sk", "-o", "$(B)/reference/libstr.a", "--out", "$(B)/reference"],
-    descr="CC",
-    color="cyan",
+proof_model = command(
+    name="proof_model",
+    inputs=RULES_SOURCES,
+    outputs=["$(B)/proof/model.c"],
+    cmd=["python3", "$(S)/dev/rules.py", "$(B)/proof/model.c"],
+    descr="GN",
+    color="yellow",
 )
 
 proof_check_assembly = command(
     name="proof_check_assembly",
-    deps=[libstr, proof_reference],
-    inputs=["$(B)/libstr.o", "$(B)/reference/libstr.a", "$(S)/dev/proof/check_assembly.py",
-            "$(S)/dev/proof/pick.c", "$(S)/dev/lab/str_abi.h", "$(S)/dev/elf.py", "$(S)/dev/x86.py"],
+    deps=[libstr, proof_model],
+    inputs=["$(B)/libstr.o", "$(B)/proof/model.c", "$(S)/dev/proof/check_assembly.py",
+            "$(S)/dev/proof/pick.c", "$(S)/dev/lab/str_abi.h"],
     outputs=["$(B)/proof/assembly.txt"],
     cmd=["sh", "-c", 'python3 "$0" "$1" "$2" > "$3"', "$(S)/dev/proof/check_assembly.py",
-         "$(B)/libstr.o", "$(B)/reference/libstr.a", "$(B)/proof/assembly.txt"],
+         "$(B)/libstr.o", "$(B)/proof/model.c", "$(B)/proof/assembly.txt"],
     descr="CK",
     color="light-green",
 )
@@ -261,8 +223,7 @@ proof_oracle = command(
 
 PROOF_INPUTS = [
     "$(S)/dev/proof/prove.py", "$(S)/dev/proof/machine.py", "$(S)/dev/proof/smt.py",
-    "$(S)/dev/proof/targets.py", "$(S)/dev/x86.py", "$(S)/dev/elf.py", *SK_SOURCES,
-    *[f"$(S)/dev/opt/{name}.py" for name in ("__init__", "lang", "ctype", "ast", "builtins", "source")],
+    "$(S)/dev/proof/targets.py", "$(S)/dev/x86.py", "$(S)/dev/elf.py", "$(S)/dev/layout.py",
 ]
 
 proof_check_targets = command(
@@ -330,10 +291,10 @@ prove_asm_nodes = [
 
 # Symbolic execution does not require the target ISA or the lab sysroot.
 asm_symbolic = [proof_elf, proof_check_targets, proof_check_smt, *prove_asm_nodes]
-group("prove_symbolic", prove_ir, proof_check_assembly, *asm_symbolic)
+group("prove_symbolic", proof_check_assembly, *asm_symbolic)
 asm_checks = [*asm_symbolic, proof_large, proof_oracle, proof_replay]
 group("prove_asm", *asm_checks)
-group("prove", prove_ir, proof_check_assembly, *asm_checks)
+group("prove", proof_check_assembly, *asm_checks)
 
 
 # The extended graph is opt-in. A caller only runs after the named contracts

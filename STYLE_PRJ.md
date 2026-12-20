@@ -3,8 +3,7 @@
 Per-project settings that the shared [STYLE.md](STYLE.md) delegates here.
 
 - **Language.** The System V implementation uses Intel syntax in `asm/*.S`
-  and a single translation unit in `str.S`. The `.sk` package is the reference
-  for verification, tuning and wasm2o
+  and a single translation unit in `str.S`
 - **Namespace.** Exported C ABI symbols are `str_memcpy`, `str_strlen` and so
   on, renamed to the libc names by the build that embeds them.
 - **Formatter.** `./dev/style.py` applies the mechanical part of STYLE.md

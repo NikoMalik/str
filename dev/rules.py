@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Two-stage DP-smoothed, Mode x ISA decomposed dispatch solver for dev/lab/fleet/.
 
-Invoked automatically by ./build to produce .build/configs.sk.
+Invoked automatically by ./build to produce .build/proof/model.c, the C copy of the
+kernel choice that dev/proof/check_assembly.py compares to asm/pick.S.
 
 Architecture:
   Stage 1 (Per-machine exact DP smoothing):
@@ -23,9 +24,8 @@ Architecture:
       N = 5 hosts to N = 50+ hosts.
 
 Usage:
-    python3 dev/rules.py                     # print configs.sk to stdout
-    python3 dev/rules.py .build/configs.sk   # write configs.sk
-    python3 dev/rules.py --bootstrap OUT     # emit capability-prior configs.sk without fleet
+    python3 dev/rules.py                     # print the C model to stdout
+    python3 dev/rules.py .build/proof/model.c  # write the C model
     python3 dev/rules.py --why               # induced trees, in-sample, LOMO & LOAO-CV regret
     python3 dev/rules.py --raw               # ANSI 1-char-per-bucket map of raw fleet winners
     python3 dev/rules.py --smooth            # Stage-1 DP smoothed runs per host & family
@@ -34,6 +34,7 @@ Usage:
 """
 import argparse
 import collections
+import json
 import math
 import re
 import sys
@@ -43,8 +44,6 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'dev'))
 sys.path.insert(0, str(ROOT / 'dev/lab'))
 import objective  # noqa: E402
-from opt.lang import parse_file  # noqa: E402
-from opt.library import discover_isa_exports  # noqa: E402
 
 UNITS = {
     'sse2': (),
@@ -170,47 +169,17 @@ def isa_tier_of(bits):
 
 
 class Sources:
-    """Discover all declared slots, candidates, class kernels, and STR_* bits from the .sk package."""
+    """All declared slots, candidates, class kernels, and STR_* bits, read from dev/kernels.json."""
 
     def __init__(self, root):
         self.root = Path(root)
-        disp = (self.root / 'dispatch.sk').read_text()
-        self.bits = {k: int(v, 0) for k, v in re.findall(r'STR_(\w+)\s*=\s*(\d+|0x[0-9a-fA-F]+)', disp)}
-        common = (self.root / 'common.sk').read_text()
-        tbody = re.search(r'struct str_table \{(.*?)\n\}', common, re.S).group(1)
-        self.slots = []
-        self.params = []
-        for line in tbody.splitlines():
-            m = re.match(r'\s*(\w+)\s*:\s*fn\((.*?)\)\s*->\s*([^,\n]+)', line)
-            if m:
-                self.slots.append(m.group(1))
-                continue
-            m = re.match(r'\s*(\w+)\s*:\s*usize\s*,?', line)
-            if m:
-                self.params.append(m.group(1))
-
-        self.unit = {}
-        self.candidates = {s: [] for s in self.slots}
-        self.kernels = {f: [] for f in FAMILIES}
-        longest = sorted(self.slots, key=len, reverse=True)
-        seen_kernels = set()
-        seen_cands = set()
-
-        exports, _ = discover_isa_exports(self.root, defines={'STR_TEST': '1'})
-        for unit in UNITS:
-            for name, attrs in exports[unit]:
-                if 'kernel' in attrs:
-                    fam, lo, hi = attrs['kernel']
-                    assert fam in FAMILIES, 'unknown kernel family %s for %s' % (fam, name)
-                    if (fam, name) not in seen_kernels:
-                        seen_kernels.add((fam, name))
-                        self.kernels[fam].append((name, int(lo), int(hi)))
-                        self.unit[name] = unit
-                slot = next((s for s in longest if re.fullmatch(r'%s_(%s|rep)(_[a-z0-9]+)?' % (s, '|'.join(UNITS)), name)), None)
-                if slot and not name.endswith('_jcc') and (slot, name) not in seen_cands:
-                    seen_cands.add((slot, name))
-                    self.candidates[slot].append(name)
-                    self.unit[name] = unit
+        data = json.loads((self.root / 'dev/kernels.json').read_text())
+        self.bits = data['bits']
+        self.slots = data['slots']
+        self.params = data['params']
+        self.unit = dict(data['units'])
+        self.candidates = {s: list(data['candidates'][s]) for s in self.slots}
+        self.kernels = {f: [(name, lo, hi) for name, lo, hi in data['kernels'].get(f, [])] for f in FAMILIES}
 
         self.base_needs = {}
         for name, unit in self.unit.items():
@@ -317,32 +286,22 @@ class Node:
             self.no.dump_why(indent + '  '),
         ])
 
-    def emit_sk(self, indent, jcc_mode=False, fmt_val=None):
-        """Emit clean .sk statements for this decision tree."""
+    def emit_c(self, indent):
         if self.choice is not None:
-            val = fmt_val(self.choice) if fmt_val else self.choice
-            if jcc_mode:
-                can_jcc = (
-                    'AMD' not in self.known_bits
-                    and 'ZMM' not in self.known_bits
-                    and 'AVX2' not in self.forbidden_isa
-                    and 'SSE42' not in self.forbidden_isa
-                )
-                if can_jcc:
-                    return '\n'.join([
-                        '%sif f.bits & u32(STR_JCC) {' % indent,
-                        '%s    return %s_jcc' % (indent, val),
-                        '%s}' % indent,
-                        '',
-                        '%sreturn %s' % (indent, val),
-                    ])
-            return '%sreturn %s' % (indent, val)
+            can_jcc = (
+                'AMD' not in self.known_bits
+                and 'ZMM' not in self.known_bits
+                and 'AVX2' not in self.forbidden_isa
+                and 'SSE42' not in self.forbidden_isa
+            )
+            if can_jcc:
+                return '%sreturn f->bits & STR_JCC ? "%s_jcc" : "%s";' % (indent, self.choice, self.choice)
+            return '%sreturn "%s";' % (indent, self.choice)
         return '\n'.join([
-            '%sif %s {' % (indent, fmt_pred_sk(self.pred)),
-            self.yes.emit_sk(indent + '    ', jcc_mode=jcc_mode, fmt_val=fmt_val),
-            '%s} else {' % indent,
-            self.no.emit_sk(indent + '    ', jcc_mode=jcc_mode, fmt_val=fmt_val),
+            '%sif (%s) {' % (indent, fmt_pred_c(self.pred)),
+            self.yes.emit_c(indent + '    '),
             '%s}' % indent,
+            self.no.emit_c(indent),
         ])
 
 
@@ -376,24 +335,35 @@ def fmt_pred_why(pred):
     return str(pred)
 
 
-def fmt_pred_sk(pred):
+def fmt_pred_c(pred):
     kind = pred[0]
     if kind == 'all':
-        return ' && '.join('(' + fmt_pred_sk(term) + ')' for term in pred[1:])
+        return ' && '.join('(' + fmt_pred_c(term) + ')' for term in pred[1:])
     if kind == 'bit':
-        return 'f.bits & u32(STR_%s)' % pred[1]
+        return 'f->bits & STR_%s' % pred[1]
     if kind == 'k_ge':
-        return 'k >= %du32' % pred[1]
+        return 'k >= %du' % pred[1]
     if kind == 'cache_diff_ge':
-        return 'f.%s >= f.%s + %du32' % pred[1:]
+        return 'f->%s >= f->%s + %du' % pred[1:]
     if kind == 'cache_ge':
         field, off = pred[1], pred[2]
-        if off == 0:
-            return 'k >= f.%s' % field
-        if off > 0:
-            return 'k >= f.%s + %du32' % (field, off)
-        return 'k + %du32 >= f.%s' % (-off, field)
+        if off >= 0:
+            return 'k >= f->%s + %du' % (field, off)
+        return 'k + %du >= f->%s' % (-off, field)
     raise ValueError(pred)
+
+
+def make_pick_c(root=ROOT, fleet_dir=None, exclude=()):
+    _, _, _, model, _, _ = decide(root, fleet_dir, exclude=exclude)
+    text = ['#include "str_abi.h"', '']
+    for fam in FAMILIES:
+        text += [
+            'const char *ref_pick_%s(const struct str_facts *f, unsigned k) {' % fam,
+            model['class'][fam].emit_c('    '),
+            '}',
+            '',
+        ]
+    return '\n'.join(text)
 
 
 def simplify_tree(node):
@@ -1920,193 +1890,6 @@ def diff_predictions(pred_a, pred_b):
     return diffs
 
 
-def make(root=ROOT, fleet_dir=None, exclude=(), bootstrap=False):
-    src, hosts, wls, model, bundles, picker = decide(root, fleet_dir, exclude=exclude, bootstrap=bootstrap)
-    mask = lambda needs: ' | '.join('STR_' + f for f in needs) if needs else '0'
-
-    # Verify every reachable CPU x cache configuration compresses into <= STR_REGIMES regimes.
-    verify_caches = (
-        (14, 17, 21, 19),
-        (15, 18, 24, 20),
-        (15, 19, 23, 20),
-        (16, 20, 24, 21),
-        (16, 21, 26, 22),
-        (15, 22, 27, 23),
-    )
-    for bset in valid_cpu_bitsets():
-        for l1, l2, l3, l3s in verify_caches:
-            predict_regimes(src, model, {'bits': bset, 'l1_log2': l1, 'l2_log2': l2, 'l3_log2': l3, 'l3_share_log2': l3s})
-
-    def fmt_param(v):
-        return 'SIZE_MAX' if str(v) in (str(objective.NEVER), 'SIZE_MAX', 'never') else str(int(v))
-
-    def fmt_cut(v):
-        return 'SIZE_MAX' if v == (1 << 64) - 1 else '%dusize' % v
-
-    def fmt_bundle_fields(bundle, indent):
-        fns = ['.%s = %s,' % (slot, bundle['table'][slot]) for slot in src.slots]
-        out, at = [], 0
-        for n in ROWS:
-            out.append(indent + ' '.join(fns[at:at + n]))
-            at += n
-        for s in src.params:
-            out.append(indent + '.%s = %s,' % (s, fmt_param(bundle['params'][s])))
-        for fam in BUNDLE_FIXED_FAMILIES:
-            fname = fam + '_fixed'
-            val = bundle.get('fixed', {}).get(fname)
-            out.append(indent + '.%s = %s,' % (fname, val if val is not None else 'null'))
-        return '\n'.join(out)
-
-    base_host = {'bits': frozenset(), 'l1_log2': 15, 'l2_log2': 18, 'l3_log2': 24, 'l3_share_log2': 20}
-    base_pred = predict_host(src, model, base_host)
-    base_regimes = predict_regimes(src, model, base_host)
-
-    def fmt_initial_table(indent):
-        fns = ['.%s = %s,' % (slot, base_pred[slot]) for slot in src.slots]
-        out, at = [], 0
-        for n in ROWS:
-            out.append(indent + ' '.join(fns[at:at + n]))
-            at += n
-        for fam in FAMILIES:
-            rfns, _ = base_regimes[fam]
-            out.append(indent + '.%s = {%s},' % (fam, ', '.join(rfns)))
-        for fam in FAMILIES:
-            _, rcuts = base_regimes[fam]
-            out.append(indent + '.%s_cut = {%s},' % (fam, ', '.join(fmt_cut(c) for c in rcuts)))
-        for s in src.params:
-            out.append(indent + '.%s = %s,' % (s, fmt_param(base_pred[s])))
-        return '\n'.join(out)
-
-    text = [
-        '@aligned(64)',
-        'pub var str_table: str_table = {',
-        fmt_initial_table('    '),
-        '}',
-        '',
-        '@internal',
-        'const str_bundles: []str_bundle = {',
-    ]
-    for b in bundles:
-        text += [
-            '    {"%s", %s,' % (b['name'], mask(b['needs'])),
-            fmt_bundle_fields(b, '        '),
-            '    },',
-        ]
-    text += ['}', '']
-
-    text += [
-        '@internal',
-        'fn str_pick_bundle(f: *const str_facts) -> u32 {',
-        picker.emit_sk('    ', fmt_val=lambda v: '%su32' % v),
-        '}',
-        '',
-    ]
-
-    all_bundle_fixed = {
-        fam: (fam in BUNDLE_FIXED_FAMILIES and all(b.get('fixed', {}).get(fam + '_fixed') is not None for b in bundles))
-        for fam in FAMILIES
-    }
-
-    for fam in FAMILIES:
-        if all_bundle_fixed[fam]:
-            continue
-        fty = FAMILY_TYPE[fam]
-        text += [
-            '@noinline',
-            'fn pick_%s(f: *const str_facts, k: u32) -> %s {' % (fam, fty),
-            model['class'][fam].emit_sk('    ', jcc_mode=True),
-            '}',
-            '',
-        ]
-
-    text += [
-        '@internal',
-        'fn str_build_table(t: *str_table, f: *const str_facts, b: *const str_bundle) {',
-    ]
-    for slot in src.slots:
-        text.append('    t.%s = b.%s' % (slot, slot))
-    for s in src.params:
-        text.append('    t.%s = b.%s' % (s, s))
-    for fam in FAMILIES:
-        _, gen_lo, _ = model['family_meta'][fam]
-        text.append('')
-        if all_bundle_fixed[fam]:
-            fname = fam + '_fixed'
-            for i in range(STR_REGIMES):
-                text.append('    t.%s[%d] = b.%s' % (fam, i, fname))
-            for i in range(STR_CUTS):
-                text.append('    t.%s_cut[%d] = SIZE_MAX' % (fam, i))
-        elif not depends_on_k(model['class'][fam]):
-            text += [
-                '    {',
-                '        let cur = pick_%s(f, %du32)' % (fam, gen_lo),
-            ]
-            for i in range(STR_REGIMES):
-                text.append('        t.%s[%d] = cur' % (fam, i))
-            for i in range(STR_CUTS):
-                text.append('        t.%s_cut[%d] = SIZE_MAX' % (fam, i))
-            text.append('    }')
-        else:
-            text += [
-                '    {',
-                '        var cur = pick_%s(f, %du32)' % (fam, gen_lo),
-            ]
-            for i in range(STR_REGIMES):
-                text.append('        t.%s[%d] = cur' % (fam, i))
-            for i in range(STR_CUTS):
-                text.append('        t.%s_cut[%d] = SIZE_MAX' % (fam, i))
-            text += [
-                '        var seg: u32 = 0u32',
-                '',
-                '        for var k: u32 = %du32; k < 64u32; k += 1 {' % (gen_lo + 1),
-                '            let nxt = pick_%s(f, k)' % fam,
-                '',
-                '            if nxt != cur {',
-                '                if seg < u32(STR_CUTS) {',
-                '                    t.%s_cut[seg] = 1usize << usize(k)' % fam,
-                '                    seg += 1',
-                '                    cur = nxt',
-                '',
-                '                    for var j: u32 = seg; j < u32(STR_REGIMES); j += 1 {',
-                '                        t.%s[j] = cur' % fam,
-                '                    }',
-                '                }',
-                '            }',
-                '        }',
-                '    }',
-            ]
-    text += ['}', '']
-
-    text += [
-        'comptime if defined(STR_TEST) {',
-        '    pub const str_candidates: []str_config = {',
-    ]
-    for unit, facts in UNITS.items():
-        mine = {slot: [fn for fn in fns if src.unit[fn] == unit] for slot, fns in src.candidates.items()}
-        for r in range(max(len(fns) for fns in mine.values())):
-            row = ['.%s = %s,' % (slot, fns[r]) for slot, fns in mine.items() if len(fns) > r]
-            lines = [' '.join(row[i:i + 4]) for i in range(0, len(row), 4)]
-            text += ['        {"%s", %s, {' % (unit, mask(facts))] + ['            ' + line for line in lines] + ['        }},']
-    text += [
-        '    }',
-        '',
-        '    pub const str_ncandidates: u32 = u32(len(str_candidates))',
-        '',
-        '    pub const str_kernels: []str_kernel = {',
-    ]
-    for i, fam in enumerate(FAMILIES):
-        for name, lo, hi in src.kernels[fam]:
-            fns = ', '.join(name if f == ('copy' if fam.startswith('copy') else fam) else 'null' for f in ('copy', 'fill', 'cmp', 'chr'))
-            text.append('        {"%s", %s, %d, %d, %d, %s},' % (name, mask(UNITS[src.unit[name]]), lo, hi, i, fns))
-    text += [
-        '    }',
-        '',
-        '    pub const str_nkernels: u32 = u32(len(str_kernels))',
-        '}',
-    ]
-    return '\n'.join(text + [''])
-
-
 # ---------------------------------------------------------------------------
 # Diagnostics, Visualization, Audit & Cross-Validation (--why / --raw / --smooth / --audit)
 # ---------------------------------------------------------------------------
@@ -2343,7 +2126,6 @@ def main():
     ap.add_argument('--smooth', action='store_true', help='Stage-1 DP smoothed runs per host & family')
     ap.add_argument('--audit', action='store_true', help='audit model vs DP oracle and flag scalar anomalies')
     ap.add_argument('--no-color', action='store_true', help='disable ANSI color in --raw')
-    ap.add_argument('--bootstrap', action='store_true', help='emit capability-prior configs.sk without reading fleet')
     ap.add_argument('--fleet', default='', help='fleet directory (default dev/lab/fleet)')
     ap.add_argument('--exclude', default='', help='comma-separated machine slugs to hold out from training')
     args = ap.parse_args()
@@ -2361,7 +2143,7 @@ def main():
     if args.why:
         sys.stdout.write(why(ROOT, fdir))
         return
-    text = make(ROOT, fdir, exclude=excl, bootstrap=args.bootstrap)
+    text = make_pick_c(ROOT, fdir, exclude=excl)
     if args.out:
         Path(args.out).write_text(text)
     else:

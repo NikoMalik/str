@@ -156,14 +156,13 @@ python3 dev/lab/lab.py run --tag asm --only validate,accept,accept-prims
 python3 dev/lab/lab.py report .lab/asm/out.txt
 ```
 
-The original `.sk` package and Python compiler remain the reference for
-IR proofs, [tuning](dev/lab/README.md) and the separate `libstr_wasm2o` ABI.
-`proof_check_assembly` links the reference and compares it with the assembly
-build. It also checks both ends of each size class against the assembled
-tables for non-overlapping copies and forward moves, including their
-private fourth slots. `prove_symbolic`
-includes that comparison, the IR proofs and the
-machine-code smoke tests. `prove` also runs native replay, which needs AVX-512.
+`proof_check_assembly` compares the kernel choice of `asm/pick.S` with a C
+copy of the `dev/rules.py` model, `.build/proof/model.c`. It also checks both
+ends of each size class against the assembled tables for non-overlapping
+copies and forward moves, including their private fourth slots.
+`check_dispatch.py` runs the assembled dispatch on made-up CPU facts and
+compares the whole table with the model. `prove_symbolic` includes the
+comparison and the machine-code smoke tests. `prove` also runs native replay, which needs AVX-512.
 See [the proof guide](dev/proof/README.md) for coverage and limitations
 
 ```fish

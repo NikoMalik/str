@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the compiled dispatch table to the model without calling foreign ISA kernels."""
+"""Compare the assembled dispatch table to the model without calling foreign ISA kernels."""
 import argparse
 import shutil
 import struct
@@ -12,11 +12,26 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'dev'))
 import elf
 import rules
-from opt.lang import parse_file
-from opt.library import Config, slot_target
+
+PUBLIC = ('memcpy', 'memmove', 'memset', 'memcmp', 'strlen', 'strcpy', 'strcat', 'strcmp', 'strspn', 'strcspn', 'memchr', 'strnlen')
+NAME_SIZE = 32
 
 
-def check(obj, probe, table, src, model, bundles, picker):
+def table_layout(src):
+    fields = [*src.slots]
+    fields += [f'{fam}.{i}' for fam in rules.FAMILIES for i in range(rules.STR_REGIMES)]
+    fields += [f'{fam}_cut.{i}' for fam in rules.FAMILIES for i in range(rules.STR_CUTS)]
+    fields += src.params
+    return {name: i for i, name in enumerate(fields)}
+
+
+def symbol_of(bundle, slot, fn):
+    if slot in PUBLIC:
+        return f'{bundle}.{fn}'
+    return 'jcc.' + fn[:-4] if fn.endswith('_jcc') else fn
+
+
+def check(obj, probe, src, model, bundles, picker):
     caches = (
         (14, 17, 21, 19),
         (15, 18, 24, 20),
@@ -37,47 +52,46 @@ def check(obj, probe, table, src, model, bundles, picker):
     names = {}
     for name, value in symbols.items():
         names.setdefault(text + value, []).append(name)
-    offsets = {name: off for name, _, off in table.fields}
-    rows = struct.iter_unpack(f'<I{table.size // 8}Q', data[8:])
-    for host, (idx, *words) in zip(hosts, rows, strict=True):
-        if idx != int(picker.predict(host)):
-            raise ValueError(f'{host}: unexpected bundle index {idx}')
+    offsets = table_layout(src)
+    rows = struct.iter_unpack(f'<{NAME_SIZE}s{len(offsets)}Q', data[8:])
+    for host, (raw, *words) in zip(hosts, rows, strict=True):
+        bundle = raw.rstrip(b'\0').decode()
+        expected = bundles[int(picker.predict(host))]['name']
+        if bundle != expected:
+            raise ValueError(f'{host}: bundle {bundle}, expected {expected}')
         pred = rules.predict_host(src, model, host)
-        config = Config(bundles[idx]['name'], (), pred)
         for slot in src.slots:
-            actual_ptr = words[offsets[slot] // 8]
-            expected = slot_target(config, slot)
-            if expected not in symbols or actual_ptr != text + symbols[expected]:
+            actual_ptr = words[offsets[slot]]
+            want = symbol_of(bundle, slot, pred[slot])
+            if want not in symbols or actual_ptr != text + symbols[want]:
                 actual = names.get(actual_ptr, hex(actual_ptr))
-                raise ValueError(f'{host}: {slot} expected {expected}, found {actual}')
+                raise ValueError(f'{host}: {slot} expected {want}, found {actual}')
         for param in src.params:
-            actual = words[offsets[param] // 8]
+            actual = words[offsets[param]]
             exp = pred[param]
-            expected = (1 << 64) - 1 if exp == 'SIZE_MAX' else int(exp)
-            if actual != expected:
-                raise ValueError(f'{host}: {param} expected {expected}, found {actual}')
+            want = (1 << 64) - 1 if exp == 'SIZE_MAX' else int(exp)
+            if actual != want:
+                raise ValueError(f'{host}: {param} expected {want}, found {actual}')
         regimes = rules.predict_regimes(src, model, host)
         for fam in rules.FAMILIES:
             exp_fns, exp_cuts = regimes[fam]
-            fn_base = offsets[fam] // 8
-            cut_base = offsets[fam + '_cut'] // 8
-            got_ptrs = [words[fn_base + i] for i in range(rules.STR_REGIMES)]
-            got_cuts = [words[cut_base + i] for i in range(rules.STR_CUTS)]
-            exp_syms = ['jcc.' + rules.objective.strip_jcc(f) if f.endswith('_jcc') else f for f in exp_fns]
+            got_ptrs = [words[offsets[f'{fam}.{i}']] for i in range(rules.STR_REGIMES)]
+            got_cuts = [words[offsets[f'{fam}_cut.{i}']] for i in range(rules.STR_CUTS)]
+            exp_syms = [symbol_of(bundle, fam, f) for f in exp_fns]
             if any(s not in symbols for s in exp_syms) or got_ptrs != [text + symbols[s] for s in exp_syms] or got_cuts != exp_cuts:
                 got_fns = [names.get(p, hex(p)) for p in got_ptrs]
                 raise ValueError(f'{host}: {fam} expected fns={exp_syms} cuts={exp_cuts}, found fns={got_fns} cuts={got_cuts}')
             _, gen_lo, _ = model['family_meta'][fam]
             last_class = exp_cuts[-1].bit_length() - 1 if fam in ('copy_no', 'copy_of') else 63
             for k in range(gen_lo, 64):
-                exp_k = slot_target(config, f'{fam}.{min(k, last_class)}')
+                exp_k = symbol_of(bundle, fam, pred[f'{fam}.{min(k, last_class)}'])
                 hi_n = (1 << 64) - 1 if k == 63 else (1 << (k + 1))
                 for n in ((1 << k) + 1, hi_n):
                     got_ptr = got_ptrs[0] if n <= got_cuts[0] else (got_ptrs[1] if n <= got_cuts[1] else got_ptrs[2])
                     if exp_k not in symbols or got_ptr != text + symbols[exp_k]:
                         got = names.get(got_ptr, hex(got_ptr))
                         raise ValueError(f'{host}: {fam} at k={k} n={n} expected {exp_k}, got {got}')
-    print(f'checked {len(hosts)} CPU and cache combinations (reference table={table.size}B, {rules.STR_REGIMES} slots per family)')
+    print(f'checked {len(hosts)} CPU and cache combinations ({len(bundles)} bundles, {rules.STR_REGIMES} slots per family)')
 
 
 def host_headers():
@@ -93,26 +107,24 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--sysroot', help='use the static lab sysroot instead of the host C compiler and libc')
     args = ap.parse_args()
-    deps = ['configs']
+    deps = ['libstr']
     if not args.sysroot and not host_headers():
         deps.append('lab_sysroot')
         args.sysroot = ROOT / '.build/lab/sysroot'
     subprocess.run([ROOT / 'build', *deps], cwd=ROOT, check=True)
     src, _, _, model, bundles, picker = rules.decide(ROOT)
-    records = parse_file(ROOT / 'common.sk').records
-    flags = ['-DSTR_TEST', f'-DBUNDLE_SIZE={records["str_bundle"].size}', f'-DBUNDLE_COUNT={len(bundles)}']
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp)
-        archive, probe = out / 'libstr.a', out / 'probe'
+        obj, probe = out / 'libstr.o', out / 'probe'
+        subprocess.run(['objcopy', '--globalize-symbol=dispatch_facts', '--globalize-symbol=chosen_cfg',
+                        ROOT / '.build/libstr.o', obj], check=True)
         source = Path(__file__).with_suffix('.c')
-        subprocess.run([sys.executable, ROOT / 'dev/strcc.py', ROOT, '-D', 'STR_TEST', '-I', ROOT / '.build/configs.sk',
-                        '--out', out, '-o', archive], check=True)
         if args.sysroot:
             import lab
-            lab.link_static(lab.resolve_sysroot(args.sysroot), probe, source, archive, flags)
+            lab.link_static(lab.resolve_sysroot(args.sysroot), probe, source, obj, [])
         else:
-            subprocess.run(['cc', *flags, source, archive, '-o', probe], check=True)
-        check(out / 'libstr.o', probe, records['str_table'], src, model, bundles, picker)
+            subprocess.run(['cc', source, obj, '-o', probe], check=True)
+        check(obj, probe, src, model, bundles, picker)
 
 
 if __name__ == '__main__':

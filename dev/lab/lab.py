@@ -144,38 +144,16 @@ def link_static(sysroot, binary, source, archive, flags=()):
            lib / 'libc.a', lib / 'libm-2.43.a', archive, lib / 'crtn.o', '-o', binary])
 
 
-def build_reference(args):
-    archive = BUILD / 'libstr.a'
-    print('library: %s' % archive)
-    cmd_cc = [sys.executable, ROOT / 'dev/strcc.py', ROOT, '-D', 'STR_TEST', '-o', archive, '--out', BUILD / 'post']
-    includes = list(getattr(args, 'includes', ()))
-    if not includes and not (ROOT / 'configs.sk').exists():
-        cfg_sk = BUILD / 'configs.sk'
-        shell([sys.executable, ROOT / 'dev/rules.py', cfg_sk])
-        includes.append(str(cfg_sk))
-    for inc in includes:
-        cmd_cc += ['-I', str(Path(inc).absolute())]
-    if args.profiles:
-        cmd_cc += ['--profiles', args.profiles]
-    if getattr(args, 'variants', ''):
-        cmd_cc += ['--variants', str(Path(args.variants).resolve())]
-    shell(cmd_cc, stdout=subprocess.DEVNULL)
-    return archive, BUILD / 'post/libstr.o'
-
-
 def build(args):
     global BUILD
     BUILD = Path(args.out).resolve() if args.out else BUILD
     BUILD.mkdir(parents=True, exist_ok=True)
     sysroot = resolve_sysroot(args.sysroot) if args.sysroot else None
     flags = ['-I', ROOT, '-I', BUILD, '-DSTR_TEST']
-    if args.reference or args.includes or args.profiles or args.variants:
-        archive, obj = build_reference(args)
-    else:
-        archive = obj = BUILD / 'bench.o'
-        print('library: str.S')
-        shell(['cc', '-c', HERE / 'bench.S', '-o', obj])
-        flags.append('-DSTR_BENCH')
+    archive = obj = BUILD / 'bench.o'
+    print('library: str.S')
+    shell(['cc', '-c', HERE / 'bench.S', '-o', obj])
+    flags.append('-DSTR_BENCH')
     count = write_names(BUILD / 'names.inc', obj)
     print('names: %d functions of the library' % count)
     workload = BUILD / 'workload.bin'
@@ -480,11 +458,7 @@ def main():
     b = sub.add_parser('build')
     b.add_argument('--out', default='', help='where the bench and its workload go (default .build/lab)')
     b.add_argument('--sysroot', default='', help='unpacked Arch glibc + linux-api-headers sysroot')
-    b.add_argument('-I', dest='includes', action='append', default=[], help='extra module search directory or .sk file for strcc.py')
-    b.add_argument('--reference', action='store_true', help='build the .sk candidates with strcc instead of str.S')
     b.add_argument('--workload', action='store_true', help='generate the workload again')
-    b.add_argument('--variants', default='', help='JSON file with extra compiler-profile variants for --tune')
-    b.add_argument('--profiles', help='use a separate profiles.json for this build')
     r = sub.add_parser('run')
     r.add_argument('--tag', required=True)
     r.add_argument('--cpu', type=int, default=LOCAL_CPU)

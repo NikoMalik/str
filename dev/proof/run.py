@@ -16,10 +16,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 FILES = [
-    'dev/x86.py', 'dev/elf.py', 'dev/proof/smt.py', 'dev/proof/machine.py', 'dev/proof/prove.py', 'dev/proof/worker.py',
-    # table_contract reads the actual str_table offsets from the DSL.
-    'common.sk', 'dev/opt/__init__.py', 'dev/opt/lang.py', 'dev/opt/ast.py', 'dev/opt/builtins.py',
-    'dev/opt/ctype.py', 'dev/opt/source.py',
+    'dev/x86.py', 'dev/elf.py', 'dev/layout.py', 'dev/proof/smt.py', 'dev/proof/machine.py', 'dev/proof/prove.py', 'dev/proof/worker.py',
 ]
 
 

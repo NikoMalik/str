@@ -307,6 +307,27 @@ str_dispatch:
     mov ecx, 12
     rep movsq
 #endif
+    lea rdi, [rsp + 76]
+    call dispatch_facts
+    add rsp, 96
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+.type dispatch_facts, @function
+dispatch_facts:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    sub rsp, 96
+    mov rax, qword ptr [rdi]
+    mov qword ptr [rsp + 76], rax
+    mov rax, qword ptr [rdi + 8]
+    mov qword ptr [rsp + 84], rax
+    mov eax, dword ptr [rdi + 16]
+    mov dword ptr [rsp + 92], eax
     mov ecx, dword ptr [rsp + 76]
     test ecx, 4
     je .Lstr_dispatch_39

@@ -577,6 +577,12 @@ str_dispatch:
     or r10d, 1024
     test r11d, r11d
     cmovne eax, r10d
+    mov r10d, eax
+    or r10d, 2048
+    cmp r9d, 0x1a
+    cmovb r10d, eax
+    test eax, 32
+    cmovne eax, r10d
     test ebp, ebp
     setne bl
     je .Lstr_dispatch_37

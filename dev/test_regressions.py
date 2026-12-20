@@ -526,8 +526,12 @@ class LabTest(unittest.TestCase):
             self.assertEqual(cuts[0], 1 << (log2 - 1))
             self.assertEqual(fns[:2], ['fill_loop_evex512', 'fill_nt_evex512'])
 
-        amd = (bits - {'L3_INCL'}) | {'AMD'}
+        amd = (bits - {'L3_INCL'}) | {'AMD', 'FAST_REP'}
         forward = trees['copy_of']
+        zen4 = amd - {'FAST_REP'}
+        zen4_host = {'bits': zen4, 'l2_log2': 20, 'l3_share_log2': 21}
+        self.assertNotIn('rep', trees['copy_no'].predict(zen4_host, 16))
+        self.assertNotIn('rep', trees['copy_of'].predict(zen4_host, 16))
         self.assertFalse(rules.depends_on_k(trees['copy_ob']))
         self.assertIsNone(rules.const_for_bits(forward, amd))
         for l2 in (19, 20):

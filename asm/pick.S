@@ -9,12 +9,14 @@
 .set STR_FSRS, 256
 .set STR_FZRM, 512
 .set STR_L3_INCL, 1024
+.set STR_FAST_REP, 2048
 .set WIDE_INCLUSIVE, STR_ZMM|STR_ERMS|STR_FSRM|STR_L3_INCL
 
 /* Local to pick_walk. The AMD machines in the fleet have the same ISA
    flags as the 9800X3D, but a smaller L3 share relative to L2. */
 .set LARGE_L3_SHARE, 1 << 31
-.set AMD_WIDE_L3, STR_AMD|STR_ZMM|STR_ERMS|STR_FSRM|LARGE_L3_SHARE
+.set AMD_WIDE_L3, STR_AMD|STR_FAST_REP|STR_ZMM|STR_ERMS|STR_FSRM|LARGE_L3_SHARE
+.set AMD_FAST_ZMM, STR_AMD|STR_FAST_REP|STR_ZMM|STR_ERMS
 
 .set F_NONE, -1
 .set F_L1, 4
@@ -101,8 +103,8 @@ pick_\fam:
 pick_rules_copy_no:
     RULE AMD_WIDE_L3, F_L3_SHARE, 1, F_NONE, 0, .Lpick_copy_no_0
     RULE AMD_WIDE_L3, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_5
-    RULE STR_ERMS|STR_AMD|STR_ZMM, F_L2, -6, F_NONE, 0, .Lpick_copy_no_3
-    RULE STR_ERMS|STR_AMD|STR_ZMM, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_5
+    RULE AMD_FAST_ZMM, F_L2, -6, F_NONE, 0, .Lpick_copy_no_3
+    RULE AMD_FAST_ZMM, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_5
     RULE STR_ERMS|STR_AMD, F_L3_SHARE, 1, F_NONE, 0, .Lpick_copy_no_0
     RULE STR_ERMS|STR_AMD, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_1
     RULE WIDE_INCLUSIVE, F_L3_SHARE, 1, F_NONE, 0, .Lpick_copy_no_2
@@ -163,8 +165,8 @@ pick_rules_copy_of:
     RULE AMD_WIDE_L3, F_L3_SHARE, -1, F_NONE, 0, .Lpick_copy_of_4
     RULE AMD_WIDE_L3, F_L2, -7, F_NONE, 0, .Lpick_copy_of_0
     RULE AMD_WIDE_L3, F_NONE, 0, F_NONE, 0, .Lpick_copy_of_4
-    RULE STR_ERMS|STR_AMD|STR_ZMM, F_L2, -5, F_NONE, 0, .Lpick_copy_of_2
-    RULE STR_ERMS|STR_AMD|STR_ZMM, F_NONE, 0, F_NONE, 0, .Lpick_copy_of_4
+    RULE AMD_FAST_ZMM, F_L2, -5, F_NONE, 0, .Lpick_copy_of_2
+    RULE AMD_FAST_ZMM, F_NONE, 0, F_NONE, 0, .Lpick_copy_of_4
     RULE STR_ERMS|STR_AMD, F_L3_SHARE, 2, F_NONE, 0, .Lpick_copy_of_0
     RULE STR_ERMS|STR_AMD, F_NONE, 0, F_NONE, 0, .Lpick_copy_of_1
     RULE WIDE_INCLUSIVE, F_L3_SHARE, 2, F_NONE, 0, .Lpick_copy_of_2
@@ -208,6 +210,8 @@ pick_rules_copy_of:
     .quad copy_of_loop_sse2, copy_of_loop_sse2
 .balign 8
 pick_rules_copy_ob:
+    RULE STR_AMD|STR_FAST_REP|STR_ZMM, F_NONE, 0, F_NONE, 0, .Lpick_copy_ob_wide
+    RULE STR_AMD, F_NONE, 0, F_NONE, 0, .Lpick_copy_ob_0
     RULE STR_ZMM, F_NONE, 0, F_NONE, 0, .Lpick_copy_ob_wide
     RULE 0, F_NONE, 0, F_NONE, 0, .Lpick_copy_ob_0
 .Lpick_copy_ob_wide:

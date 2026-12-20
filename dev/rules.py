@@ -1358,7 +1358,7 @@ def fit_model(src, hosts, wls, train_machines):
             class_trees[fam] = compose_mode_and_isa(mtree, isa_trees)
 
     wide = ('all', ('bit', 'ZMM'), ('bit', 'ERMS'), ('bit', 'FSRM'), ('bit', 'L3_INCL'))
-    amd_wide_l3 = ('all', ('bit', 'AMD'), ('bit', 'ZMM'), ('bit', 'ERMS'), ('bit', 'FSRM'),
+    amd_wide_l3 = ('all', ('bit', 'AMD'), ('bit', 'FAST_REP'), ('bit', 'ZMM'), ('bit', 'ERMS'), ('bit', 'FSRM'),
                    ('cache_diff_ge', 'l3_share_log2', 'l2_log2', 3))
     fsrm = ('all', ('bit', 'ERMS'), ('bit', 'FSRM'))
     fsrm_bits = frozenset({'ERMS', 'FSRM'})
@@ -1373,7 +1373,7 @@ def fit_model(src, hosts, wls, train_machines):
                 pred=('cache_ge', 'l2_log2', -6), yes=no_mode['rep'], no=no_loop)))
         other_copy = Node(pred=('cache_ge', 'l3_share_log2', 2), yes=no_mode['nt2'], no=Node(
             pred=('cache_ge', 'l2_log2', -7), yes=no_mode['rep'], no=no_loop))
-        amd_zmm = ('all', ('bit', 'ERMS'), ('bit', 'AMD'), ('bit', 'ZMM'))
+        amd_zmm = ('all', ('bit', 'ERMS'), ('bit', 'AMD'), ('bit', 'FAST_REP'), ('bit', 'ZMM'))
         amd_copy = Node(pred=('cache_ge', 'l2_log2', -6), yes=no_mode['rep'], no=no_loop)
         class_trees['copy_no'] = Node(pred=amd_zmm, yes=amd_copy, no=Node(pred=('bit', 'AMD'), yes=class_trees['copy_no'], no=Node(
             pred=fsrm, no=class_trees['copy_no'], yes=Node(pred=wide, yes=wide_copy, no=other_copy))))
@@ -1410,7 +1410,9 @@ def fit_model(src, hosts, wls, train_machines):
         class_trees['chr'] = Node(pred=wide, yes=scan, no=class_trees['chr'])
     if 'copy_ob_loop_evex512' in src.base_needs:
         backward = Node(choice='copy_ob_loop_evex512', known_bits={'ZMM'})
-        class_trees['copy_ob'] = Node(pred=('bit', 'ZMM'), yes=backward, no=class_trees['copy_ob'])
+        class_trees['copy_ob'] = Node(pred=('bit', 'AMD'), yes=Node(
+            pred=('all', ('bit', 'FAST_REP'), ('bit', 'ZMM')), yes=backward, no=class_trees['copy_ob']), no=Node(
+            pred=('bit', 'ZMM'), yes=backward, no=class_trees['copy_ob']))
     if 'fill_nt_evex512' in src.base_needs:
         stream = Node(choice='fill_nt_evex512', known_bits={'ZMM'})
         large = (*wide, ('cache_ge', 'l3_log2', -1))
@@ -1477,8 +1479,10 @@ def valid_cpu_bitsets():
                         for fsrs in fsrs_opts:
                             fzrm_opts = (False, True) if fsrm else (False,)
                             for fzrm in fzrm_opts:
-                                for l3_incl in (False, True):
+                                for l3_incl, fast_rep in ((False, False), (True, False), (False, True), (True, True)) if amd else ((False, False), (True, False)):
                                     b = set(tier)
+                                    if fast_rep:
+                                        b.add('FAST_REP')
                                     if amd:
                                         b.add('AMD')
                                     if jcc:
@@ -1595,7 +1599,7 @@ def extract_bundles(src, model):
         valid_cpu_bitsets(),
         key=lambda b: (
             'AVX512' in b, 'ZMM' in b, 'AVX2' in b, 'SSE42' in b,
-            'JCC' in b, 'AMD' in b, 'ERMS' in b, 'FSRM' in b, 'FSRS' in b, 'FZRM' in b, 'L3_INCL' in b,
+            'JCC' in b, 'AMD' in b, 'ERMS' in b, 'FSRM' in b, 'FSRS' in b, 'FZRM' in b, 'L3_INCL' in b, 'FAST_REP' in b,
         ),
     )
     class_trees = model.get('class', {})
@@ -1617,7 +1621,7 @@ def extract_bundles(src, model):
         if key not in by_key:
             bname = bundle_name_of(bits)
             if any(b['name'] == bname for b in bundles):
-                suffix = [x.lower() for x in ('AMD', 'ERMS', 'FSRM', 'FSRS', 'FZRM', 'L3_INCL') if x in bits]
+                suffix = [x.lower() for x in ('AMD', 'ERMS', 'FSRM', 'FSRS', 'FZRM', 'L3_INCL', 'FAST_REP') if x in bits]
                 bname += '_' + ('_'.join(suffix) or str(len(bundles)))
             needs = set()
             for fn in fns:
@@ -1637,7 +1641,7 @@ def extract_bundles(src, model):
             })
         bit_to_bundle[bits] = by_key[key]
 
-    split_order = ('AVX512', 'ZMM', 'AVX2', 'SSE42', 'AMD', 'JCC', 'ERMS', 'FSRM', 'FSRS', 'FZRM', 'L3_INCL')
+    split_order = ('AVX512', 'ZMM', 'AVX2', 'SSE42', 'AMD', 'JCC', 'ERMS', 'FSRM', 'FSRS', 'FZRM', 'L3_INCL', 'FAST_REP')
 
     def build_picker(bsets, used=frozenset()):
         targets = {bit_to_bundle[b] for b in bsets}

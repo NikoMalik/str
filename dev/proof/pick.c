@@ -141,7 +141,7 @@ int main(int argc, char **argv) {
 
     struct str_facts f;
 
-    for (unsigned flags = 0; flags < 2048; flags += 16) {
+    for (unsigned flags = 0; flags < 4096; flags += 16) {
         for (unsigned isa = 0; isa <= 15; isa = 2 * isa + 1) {
             f.bits = flags | isa;
 

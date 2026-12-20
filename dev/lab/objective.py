@@ -404,6 +404,8 @@ def machine_wls(runs, bit_map, res=RES_BAND, z=2.0):
         if fam == 0xf:
             fam += (eax1 >> 20) & 0xff
         mod = ((eax1 >> 4) & 0xf) | ((eax1 >> 12) & 0xf0)
+        if 'AMD' in bits and fam >= 0x1a:
+            bits.add('FAST_REP')
         hosts[m] = {
             'bits': frozenset(bits),
             'vendor': meta['vendor'],

@@ -113,15 +113,19 @@ and a 12 MiB L3, the following thresholds apply
 
 Other CPUs use rules from the GitHub runner measurements
 
-- AMD CPUs with ZMM, such as Zen 5, copy without overlap with `rep movsb`
-  from L2 / 64 and forward overlapping moves from L2 / 32. Smaller copies
-  use the ZMM loop
-- AMD CPUs with ZMM, FSRM and an L3 share of at least 8 times the L2,
+- Dispatch sets `STR_FAST_REP` on AMD CPUs of family 0x1A and later,
+  which is Zen 5. Zen 4 reports the same features and cache sizes, but
+  its `rep movsb` is slow, so the rules below check this flag
+- Zen 5 CPUs with ZMM copy without overlap with `rep movsb` from L2 / 64
+  and forward overlapping moves from L2 / 32. Smaller copies use the ZMM
+  loop. Zen 4 keeps the 32-byte loops
+- Zen 5 CPUs with ZMM, FSRM and an L3 share of at least 8 times the L2,
   such as the Ryzen 7 9800X3D, copy without overlap with the ZMM loop
   and use streaming stores above twice the L3 share. Forward overlapping
   moves use `rep movsb` from L2 / 128 to half the L3 share and above
   4 times the L3 share, and the ZMM loop elsewhere
-- CPUs with ZMM use the ZMM loop for all backward overlapping moves
+- Intel CPUs with ZMM and Zen 5 use the ZMM loop for all backward
+  overlapping moves
 - Intel CPUs that report FZRM without FSRM fill with `rep stosb` from
   4 KiB to L2 / 8, then with the vector loop. From a quarter of the L3
   share they use `rep stosb` again and from 4 times the L3 share

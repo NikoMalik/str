@@ -312,6 +312,9 @@ def shipped_for_host(host, lines, path=''):
         bits.add('FZRM')
     if int(meta['l3_incl']):
         bits.add('L3_INCL')
+    eax1 = int(meta['eax1'], 0)
+    if 'AMD' in bits and ((eax1 >> 8) & 0xf) + ((eax1 >> 20) & 0xff if (eax1 >> 8) & 0xf == 0xf else 0) >= 0x1a:
+        bits.add('FAST_REP')
     l3_share_kb = objective.l3_share_kb_of(int(meta['l2_kb']), int(meta['l3_kb']), int(meta['l3_sharing']), int(meta['ecx1'], 0))
     h = {
         'bits': frozenset(bits),

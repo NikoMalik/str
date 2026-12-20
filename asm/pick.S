@@ -15,6 +15,7 @@
 /* Local to pick_walk. The AMD machines in the fleet have the same ISA
    flags as the 9800X3D, but a smaller L3 share relative to L2. */
 .set LARGE_L3_SHARE, 1 << 31
+.set WIDE_L3, STR_ZMM|STR_ERMS|LARGE_L3_SHARE
 .set AMD_WIDE_L3, STR_AMD|STR_FAST_REP|STR_ZMM|STR_ERMS|STR_FSRM|LARGE_L3_SHARE
 .set AMD_FAST_ZMM, STR_AMD|STR_FAST_REP|STR_ZMM|STR_ERMS
 
@@ -105,6 +106,8 @@ pick_rules_copy_no:
     RULE AMD_WIDE_L3, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_5
     RULE AMD_FAST_ZMM, F_L2, -6, F_NONE, 0, .Lpick_copy_no_3
     RULE AMD_FAST_ZMM, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_5
+    RULE STR_ERMS|STR_AMD|STR_FSRM, F_L3_SHARE, 2, F_NONE, 0, .Lpick_copy_no_0
+    RULE STR_ERMS|STR_AMD|STR_FSRM, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_1
     RULE STR_ERMS|STR_AMD, F_L3_SHARE, 1, F_NONE, 0, .Lpick_copy_no_0
     RULE STR_ERMS|STR_AMD, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_1
     RULE WIDE_INCLUSIVE, F_L3_SHARE, 1, F_NONE, 0, .Lpick_copy_no_2
@@ -112,6 +115,10 @@ pick_rules_copy_no:
     RULE STR_ERMS|STR_FSRM, F_L3_SHARE, 2, F_NONE, 0, .Lpick_copy_no_2
     RULE WIDE_INCLUSIVE, F_L2, -6, F_NONE, 0, .Lpick_copy_no_3
     RULE WIDE_INCLUSIVE, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_5
+    RULE WIDE_L3|STR_FSRM, F_L2, -8, F_NONE, 0, .Lpick_copy_no_3
+    RULE WIDE_L3, F_L3_SHARE, 0, F_NONE, 0, .Lpick_copy_no_2
+    RULE WIDE_L3, F_L2, -8, F_NONE, 0, .Lpick_copy_no_3
+    RULE WIDE_L3, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_5
     RULE STR_ERMS|STR_FSRM, F_L2, -7, F_NONE, 0, .Lpick_copy_no_3
     RULE STR_ERMS|STR_FSRM, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_5
     RULE STR_ERMS, F_L3_SHARE, 0, F_NONE, 0, .Lpick_copy_no_2
@@ -172,6 +179,9 @@ pick_rules_copy_of:
     RULE WIDE_INCLUSIVE, F_L3_SHARE, 2, F_NONE, 0, .Lpick_copy_of_2
     RULE WIDE_INCLUSIVE, F_L2, -3, F_NONE, 0, .Lpick_copy_of_4
     RULE WIDE_INCLUSIVE, F_L2, -7, F_NONE, 0, .Lpick_copy_of_2
+    RULE WIDE_INCLUSIVE, F_NONE, 0, F_NONE, 0, .Lpick_copy_of_4
+    RULE WIDE_L3, F_L2, -9, F_NONE, 0, .Lpick_copy_of_2
+    RULE WIDE_L3, F_NONE, 0, F_NONE, 0, .Lpick_copy_of_4
     RULE STR_ERMS|STR_FSRM, F_L3_SHARE, 3, F_NONE, 0, .Lpick_copy_of_2
     RULE STR_ERMS|STR_FSRM, F_L2, -4, F_NONE, 0, .Lpick_copy_of_4
     RULE STR_ERMS|STR_FSRM, F_L2, -7, F_NONE, 0, .Lpick_copy_of_2

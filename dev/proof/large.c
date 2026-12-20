@@ -195,13 +195,25 @@ static void check_copy_edges(u8 *src_end, u8 *dst_end) {
         }
     }
 
-    assert(block > 1025 + 65);
+    assert(block > 1025 + 2 * 64);
 
     for (size_t n = 0; n <= 1025; n++) {
         u8 *s = src_end - n;
         u8 *d = dst_end - n;
 
         check_copy(d, s, n);
+
+        if (n > 512) {
+            for (size_t gap = 1; gap < 64; gap++) {
+                check_copy(d - gap, s - (64 - gap), n);
+                check_copy(d - 2 * gap, s, n);
+                assert(str_memmove(d - gap, d - 2 * gap, n) == d - gap);
+
+                for (size_t i = 0; i < n; i++) {
+                    assert((d - gap)[i] == s[i]);
+                }
+            }
+        }
 
         for (size_t delta = 0; delta <= 65; delta++) {
             u8 *p = d - delta;

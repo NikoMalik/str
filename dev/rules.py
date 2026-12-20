@@ -1358,6 +1358,7 @@ def fit_model(src, hosts, wls, train_machines):
             class_trees[fam] = compose_mode_and_isa(mtree, isa_trees)
 
     wide = ('all', ('bit', 'ZMM'), ('bit', 'ERMS'), ('bit', 'FSRM'), ('bit', 'L3_INCL'))
+    wide_l3 = ('all', ('bit', 'ZMM'), ('bit', 'ERMS'), ('cache_diff_ge', 'l3_share_log2', 'l2_log2', 3))
     amd_wide_l3 = ('all', ('bit', 'AMD'), ('bit', 'FAST_REP'), ('bit', 'ZMM'), ('bit', 'ERMS'), ('bit', 'FSRM'),
                    ('cache_diff_ge', 'l3_share_log2', 'l2_log2', 3))
     fsrm = ('all', ('bit', 'ERMS'), ('bit', 'FSRM'))
@@ -1373,10 +1374,18 @@ def fit_model(src, hosts, wls, train_machines):
                 pred=('cache_ge', 'l2_log2', -6), yes=no_mode['rep'], no=no_loop)))
         other_copy = Node(pred=('cache_ge', 'l3_share_log2', 2), yes=no_mode['nt2'], no=Node(
             pred=('cache_ge', 'l2_log2', -7), yes=no_mode['rep'], no=no_loop))
+        large_loop = Node(pred=('cache_ge', 'l2_log2', -8), yes=no_mode['rep'], no=no_loop)
+        large_copy = Node(pred=('bit', 'FSRM'), yes=Node(
+            pred=('cache_ge', 'l3_share_log2', 2), yes=no_mode['nt2'], no=large_loop), no=Node(
+                pred=('cache_ge', 'l3_share_log2', 0), yes=no_mode['nt2'], no=large_loop))
+        other_copy = Node(pred=wide_l3, yes=large_copy, no=Node(pred=fsrm, yes=other_copy, no=class_trees['copy_no']))
         amd_zmm = ('all', ('bit', 'ERMS'), ('bit', 'AMD'), ('bit', 'FAST_REP'), ('bit', 'ZMM'))
         amd_copy = Node(pred=('cache_ge', 'l2_log2', -6), yes=no_mode['rep'], no=no_loop)
-        class_trees['copy_no'] = Node(pred=amd_zmm, yes=amd_copy, no=Node(pred=('bit', 'AMD'), yes=class_trees['copy_no'], no=Node(
-            pred=fsrm, no=class_trees['copy_no'], yes=Node(pred=wide, yes=wide_copy, no=other_copy))))
+        amd_cached = Node(pred=('cache_ge', 'l3_share_log2', 2), yes=Node(choice='nt'), no=Node(choice='loop'))
+        amd_other = Node(pred=fsrm, no=class_trees['copy_no'], yes=compose_mode_and_isa(
+            amd_cached, isa_by_fam['copy_no'], known_bits=fsrm_bits | {'AMD'}))
+        class_trees['copy_no'] = Node(pred=amd_zmm, yes=amd_copy, no=Node(pred=('bit', 'AMD'), yes=amd_other, no=Node(
+            pred=wide, yes=wide_copy, no=other_copy)))
         loop = compose_mode_and_isa(Node(choice='loop'), isa_by_fam['copy_of'], known_bits=fsrm_bits)
         if 'copy_of_loop_evex512' in src.base_needs:
             loop = Node(pred=('bit', 'ZMM'), yes=Node(choice='copy_of_loop_evex512', known_bits={'ZMM'}), no=loop)
@@ -1387,10 +1396,12 @@ def fit_model(src, hosts, wls, train_machines):
                 pred=('cache_ge', 'l2_log2', middle), yes=loop, no=Node(
                     pred=('cache_ge', 'l2_log2', -7), yes=rep, no=loop)))
 
-        forward = Node(pred=wide, yes=forward_ranges(-3, 2), no=forward_ranges(-4, 3))
+        large_forward = Node(pred=('cache_ge', 'l2_log2', -9), yes=rep, no=loop)
+        forward = Node(pred=wide, yes=forward_ranges(-3, 2), no=Node(pred=wide_l3, yes=large_forward, no=Node(
+            pred=fsrm, yes=forward_ranges(-4, 3), no=class_trees['copy_of'])))
         amd_forward = Node(pred=('cache_ge', 'l2_log2', -5), yes=rep, no=loop)
-        class_trees['copy_of'] = Node(pred=amd_zmm, yes=amd_forward, no=Node(pred=('bit', 'AMD'), yes=class_trees['copy_of'], no=Node(
-            pred=fsrm, no=class_trees['copy_of'], yes=forward)))
+        class_trees['copy_of'] = Node(pred=amd_zmm, yes=amd_forward, no=Node(
+            pred=('bit', 'AMD'), yes=class_trees['copy_of'], no=forward))
 
         if {'copy_of_loop_evex512', 'copy_of_rep_evex512', 'copy_no_nt_evex'} <= src.base_needs.keys():
             # The reference shares the forward ZMM loop between both families.

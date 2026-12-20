@@ -510,12 +510,22 @@ class LabTest(unittest.TestCase):
                             (log2 - 3, 'loop'), (21, 'loop'), (22, 'rep')):
                 self.assertEqual(forward.predict(host, k), f'copy_of_{mode}_evex512')
             host['bits'] = bits - {'L3_INCL'}
+            host['l3_share_log2'] = log2 + 1
             self.assertEqual(trees['copy_no'].predict(host, log2 - 7), 'copy_no_rep_avx2')
-            self.assertEqual(copy.predict(host, 21), 'copy_no_rep_avx2')
-            self.assertEqual(copy.predict(host, 22), 'copy_no_nt2_evex512')
+            self.assertEqual(copy.predict(host, log2 + 2), 'copy_no_rep_avx2')
+            self.assertEqual(copy.predict(host, log2 + 3), 'copy_no_nt2_evex512')
             self.assertEqual(forward.predict(host, log2 - 4), 'copy_of_loop_evex512')
-            self.assertEqual(forward.predict(host, 22), 'copy_of_loop_evex512')
-            self.assertEqual(forward.predict(host, 23), 'copy_of_rep_evex512')
+            self.assertEqual(forward.predict(host, log2 + 3), 'copy_of_loop_evex512')
+            self.assertEqual(forward.predict(host, log2 + 4), 'copy_of_rep_evex512')
+
+        for flags, nt in (({'FSRM'}, 27), ({'FSRS', 'FZRM'}, 25), ({'FSRM', 'FSRS', 'FZRM'}, 27)):
+            host = {'bits': (bits - {'L3_INCL', 'FSRM'}) | flags, 'l2_log2': 21, 'l3_share_log2': 25}
+            self.assertEqual(copy.predict(host, 12), 'copy_of_loop_evex512')
+            self.assertEqual(copy.predict(host, 13), 'copy_no_rep_avx2')
+            self.assertEqual(copy.predict(host, nt - 1), 'copy_no_rep_avx2')
+            self.assertEqual(copy.predict(host, nt), 'copy_no_nt2_evex512')
+            self.assertEqual(forward.predict(host, 11), 'copy_of_loop_evex512')
+            self.assertEqual(forward.predict(host, 12), 'copy_of_rep_evex512')
 
         for log2 in (21, 24, 28):
             host = {'bits': bits, 'l3_log2': log2}
@@ -532,6 +542,10 @@ class LabTest(unittest.TestCase):
         zen4_host = {'bits': zen4, 'l2_log2': 20, 'l3_share_log2': 21}
         self.assertNotIn('rep', trees['copy_no'].predict(zen4_host, 16))
         self.assertNotIn('rep', trees['copy_of'].predict(zen4_host, 16))
+        for flags in (zen4, zen4 - {'AVX512', 'ZMM'}):
+            host = {'bits': flags, 'l2_log2': 20, 'l3_share_log2': 22}
+            self.assertEqual(rules.kernel_mode('copy_no', copy.predict(host, 23)), 'loop')
+            self.assertEqual(rules.kernel_mode('copy_no', copy.predict(host, 24)), 'nt')
         self.assertFalse(rules.depends_on_k(trees['copy_ob']))
         self.assertIsNone(rules.const_for_bits(forward, amd))
         for l2 in (19, 20):

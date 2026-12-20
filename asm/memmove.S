@@ -1337,6 +1337,12 @@ evex512.memmove_evex512:
 .Levex512.memmove_evex512_9:
     cmp rdx, 1024
     ja .Lmemmove_evex512_large
+    lea ecx, [rdx + 2]
+    test cl, 60
+    jne 1f
+    test dil, 63
+    jne .Lmemmove_evex512_large
+1:
     mov rax, rdi
 .Lcopy_evex512_513_1024:
     .irp reg, 16, 17, 18, 19, 20, 21, 22, 23

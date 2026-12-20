@@ -50,6 +50,12 @@ give the winning kernel of each size class on that CPU and the `A` lines
 compare the library with glibc. To load a run with `objective.load_fleet`,
 replace the dots in the slot part of each file name with dashes
 
+A fleet run changes nothing by itself. Its files reach the model only when
+they are copied into `dev/lab/fleet/`, and the rules for the GitHub runner
+CPUs are written by hand on top of the learned trees in `fit_model`. After
+either change run `python3 dev/rules.py --asm asm/pick_rules.S` and compare
+the new table with `lab.py compare`
+
 Remote hosts live in `.lab/hosts.json`, which is not tracked. Each key is a
 host name for `--hosts`, `ssh` is the ssh destination, `cpu` is the measured
 core and `slug` names its fleet file. An entry named `local` replaces the
@@ -88,8 +94,8 @@ function names by their offsets from `str_memcpy` in the same object
 A slot is a pointer of `str_table`: a primitive's entry (`memcpy`, `strcspn`),
 a kernel behind one (`strcmp_tail`, `strcpy_long`, `strspn_1`), an element of
 one of the six arrays of size classes (`copy_no[12]`, the copies of 4097 to
-8192 bytes; `chr[9]`, a search's rest of 513 to 1024 bytes), or a threshold
-(`scan_tables`, `fill_probe`, `copy_probe`), whose candidates are its values.
+8192 bytes; `chr[9]`, a search's rest of 513 to 1024 bytes), or the
+`scan_tables` threshold, whose candidates are its values.
 
 A slot's candidates are the available implementations for that slot
 that this CPU can execute, widest instruction set first, `rep` before SSE2, and a `_jcc`
@@ -332,17 +338,7 @@ generator does not know, and a block nothing needs costs its records in the
 file and nothing in a measurement.
 
 A threshold is measured where it acts, for the same reason. `scan_tables` is
-read by every `strspn` and `strcspn`, so the mixed trace decides it. The other
-two belong to one kernel each: `fill_probe_avx2` and `copy_no_probe_avx2` race
-`rep stosb` and `rep movsb` against their own loop over a run of `part` bytes
-at a time, and they do not race at all until a call is twice that — 4 KiB at
-the smallest value of the threshold, 32 KiB at the largest. The trace, cut at
-512 bytes, cannot tell those values apart, and the run before this one ran that
-tournament anyway. They are measured on the grid instead, in the class of 64 to
-128 KiB, with that kernel in the slot and the values as the candidates. On this
-machine neither probe kernel is in the table that ships, so what the threshold
-is worth is what it is worth to a kernel the table does not use; the bench says
-the number and the class it got it in, and nothing more.
+read by every `strspn` and `strcspn`, so the mixed trace decides it.
 
 ## What it can resolve
 

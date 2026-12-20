@@ -1,6 +1,6 @@
 # str
 
-[![CI](https://github.com/pg83/str/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pg83/str/actions/workflows/ci.yml)
+[![CI](https://github.com/NikoMalik/str/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/NikoMalik/str/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 x86-64 ELF string and memory functions with the System V C ABI, written in
@@ -71,7 +71,9 @@ either one, so `bcopy` also handles overlapping ranges
 For 513 to 1024 bytes, EVEX512 `memcpy`, `mempcpy` and `memmove` share a
 block that loads the first and last 512 bytes into 16 ZMM registers before
 writing either half. Each entry sets its own return pointer. The load
-order lets `memmove` handle overlap in both directions
+order lets `memmove` handle overlap in both directions. When the
+destination is not 64-byte aligned and the length modulo 64 is 62, 63,
+0 or 1, `memcpy` and `memmove` take the selected loop instead
 
 For lengths up to 64 bytes, EVEX512 `memset` checks for 0 and 32 together.
 It returns immediately for 0, uses one unmasked YMM store for 32 and
@@ -81,8 +83,10 @@ For 65 to 512 bytes, EVEX512 `memset` fills the tail before the head.
 For 513 to 1024 bytes it uses 17 ZMM stores, and for 1025 to 2048
 it uses 33. The head starts at the destination and continues at the
 next cache line. The tail starts at the last 512 or 1024 bytes,
-rounded down to a cache line and clamped to the destination.
-One final store covers the last 64 bytes. Larger fills use the selected loop
+rounded down to a cache line. When that is the cache line the
+destination starts in, the head already covers the tail and it is
+skipped. One final store covers the last 64 bytes. Larger fills use the
+selected loop
 
 On CPUs with ZMM, ERMS, FSRM and an inclusive L3 cache, backward
 overlapping moves above 512 bytes use 64-byte vectors. With a 512 KiB L2
@@ -125,6 +129,16 @@ Other CPUs use rules from the GitHub runner measurements
   and use streaming stores above twice the L3 share. Forward overlapping
   moves use `rep movsb` from L2 / 128 to half the L3 share and above
   4 times the L3 share, and the ZMM loop elsewhere
+- AMD CPUs without `STR_FAST_REP` copy without overlap with the 32-byte
+  loop and use streaming stores above 4 times the L3 share with FSRM and
+  above twice the L3 share without. With ERMS, forward overlapping moves
+  use `rep movsb` above 4 times the L3 share
+- Intel CPUs with ZMM, ERMS, a non-inclusive L3 and an L3 share of at
+  least 8 times the L2, such as the Xeon Platinum 8573C and 6975P, copy
+  without overlap with `rep movsb` from L2 / 256 and forward overlapping
+  moves from L2 / 512. Smaller copies use the ZMM loop. Non-overlapping
+  copies use streaming stores above 4 times the L3 share with FSRM and
+  above the L3 share without
 - Intel CPUs with ZMM and Zen 5 use the ZMM loop for all backward
   overlapping moves
 - Intel CPUs that report FZRM without FSRM fill with `rep stosb` from

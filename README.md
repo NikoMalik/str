@@ -58,7 +58,8 @@ The shared copy and fill loops live in `copy.S` and `fill.S`. The two-way
 search for both `memmem` and `strstr` lives in `strstr.S`. The other wrappers
 live in `derived.S`
 
-`dispatch.S` selects the CPU bundle, `pick.S` selects size-dependent loops,
+`dispatch.S` selects the CPU bundle, `pick.S` selects size-dependent loops
+with the rule tables that `dev/rules.py` generates into `pick_rules.S`,
 and `tables.S` contains the dispatch table, bundles and constants.
 Numbered assembler subsections keep the measured function order across
 source files. Padding preserves entry alignment and the JCC workaround

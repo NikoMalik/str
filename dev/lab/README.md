@@ -1,8 +1,11 @@
 # The bench
 
 `dev/rules.py` learns the dispatch decisions from saved measurements in
-`dev/lab/fleet/`. The tables in `asm/pick.S` follow its model, and
-`./build` writes a C copy of it to `.build/proof/model.c` for the checks. The
+`dev/lab/fleet/`. `python3 dev/rules.py --asm asm/pick_rules.S` writes its
+model as the rule tables of `asm/pick.S`, and a unit test fails when the file
+in git differs from that output. Change a rule in `rules.py`, never in the
+generated file. `./build` also writes a C copy of the model to
+`.build/proof/model.c` for the checks. The
 bench measures individual functions and size classes and compares the
 resulting table with glibc. A local run writes `.lab/TAG/out.txt`.
 `run.py` can also send the same binary and workload to the configured SSH

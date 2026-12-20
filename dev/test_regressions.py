@@ -16,6 +16,10 @@ import rules
 
 
 class BuildTest(unittest.TestCase):
+    def test_pick_rules_match_the_model(self):
+        self.assertEqual(rules.make_pick_asm(), (rules.ROOT / 'asm/pick_rules.S').read_text(),
+                         'run python3 dev/rules.py --asm asm/pick_rules.S')
+
     def test_share_only_equal_tables(self):
         src = SimpleNamespace(slots=['fn'], params=['threshold'], unit={'f': 'sse2', 'f_jcc': 'sse2'}, bits={})
         model = {'scalar': {'fn': rules.Node(choice='f')}, 'param': {'threshold': rules.Node(choice='32')}}

@@ -286,15 +286,17 @@ class Node:
             self.no.dump_why(indent + '  '),
         ])
 
+    def can_jcc(self):
+        return (
+            'AMD' not in self.known_bits
+            and 'ZMM' not in self.known_bits
+            and 'AVX2' not in self.forbidden_isa
+            and 'SSE42' not in self.forbidden_isa
+        )
+
     def emit_c(self, indent):
         if self.choice is not None:
-            can_jcc = (
-                'AMD' not in self.known_bits
-                and 'ZMM' not in self.known_bits
-                and 'AVX2' not in self.forbidden_isa
-                and 'SSE42' not in self.forbidden_isa
-            )
-            if can_jcc:
+            if self.can_jcc():
                 return '%sreturn f->bits & STR_JCC ? "%s_jcc" : "%s";' % (indent, self.choice, self.choice)
             return '%sreturn "%s";' % (indent, self.choice)
         return '\n'.join([
@@ -364,6 +366,86 @@ def make_pick_c(root=ROOT, fleet_dir=None, exclude=()):
             '',
         ]
     return '\n'.join(text)
+
+
+PICK_FAMILIES = ('copy_no', 'copy_of', 'copy_ob', 'fill', 'chr')
+PICK_ISA = ('SSE42', 'AVX2', 'AVX512', 'ZMM')
+PICK_TIERS = (
+    frozenset({'SSE42', 'AVX2', 'AVX512', 'ZMM'}),
+    frozenset({'SSE42', 'AVX2', 'AVX512'}),
+    frozenset({'SSE42', 'AVX2'}),
+    frozenset({'SSE42'}),
+    frozenset(),
+)
+PICK_FIELDS = {'l1_log2': 'F_L1', 'l2_log2': 'F_L2', 'l3_log2': 'F_L3', 'l3_share_log2': 'F_L3_SHARE', None: 'F_NONE'}
+
+
+def pick_terms(pred):
+    return pred[1:] if pred[0] == 'all' else (pred,)
+
+
+def isa_only(node):
+    return node.choice is not None or (
+        all(t[0] == 'bit' and t[1] in PICK_ISA for t in pick_terms(node.pred)) and isa_only(node.yes) and isa_only(node.no)
+    )
+
+
+def isa_kernels(node, tier, jcc):
+    while node.choice is None:
+        node = node.yes if all(t[1] in tier for t in pick_terms(node.pred)) else node.no
+    name = node.choice + '_jcc' if jcc and node.can_jcc() else node.choice
+    return 'jcc.' + name[:-4] if name.endswith('_jcc') else name
+
+
+def pick_rows(node, bits=frozenset(), conds=()):
+    if isa_only(node):
+        kernels = tuple((isa_kernels(node, t, False), isa_kernels(node, t, True)) for t in PICK_TIERS)
+        return [(bits, conds, kernels)]
+    yes_bits, yes_conds = set(bits), dict(conds)
+    for term in pick_terms(node.pred):
+        if term[0] == 'bit':
+            yes_bits.add('STR_' + term[1])
+        elif term == ('cache_diff_ge', 'l3_share_log2', 'l2_log2', 3):
+            yes_bits.add('LARGE_L3_SHARE')
+        elif term[0] in ('cache_ge', 'k_ge'):
+            field, d = (term[1], term[2]) if term[0] == 'cache_ge' else (None, term[1])
+            yes_conds[field] = max(d, yes_conds.get(field, d))
+        else:
+            raise ValueError('pick.S cannot express %r' % (term,))
+    yes_conds = tuple(sorted(yes_conds.items(), key=lambda c: (c[0] is None, c[0] or '')))
+    if len(yes_conds) > 2:
+        raise ValueError('pick.S rows hold two size conditions, got %r' % (yes_conds,))
+    return pick_rows(node.yes, frozenset(yes_bits), yes_conds) + pick_rows(node.no, bits, conds)
+
+
+def pick_reachable(rows):
+    out = []
+    for bits, conds, kernels in rows:
+        have = dict(conds)
+        if not any(b <= bits and all(f in have and have[f] >= d for f, d in c) for b, c, _ in out):
+            out.append((bits, conds, kernels))
+    return out
+
+
+def make_pick_asm(root=ROOT, fleet_dir=None):
+    _, _, _, model, _, _ = decide(root, fleet_dir)
+    order = {'STR_' + b: v for b, v in Sources(root).bits.items()}
+    order['LARGE_L3_SHARE'] = 1 << 31
+    text = ['.pushsection .data.rel.ro.str_pick, "aw", @progbits']
+    for fam in PICK_FAMILIES:
+        rows = pick_reachable(pick_rows(model['class'][fam]))
+        sets = list(dict.fromkeys(kernels for _, _, kernels in rows))
+        text += ['.balign 8', 'pick_rules_%s:' % fam]
+        for bits, conds, kernels in rows:
+            mask = '|'.join(sorted(bits, key=order.__getitem__)) or '0'
+            cells = [(PICK_FIELDS[f], d) for f, d in conds] + [('F_NONE', 0)] * (2 - len(conds))
+            assert all(-128 <= d < 128 for _, d in cells)
+            text.append('    RULE %s, %s, %d, %s, %d, .Lpick_%s_%d' % (mask, *cells[0], *cells[1], fam, sets.index(kernels)))
+        for i, kernels in enumerate(sets):
+            text.append('.Lpick_%s_%d:' % (fam, i))
+            text += ['    .quad %s, %s' % pair for pair in kernels]
+    text.append('.popsection')
+    return '\n'.join(text) + '\n'
 
 
 def simplify_tree(node):
@@ -2121,6 +2203,7 @@ def why(root=ROOT, fleet_dir=None):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('out', nargs='?', help='output path (default stdout)')
+    ap.add_argument('--asm', action='store_true', help='emit the pick.S rule tables instead of the C model')
     ap.add_argument('--why', action='store_true')
     ap.add_argument('--raw', action='store_true', help='ANSI 1-char-per-bucket map of raw fleet winners')
     ap.add_argument('--smooth', action='store_true', help='Stage-1 DP smoothed runs per host & family')
@@ -2143,7 +2226,7 @@ def main():
     if args.why:
         sys.stdout.write(why(ROOT, fdir))
         return
-    text = make_pick_c(ROOT, fdir, exclude=excl)
+    text = make_pick_asm(ROOT, fdir) if args.asm else make_pick_c(ROOT, fdir, exclude=excl)
     if args.out:
         Path(args.out).write_text(text)
     else:

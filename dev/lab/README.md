@@ -47,8 +47,12 @@ The `fleet-probes` artifact holds one `SLUG-gha.SLOT.txt.xz` per runner
 and its `.meta` file. The job summary lists the CPU, its facts, the
 selected bundle and the validation result of every runner. The `W` lines
 give the winning kernel of each size class on that CPU and the `A` lines
-compare the library with glibc. To load a run with `objective.load_fleet`,
-replace the dots in the slot part of each file name with dashes
+compare the library with glibc. `python3 dev/lab/import_fleet.py DIR OUT`
+turns the unpacked artifact into fleet files: one file per CPU and facts,
+the latest run of each, candidates the model does not know dropped and
+their pairs moved onto our best kernel. The loader reads bundle entries
+like `evex.memchr_evex512` as the kernel `memchr_evex512`. The same script
+reads upstream fleet runs
 
 A fleet run changes nothing by itself. Its files reach the model only when
 they are copied into `dev/lab/fleet/`, and the rules for the GitHub runner

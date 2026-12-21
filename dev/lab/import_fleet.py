@@ -29,7 +29,7 @@ def started(lines):
 
 def rebase(group, keep):
     last = {(kv['leader'], kv['cand']): kv for kv in group}
-    kept = [kv for kv in last.values() if keep(kv['leader']) and keep(kv['cand'])]
+    kept = [kv for kv in group if keep(kv['leader']) and keep(kv['cand'])]
     direct = {frozenset((kv['leader'], kv['cand'])) for kv in kept}
     via = collections.defaultdict(dict)
     for (leader, cand), kv in last.items():
@@ -87,6 +87,10 @@ def convert(lines, expected):
     return res
 
 
+def facts_of(lines):
+    return int(fields(next(l for l in lines if l.startswith('H ')))['facts'], 0)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('src', type=Path)
@@ -96,16 +100,16 @@ def main():
     by_machine = collections.defaultdict(list)
     for path in sorted(args.src.glob('*.txt.xz')):
         lines = lzma.decompress(path.read_bytes()).decode().splitlines()
-        by_machine[path.name.split('.', 1)[0]].append(lines)
+        by_machine[path.name.split('.', 1)[0], facts_of(lines)].append(lines)
+    variants = collections.Counter(slug for slug, _ in by_machine)
     args.out.mkdir(parents=True, exist_ok=True)
-    for machine, runs in sorted(by_machine.items()):
+    for (slug, facts), runs in sorted(by_machine.items()):
         lines = max(runs, key=started)
-        facts = int(fields(next(l for l in lines if l.startswith('H ')))['facts'], 0)
         expected = src.expected_slots({name for name, val in src.bits.items() if facts & val})
         text = '\n'.join(convert(lines, expected)) + '\n'
-        (args.out / ('%s.txt.xz' % machine)).write_bytes(lzma.compress(text.encode()))
+        name = slug if variants[slug] == 1 else '%s-%x' % (slug, facts)
+        (args.out / ('%s.txt.xz' % name)).write_bytes(lzma.compress(text.encode()))
     print('%d machines from %d files' % (len(by_machine), sum(map(len, by_machine.values()))))
-
 
 if __name__ == '__main__':
     main()

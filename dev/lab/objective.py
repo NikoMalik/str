@@ -49,11 +49,15 @@ def strip_jcc(name):
     return name[:-4] if name.endswith('_jcc') else name
 
 
+BUNDLES = ('base', 'sse42', 'avx2', 'avx2_jcc', 'evex', 'evex_jcc', 'evex512')
+
+
 def norm_cand(name):
-    """Normalize ELF JCC symbol names (jcc.foo -> foo_jcc) to C identifiers."""
+    """Normalize ELF JCC symbol names (jcc.foo -> foo_jcc) and bundle entries (evex.foo -> foo) to C identifiers."""
     if name.startswith('jcc.'):
         return name[4:] + '_jcc'
-    return name
+    bundle, _, fn = name.partition('.')
+    return fn if bundle in BUNDLES and fn else name
 
 
 def machine_of(run_name):
@@ -116,7 +120,7 @@ class Run:
                 slot = kv.get('slot', '')
                 cstr = kv.get('cands', '')
                 if slot and cstr and cstr != '-':
-                    self.cands[slot] = [norm_cand(x) for x in cstr.split(',')]
+                    self.cands[slot] = list(dict.fromkeys(norm_cand(x) for x in cstr.split(',')))
             elif kind == 'T':
                 slot = kv.get('slot', '')
                 stage = int(kv.get('stage', '1'))

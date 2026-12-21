@@ -2969,6 +2969,12 @@ static void jcc_stem(const char *name, char *out_buf, size_t cap) {
     } else {
         snprintf(out_buf, cap, "%s", name);
     }
+
+    char *dot = strchr(out_buf, '.');
+
+    if (dot && dot - out_buf > 4 && !strncmp(dot - 4, "_jcc", 4)) {
+        memmove(dot - 4, dot, strlen(dot) + 1);
+    }
 }
 
 /* On a CPU with STR_JCC, when both X and X_jcc/jcc.X exist, keep only the JCC

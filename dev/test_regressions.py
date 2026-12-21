@@ -342,6 +342,19 @@ class LabTest(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, 'validation failed'):
                 lab.compare(args)
 
+    def test_import_fleet_bridges_through_glibc(self):
+        import import_fleet
+        lines = ['C slot=s where=mix cands=s_avx2,jcc.s_sse2,s_glibc reach=1 of=1',
+                 'T slot=s where=mix stage=3 cand=jcc.s_sse2 leader=s_glibc runs=10 ratio_ppm=500 se_ppm=30 verdict=slower',
+                 'T slot=s where=mix stage=4 cand=s_glibc leader=s_avx2 runs=20 ratio_ppm=200 se_ppm=40 verdict=-',
+                 'W slot=s where=mix winner=s_glibc best=s_glibc ties=s_glibc decided=1 challengers=2',
+                 'K name=x sym=x size=1 sha=0']
+        out = import_fleet.convert(lines, {'s': {'s_avx2', 's_sse2'}})
+        self.assertEqual(out, ['C slot=s where=mix cands=s_avx2,jcc.s_sse2 reach=1 of=1',
+                               'W slot=s where=mix winner=s_avx2 best=s_avx2 ties=s_avx2 decided=1 challengers=2',
+                               'T slot=s where=mix stage=3 cand=jcc.s_sse2 leader=s_avx2 runs=10 ratio_ppm=700 '
+                               'se_ppm=50 verdict=-'])
+
     def test_wide_thresholds_without_training_samples(self):
         src = rules.Sources(DEV.parent)
         trees = rules.fit_model(src, {}, {}, [])['class']

@@ -1429,7 +1429,10 @@ def fit_model(src, hosts, wls, train_machines):
         large_copy = Node(pred=('bit', 'FSRM'), yes=Node(
             pred=('cache_ge', 'l3_share_log2', 2), yes=no_mode['nt2'], no=large_loop), no=Node(
                 pred=('cache_ge', 'l3_share_log2', 0), yes=no_mode['nt2'], no=large_loop))
-        other_copy = Node(pred=wide_l3, yes=large_copy, no=Node(pred=fsrm, yes=other_copy, no=class_trees['copy_no']))
+        jcc_evex = Node(pred=('all', ('bit', 'AVX512'), ('bit', 'JCC')), yes=Node(
+            pred=('cache_ge', 'l3_share_log2', 0), yes=no_mode['nt2'], no=Node(
+                pred=('cache_ge', 'l2_log2', -3), yes=no_mode['rep'], no=no_loop)), no=class_trees['copy_no'])
+        other_copy = Node(pred=wide_l3, yes=large_copy, no=Node(pred=fsrm, yes=other_copy, no=jcc_evex))
         amd_zmm = ('all', ('bit', 'ERMS'), ('bit', 'AMD'), ('bit', 'FAST_REP'), ('bit', 'ZMM'))
         amd_copy = Node(pred=('cache_ge', 'l2_log2', -6), yes=no_mode['rep'], no=no_loop)
         amd_cached = Node(pred=('cache_ge', 'l3_share_log2', 2), yes=Node(choice='nt'), no=Node(choice='loop'))

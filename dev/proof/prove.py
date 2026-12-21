@@ -3530,8 +3530,8 @@ class Prover:
             return None
         if not hasattr(self, '_table_ranges'):
             self._table_ranges = {fn: [(tbase + foff, tbase + foff + size)] for fn, foff, size, _, _ in layout.TABLE}
-            for family in ('copy_no', 'copy_of'):
-                extra = self.mach.image.symbols.get(family + '_slot_3')
+            for family, slot in (('copy_no', 3), ('copy_of', 3), ('copy_of', 4)):
+                extra = self.mach.image.symbols.get(f'{family}_slot_{slot}')
                 if extra is not None:
                     self._table_ranges[family].append((extra, extra + 8))
         addr = X.mem_addr(st, j, j['ops'][0]['mem'])

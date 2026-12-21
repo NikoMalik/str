@@ -145,6 +145,8 @@ SMOKE = (
     ('copy_no_loop_avx2', 'copy_no_loop_avx2', 'copy_no', ('--induct', '--class-lo', '9', '--align', '0')),
     ('copy_ob_loop_evex', 'copy_ob_loop_evex', 'copy_ob', ('--max', '640', '--class-lo', '9', '--align', '0')),
     ('copy_ob_loop_evex512', 'copy_ob_loop_evex512', 'copy_ob', ('--max', '640', '--class-lo', '9', '--align', '0')),
+    ('copy_of_nt_evex512', 'copy_of_nt_evex512', 'copy_of', ('--max', '640', '--class-lo', '9', '--align', '0')),
+    ('copy_ob_nt_evex512', 'copy_ob_nt_evex512', 'copy_ob', ('--max', '640', '--class-lo', '9', '--align', '0')),
     ('copy_no_back_evex512', 'copy_ob_loop_evex512', 'copy_no', ('--induct', '--class-lo', '9', '--classes', '1')),
     ('fill_nt_evex512', 'fill_nt_evex512', 'fill_large', ('--induct', '--class-lo', '9', '--align', '0')),
     ('fill_loop_evex', 'fill_loop_evex', 'fill_large', ('--induct', '--class-lo', '9', '--align', '0')),

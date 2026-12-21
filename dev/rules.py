@@ -1448,7 +1448,9 @@ def fit_model(src, hosts, wls, train_machines):
                     pred=('cache_ge', 'l2_log2', -7), yes=rep, no=loop)))
 
         large_forward = Node(pred=('cache_ge', 'l2_log2', -9), yes=rep, no=loop)
-        forward = Node(pred=wide, yes=forward_ranges(-3, 1), no=Node(pred=wide_l3, yes=large_forward, no=Node(
+        stream = Node(choice='copy_of_nt_evex512', known_bits={'ZMM'})
+        wide_forward = Node(pred=('cache_ge', 'l3_log2', -1), yes=stream, no=forward_ranges(-3, 1))
+        forward = Node(pred=wide, yes=wide_forward, no=Node(pred=wide_l3, yes=large_forward, no=Node(
             pred=fsrm, yes=forward_ranges(-4, 3), no=class_trees['copy_of'])))
         amd_forward = Node(pred=('cache_ge', 'l2_log2', -5), yes=rep, no=loop)
         class_trees['copy_of'] = Node(pred=amd_zmm, yes=amd_forward, no=Node(
@@ -1474,11 +1476,12 @@ def fit_model(src, hosts, wls, train_machines):
         backward = Node(choice='copy_ob_loop_evex512', known_bits={'ZMM'})
         class_trees['copy_ob'] = Node(pred=('bit', 'AMD'), yes=Node(
             pred=('all', ('bit', 'FAST_REP'), ('bit', 'ZMM')), yes=backward, no=class_trees['copy_ob']), no=Node(
-            pred=('bit', 'ZMM'), yes=backward, no=class_trees['copy_ob']))
+            pred=(*wide, ('cache_ge', 'l3_log2', -2)), yes=Node(choice='copy_ob_nt_evex512', known_bits={'ZMM'}), no=Node(
+                pred=('bit', 'ZMM'), yes=backward, no=class_trees['copy_ob'])))
     if 'fill_nt_evex512' in src.base_needs:
         stream = Node(choice='fill_nt_evex512', known_bits={'ZMM'})
         large = (*wide, ('cache_ge', 'l3_log2', -2))
-        fill_mode = {m: compose_mode_and_isa(Node(choice=m), isa_by_fam['fill'], known_bits=frozenset({'ERMS', 'FZRM'}))
+        fill_mode = {m: compose_mode_and_isa(Node(choice=m), isa_by_fam['fill'], known_bits=frozenset({'ERMS'}))
                      for m in ('nt', 'rep', 'loop')}
         zero_fill = Node(pred=('cache_ge', 'l3_share_log2', 2), yes=fill_mode['nt'], no=Node(
             pred=('cache_ge', 'l3_share_log2', -2), yes=fill_mode['rep'], no=Node(
@@ -1486,7 +1489,9 @@ def fit_model(src, hosts, wls, train_machines):
                     pred=('k_ge', 12), yes=fill_mode['rep'], no=class_trees['fill']))))
         fzrm = ('all', ('bit', 'ERMS'), ('bit', 'FZRM'))
         fitted = Node(pred=fsrm, yes=class_trees['fill'], no=Node(pred=fzrm, yes=zero_fill, no=class_trees['fill']))
-        class_trees['fill'] = Node(pred=large, yes=stream, no=fitted)
+        amd = (*fsrm, ('bit', 'AMD'), ('k_ge', 12))
+        amd_fill = Node(pred=('cache_ge', 'l2_log2', 0), yes=fill_mode['rep'], no=fill_mode['loop'])
+        class_trees['fill'] = Node(pred=large, yes=stream, no=Node(pred=amd, yes=amd_fill, no=fitted))
 
     return {
         'scalar': scalar_trees,
@@ -1629,7 +1634,7 @@ def compress_regimes(tree, host, gen_lo, jcc=False, spill=False):
             cuts.append(1 << k)
             fns.append(nxt)
             cur = nxt
-    if spill and len(fns) == STR_REGIMES + 1:
+    if STR_REGIMES < len(fns) <= STR_REGIMES + spill:
         fns, cuts = fns[:STR_REGIMES], cuts[:STR_CUTS]
     if len(fns) > STR_REGIMES:
         raise ValueError('exceeded STR_REGIMES=%d (%d regimes: %s, cuts=%s) for %s' % (
@@ -1648,7 +1653,7 @@ def predict_regimes(src, model, host):
     out = {}
     for fam in FAMILIES:
         _, gen_lo, _ = model['family_meta'][fam]
-        out[fam] = compress_regimes(model['class'][fam], host, gen_lo, jcc=jcc, spill=fam in ('copy_no', 'copy_of'))
+        out[fam] = compress_regimes(model['class'][fam], host, gen_lo, jcc=jcc, spill={'copy_no': 1, 'copy_of': 2}.get(fam, 0))
     return out
 
 
@@ -1795,6 +1800,11 @@ def validate_run(src, run, host_wls=None):
     bits = {name for name, val in src.bits.items() if run.facts & val}
     is_jcc = 'JCC' in bits
     exp_map = src.expected_slots(bits)
+    move_nt = ('copy_of_nt_', 'copy_ob_nt_')
+    if not any(c.startswith(move_nt) for cs in run.cands.values() for c in cs):
+        for slot, names in exp_map.items():
+            if slot.startswith(('copy_of.', 'copy_ob.')):
+                exp_map[slot] = {c for c in names if not c.startswith(move_nt)}
 
     if host_wls is None:
         try:

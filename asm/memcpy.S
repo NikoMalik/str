@@ -1184,5 +1184,11 @@ mempcpy_entries_end:
 .Lslot_\family\()_cut_2:
 \family\()_cut_2:
     .quad -1
+.ifc \family,copy_of
+copy_of_slot_4:
+    .quad copy_of_loop_sse2
+copy_of_cut_3:
+    .quad -1
+.endif
 .popsection
 .endr

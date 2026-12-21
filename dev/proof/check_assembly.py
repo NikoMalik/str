@@ -4,7 +4,8 @@ import tempfile
 from pathlib import Path
 
 PICKERS = ('pick_copy_no', 'pick_copy_of', 'pick_copy_ob', 'pick_fill', 'pick_chr')
-SLOTS = ('chosen_cfg', 'init_copy_no', 'copy_no_slot_3', 'copy_no_cut_2', 'init_copy_of', 'copy_of_slot_3', 'copy_of_cut_2')
+SLOTS = ('chosen_cfg', 'init_copy_no', 'copy_no_slot_3', 'copy_no_cut_2', 'init_copy_ob',
+         'init_copy_of', 'copy_of_slot_3', 'copy_of_cut_2', 'copy_of_slot_4', 'copy_of_cut_3')
 HERE = Path(__file__).resolve().parent
 
 

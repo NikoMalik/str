@@ -360,13 +360,13 @@ class LabTest(unittest.TestCase):
         trees = rules.fit_model(src, {}, {}, [])['class']
         bits = frozenset({'SSE42', 'AVX2', 'AVX512', 'ZMM', 'ERMS', 'FSRM', 'L3_INCL'})
         self.assertTrue(rules.depends_on_k(trees['fill']))
-        self.assertEqual(rules.const_for_bits(trees['copy_ob'], bits), 'copy_ob_loop_evex512')
+        self.assertIsNone(rules.const_for_bits(trees['copy_ob'], bits))
 
         host = {'bits': bits, 'l2_log2': 16, 'l3_share_log2': 20}
         self.assertEqual(rules.compress_regimes(trees['copy_no'], host, 9, spill=True)[0][:2],
                          ['copy_no_rep_avx2', 'copy_no_nt2_evex512'])
         for log2 in (19, 22):
-            host = {'bits': bits, 'l2_log2': log2, 'l3_share_log2': 20}
+            host = {'bits': bits, 'l2_log2': log2, 'l3_log2': 24, 'l3_share_log2': 20}
             copy = trees['copy_no']
             fns, cuts = rules.compress_regimes(copy, host, 9, spill=True)
             self.assertEqual(cuts, [1 << (log2 - 7), 1 << 20])
@@ -374,7 +374,7 @@ class LabTest(unittest.TestCase):
             self.assertEqual(copy.predict(host, 21), 'copy_no_nt2_evex512')
             forward = trees['copy_of']
             for k, mode in ((log2 - 8, 'loop'), (log2 - 7, 'rep'), (log2 - 4, 'rep'),
-                            (log2 - 3, 'loop'), (20, 'loop'), (21, 'rep')):
+                            (log2 - 3, 'loop'), (20, 'loop'), (21, 'rep'), (22, 'rep'), (23, 'nt')):
                 self.assertEqual(forward.predict(host, k), f'copy_of_{mode}_evex512')
             host['bits'] = bits - {'L3_INCL'}
             host['l3_share_log2'] = log2 + 1
@@ -396,6 +396,9 @@ class LabTest(unittest.TestCase):
 
         for log2 in (21, 24, 28):
             host = {'bits': bits, 'l3_log2': log2}
+            fns, cuts = rules.compress_regimes(trees['copy_ob'], host, 9)
+            self.assertEqual(cuts[0], 1 << (log2 - 2))
+            self.assertEqual(fns[:2], ['copy_ob_loop_evex512', 'copy_ob_nt_evex512'])
             fns, cuts = rules.compress_regimes(trees['chr'], host, 9)
             self.assertEqual(cuts[0], 1 << log2)
             self.assertEqual(fns[:2], ['chr_loop_evex512', 'chr_loop_evex'])
@@ -413,7 +416,7 @@ class LabTest(unittest.TestCase):
             host = {'bits': flags, 'l2_log2': 20, 'l3_share_log2': 22}
             self.assertEqual(rules.kernel_mode('copy_no', copy.predict(host, 23)), 'loop')
             self.assertEqual(rules.kernel_mode('copy_no', copy.predict(host, 24)), 'nt')
-        self.assertFalse(rules.depends_on_k(trees['copy_ob']))
+        self.assertEqual(rules.const_for_bits(trees['copy_ob'], amd), 'copy_ob_loop_evex512')
         self.assertIsNone(rules.const_for_bits(forward, amd))
         for l2 in (19, 20):
             share = l2 + 3
@@ -426,6 +429,19 @@ class LabTest(unittest.TestCase):
                 self.assertEqual(forward.predict(host, k), f'copy_of_{mode}_evex512')
             host['l3_share_log2'] -= 1
             self.assertNotEqual(forward.predict(host, l2 - 7), 'copy_of_rep_evex512')
+
+    def test_amd_fill_until_l2(self):
+        bits = frozenset({'SSE42', 'AVX2', 'AMD', 'ERMS', 'FSRM'})
+        host = dict(bits=bits, l1_log2=15, l2_log2=19, l3_log2=24, l3_share_log2=21)
+        samples = {f'fill.{k}': {'fill_rep': (0, 0.01, 0), 'fill_loop_avx2': (1, 0.01, 1)} for k in range(9, 24)}
+        model = rules.fit_model(rules.Sources(DEV.parent), {'zen': host}, {'zen': samples}, ['zen'])
+        fill = model['class']['fill']
+        for flags, l2, isa in ((bits, 19, 'avx2'), (bits | {'AVX512', 'ZMM'}, 20, 'evex512')):
+            fns, cuts = rules.compress_regimes(fill, dict(host, bits=flags, l2_log2=l2), 9)
+            self.assertEqual(cuts, [4096, 1 << l2])
+            self.assertEqual(fns, ['fill_rep', f'fill_loop_{isa}', 'fill_rep'])
+        for flag in ('AMD', 'FSRM'):
+            self.assertEqual(fill.predict(dict(host, bits=bits - {flag}), 12), 'fill_rep')
 
     def test_rules_capability_and_fsrm_guards(self):
         hosts = {
@@ -602,6 +618,7 @@ class LabTest(unittest.TestCase):
         check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(drop_slots=('chr.23',))), 'missing new slot')
         check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(extra_cand=('memcpy', 'memcpy_old'))), 'extra/obsolete candidate')
         check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(drop_cand=('memcpy', 'memcpy_avx2'))), 'missing new candidate')
+        check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(drop_cand=('copy_ob.23', 'copy_ob_nt_avx2'))), 'missing new candidate')
         check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(drop_t_cand=('copy_no.12', 'copy_no_rep_sse2'))), 'disconnected/incomplete T pairs')
         check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(bad_skip='cmp.15')), 'required slot\\(s\\) skipped')
 

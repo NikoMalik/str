@@ -186,10 +186,10 @@ static void check_copy_gap(void) {
     assert(munmap(p, size + room + PAGE_SIZE) == 0);
 }
 
-static void check_forward_ranges(void) {
-    const size_t cuts[] = {4096, 65536, 4 * 1024 * 1024};
-    const size_t gaps[] = {1, 63, 64, 65, 127, 4095};
-    const size_t room = 2 * block + 2 * PAGE_SIZE;
+static void check_move_ranges(void) {
+    const size_t cuts[] = {4096, 65536, 2 * block, 4 * block};
+    const size_t gaps[] = {1, 63, 64, 65, 127, 255, 256, 257, 4095};
+    const size_t room = 4 * block + 2 * PAGE_SIZE;
     u8 *p = mmap(NULL, room + PAGE_SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     assert(p != MAP_FAILED);
     assert(mprotect(p, room, PROT_READ | PROT_WRITE) == 0);
@@ -211,6 +211,14 @@ static void check_forward_ranges(void) {
 
                 for (size_t i = 0; i < n + gap; i++) {
                     size_t j = i < n ? i + gap : i;
+                    assert(d[i] == (u8)(j + (j >> 8)));
+                }
+
+                assert(str_memmove(d + gap, d, n) == d + gap);
+                assert(d[-1] == 17);
+
+                for (size_t i = 0; i < n + gap; i++) {
+                    size_t j = i < gap ? i + gap : i;
                     assert(d[i] == (u8)(j + (j >> 8)));
                 }
             }
@@ -314,6 +322,6 @@ int main(void) {
     check_zero_edges(d + size, str_explicit_bzero);
     check_copy_edges(s + size, d + size);
     check_copy_gap();
-    check_forward_ranges();
+    check_move_ranges();
     return 0;
 }

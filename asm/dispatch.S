@@ -419,13 +419,7 @@ dispatch_facts:
     lea rdi, [rsp + 76]
     call init_copy_no
     call init_copy_of
-    mov esi, 9
-    call pick_copy_ob
-    mov qword ptr [rip + chosen_cfg + 224], rax
-    mov qword ptr [rip + chosen_cfg + 232], rax
-    mov qword ptr [rip + chosen_cfg + 240], rax
-    mov qword ptr [rip + chosen_cfg + 352], -1
-    mov qword ptr [rip + chosen_cfg + 360], -1
+    call init_copy_ob
     mov esi, 9
     call pick_fill
     mov r8, rax
@@ -802,7 +796,12 @@ init_\family:
     mov qword ptr [r11 + \slots + 16], rax
     mov qword ptr [r11 + \cuts], -1
     mov qword ptr [r11 + \cuts + 8], -1
-    mov qword ptr [rip + .Lslot_\family\()_cut_2], -1
+    .ifnc \family,copy_ob
+        mov qword ptr [rip + .Lslot_\family\()_cut_2], -1
+    .endif
+    .ifc \family,copy_of
+        mov qword ptr [rip + copy_of_cut_3], -1
+    .endif
     mov r8, rax
     xor edx, edx
 .Lcopy_next_\@:
@@ -815,6 +814,10 @@ init_\family:
     mov ecx, esi
     mov r8d, 1
     shl r8, cl
+    .ifc \family,copy_of
+        cmp edx, 3
+        je .Lcopy_fifth_\@
+    .endif
     cmp edx, 2
     je .Lcopy_fourth_\@
     mov qword ptr [r11 + rdx*8 + \cuts], r8
@@ -824,8 +827,18 @@ init_\family:
     inc edx
     jmp .Lcopy_next_\@
 .Lcopy_fourth_\@:
+.ifnc \family,copy_ob
     mov qword ptr [rip + .Lslot_\family\()_3], rax
     mov qword ptr [rip + .Lslot_\family\()_cut_2], r8
+.endif
+.ifc \family,copy_of
+    mov r8, rax
+    inc edx
+    jmp .Lcopy_next_\@
+.Lcopy_fifth_\@:
+    mov qword ptr [rip + copy_of_slot_4], rax
+    mov qword ptr [rip + copy_of_cut_3], r8
+.endif
 .Lcopy_done_\@:
     ret
 .size init_\family, . - init_\family
@@ -833,6 +846,7 @@ init_\family:
 
 init_copy copy_no, 176, 320
 init_copy copy_of, 200, 336
+init_copy copy_ob, 224, 352
 
 .subsection 209
 .balign 64, 0xcc

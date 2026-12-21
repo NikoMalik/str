@@ -8,9 +8,10 @@ extern picker pick_copy_no, pick_copy_of, pick_copy_ob, pick_fill, pick_chr;
 extern reference ref_pick_copy_no, ref_pick_copy_of, ref_pick_copy_ob, ref_pick_fill, ref_pick_chr;
 extern void init_copy_no(const struct str_facts *);
 extern void init_copy_of(const struct str_facts *);
+extern void init_copy_ob(const struct str_facts *);
 extern struct str_config chosen_cfg;
-extern uintptr_t copy_no_slot_3, copy_of_slot_3;
-extern size_t copy_no_cut_2, copy_of_cut_2;
+extern uintptr_t copy_no_slot_3, copy_of_slot_3, copy_of_slot_4;
+extern size_t copy_no_cut_2, copy_of_cut_2, copy_of_cut_3;
 
 static const struct {
     const char *name;
@@ -80,6 +81,11 @@ static const char *name_of(uintptr_t kernel) {
 
 static uintptr_t copy_kernel(picker *pick, size_t n) {
     const struct str_table *t = &chosen_cfg.table;
+
+    if (pick == pick_copy_ob) {
+        return (uintptr_t)t->copy_ob[(n > t->copy_ob_cut[0]) + (n > t->copy_ob_cut[1])];
+    }
+
     int forward = pick == pick_copy_of;
     const size_t *cuts = forward ? t->copy_of_cut : t->copy_no_cut;
     void *(*const *slots)(u8 *, const u8 *, size_t) = forward ? t->copy_of : t->copy_no;
@@ -96,19 +102,24 @@ static uintptr_t copy_kernel(picker *pick, size_t n) {
         return (uintptr_t)slots[2];
     }
 
-    return forward ? copy_of_slot_3 : copy_no_slot_3;
+    if (!forward) {
+        return copy_no_slot_3;
+    }
+
+    return n <= copy_of_cut_3 ? copy_of_slot_3 : copy_of_slot_4;
 }
 
 static int check(const struct str_facts *f) {
     init_copy_no(f);
     init_copy_of(f);
+    init_copy_ob(f);
 
     for (unsigned k = 0; k < 64; k++) {
         for (size_t i = 0; i < sizeof families / sizeof families[0]; i++) {
             uintptr_t kernel = families[i].actual(f, k);
             const char *want = families[i].reference(f, k);
 
-            if (k >= 9 && (families[i].actual == pick_copy_of || families[i].actual == pick_copy_no)) {
+            if (k >= 9 && (families[i].actual == pick_copy_of || families[i].actual == pick_copy_no || families[i].actual == pick_copy_ob)) {
                 size_t lo = ((size_t)1 << k) + 1;
                 size_t hi = k == 63 ? SIZE_MAX : (size_t)2 << k;
 

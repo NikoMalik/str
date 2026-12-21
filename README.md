@@ -171,6 +171,10 @@ python3 dev/lab/lab.py run --tag asm --only validate,accept,accept-prims
 python3 dev/lab/lab.py report .lab/asm/out.txt
 ```
 
+To collect results from other Linux x86-64 machines, run `./build lab_probe`
+and share `.build/lab/str-probe.tar.xz`. The [Fleet instructions](dev/lab/README.md#portable-fleet-bench)
+cover running the archive and importing the results
+
 `proof_check_assembly` compares the kernel choice of `asm/pick.S` with a C
 copy of the `dev/rules.py` model, `.build/proof/model.c`. It also checks both
 ends of each size class against the assembled tables for non-overlapping

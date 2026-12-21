@@ -1,0 +1,40 @@
+#!/bin/bash
+set -euo pipefail
+export LC_ALL=C
+
+if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
+    echo "This bench requires Linux x86-64" >&2
+    exit 1
+fi
+if ! command -v xz >/dev/null; then
+    echo "Install xz to save the results" >&2
+    exit 1
+fi
+
+dir=$(dirname "$0")
+model=$(awk -F': *' '/^model name/ {print $2; exit}' /proc/cpuinfo)
+slug=$(printf '%s' "$model" | tr '[:upper:]' '[:lower:]' |
+    sed -E 's/\((r|tm)\)//g; s/[^a-z0-9]+/-/g; s/-[0-9]+-core(-|$)/\1/g; s/-[0-9]+(-[0-9]+)?ghz(-|$)/\2/g; s/-(cpu|processor|with-radeon.*)//g; s/-+/-/g; s/^-|-$//g')
+result=${slug:-unknown-x86-64}.$(date -u +%Y%m%dT%H%M%SZ).txt.xz
+tmp=$(mktemp -d ./.str-probe.XXXXXXXX)
+trap 'rm -f "$tmp/out.txt" "$tmp/out.xz"; rmdir "$tmp"' EXIT
+
+echo "Testing $model on one CPU, keep the machine idle"
+"$dir/bench" --workload "$dir/workload.bin" --workers '' --smt 0 --parallel 0 \
+    --validate --trace --accept | tee "$tmp/out.txt" | awk '
+    /^V / { print; fflush() }
+    /^W / && ++slots % 10 == 0 { print slots, "slots measured"; fflush() }
+    /^A / && !accept++ { print "Comparing with glibc"; fflush() }
+    /^A what=geomean / { done=1 }
+    /^E sink=/ { finished=1 }
+    /^V done bad=0$/ { valid=1 }
+    END {
+        if (!valid || !slots || !done || !finished) {
+            print "Incomplete or invalid run, no result saved"
+            exit 1
+        }
+    }
+'
+xz -T1 -c "$tmp/out.txt" > "$tmp/out.xz"
+ln "$tmp/out.xz" "$result"
+echo "Please send the maintainer $result"

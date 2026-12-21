@@ -52,16 +52,40 @@ lab_sysroot = command(
     color="yellow",
 )
 
+LAB_SOURCES = [
+    *ASM_SOURCES, "$(S)/dev/lab/bench.S",
+    "$(S)/dev/lab/str_abi.h", "$(S)/dev/lab/bench.c", "$(S)/dev/lab/stubs.c",
+    "$(S)/dev/lab/lab.py", "$(S)/dev/lab/workload.py", "$(S)/dev/lab/emu.py", "$(S)/dev/lab/real_calls.bin.xz",
+]
+
 lab = command(
     name="lab",
-    inputs=[
-        *ASM_SOURCES, "$(S)/dev/lab/bench.S",
-        "$(S)/dev/lab/str_abi.h", "$(S)/dev/lab/bench.c", "$(S)/dev/lab/stubs.c",
-        "$(S)/dev/lab/lab.py", "$(S)/dev/lab/workload.py", "$(S)/dev/lab/emu.py", "$(S)/dev/lab/real_calls.bin.xz",
-    ],
+    inputs=LAB_SOURCES,
     outputs=["$(B)/lab/bench", "$(B)/lab/workload.bin"],
     cmd=["python3", "$(S)/dev/lab/lab.py", "build", "--out", "$(B)/lab"],
     descr="LB",
+    color="magenta",
+)
+
+lab_portable = command(
+    name="lab_portable",
+    deps=[lab_sysroot],
+    inputs=[*LAB_SOURCES, "$(B)/lab/sysroot"],
+    outputs=["$(B)/lab/portable/bench", "$(B)/lab/portable/workload.bin"],
+    cmd=["python3", "$(S)/dev/lab/lab.py", "build", "--sysroot", "$(B)/lab/sysroot", "--out", "$(B)/lab/portable"],
+    descr="LB",
+    color="magenta",
+)
+
+lab_probe = command(
+    name="lab_probe",
+    deps=[lab_portable],
+    inputs=[*lab_portable.outputs, "$(S)/dev/lab/run-fleet", "$(S)/LICENSE"],
+    outputs=["$(B)/lab/str-probe.tar.xz"],
+    cmd=["tar", "-chf", "$(B)/lab/str-probe.tar.xz", "-I", "xz -3", "--owner=0", "--group=0", "--numeric-owner",
+         "--transform=s,^,str-probe/,",
+         "-C", "$(B)/lab/portable", "bench", "workload.bin", "-C", "$(S)", "LICENSE", "-C", "dev/lab", "run-fleet"],
+    descr="TX",
     color="magenta",
 )
 

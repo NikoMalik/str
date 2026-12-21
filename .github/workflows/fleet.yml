@@ -2,6 +2,11 @@ name: Fleet
 
 on:
   workflow_dispatch:
+    inputs:
+      package_only:
+        description: Build the portable bench without running the fleet
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -15,22 +20,31 @@ jobs:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+
       - name: Build the static bench and workload
         run: |
-          ./build -j"$(nproc)" lab
-          mkdir -p bench-run
-          cp -L .build/lab/bench .build/lab/workload.bin bench-run/
+          if ! command -v ld.lld; then
+            sudo apt-get update
+            sudo apt-get install -y lld
+          fi
+          ./build -j"$(nproc)" lab_probe
+          cp -L .build/lab/str-probe.tar.xz .
 
       - name: Upload bench
         uses: actions/upload-artifact@v4
         with:
           name: lab-bench
-          path: bench-run
-          retention-days: 1
+          path: str-probe.tar.xz
+          compression-level: 0
+          retention-days: 30
 
   probe:
     name: Probe ${{ matrix.slot }} (${{ matrix.os }})
     needs: build
+    if: ${{ !inputs.package_only }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -52,18 +66,17 @@ jobs:
         run: |
           set -euo pipefail
           cd bench-run
-          chmod +x bench
+          tar -xJf str-probe.tar.xz
+          ./str-probe/run-fleet
+          results=(*.txt.xz)
+          SLUG=${results[0]%%.*}
           MODEL=$(awk -F': *' '/^model name/{print $2; exit}' /proc/cpuinfo || echo unknown)
-          SLUG=$(printf '%s' "$MODEL" | tr '[:upper:]' '[:lower:]' | sed -E 's/\((r|tm)\)//g; s/[^a-z0-9]+/-/g; s/-[0-9]+-core(-|$)/\1/g; s/-[0-9]+(-[0-9]+)?ghz(-|$)/\2/g; s/-(cpu|processor|with-radeon.*)//g; s/-+/-/g; s/^-|-$//g')
-          [ -n "$SLUG" ] || SLUG=unknown-x86-64
           TAG="$SLOT-${RUNNER_OS_NAME#ubuntu-}"
           echo "slot=$TAG model=$MODEL slug=$SLUG nproc=$(nproc)"
           lscpu | grep -E 'Model name|Vendor|Flags|L1d|L2|L3' || true
-          ./bench --workload workload.bin --cpu 0 --workers 0 --smt 0 --parallel 0 --validate --trace --accept > out.txt
-          grep -q '^V done bad=0$' out.txt || { echo validation failed; tail -n 40 out.txt; exit 1; }
           mkdir -p out
           printf 'slot=%s\nmodel=%s\nslug=%s\n' "$TAG" "$MODEL" "$SLUG" > "out/$TAG.meta"
-          xz -9e -c out.txt > "out/$SLUG-gha.$TAG.txt.xz"
+          mv "${results[0]}" "out/$SLUG-gha.$TAG.txt.xz"
 
       - name: Upload probe output
         uses: actions/upload-artifact@v4
@@ -75,7 +88,7 @@ jobs:
   summarize:
     name: Summarize
     needs: probe
-    if: always()
+    if: always() && !inputs.package_only
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

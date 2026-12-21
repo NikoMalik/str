@@ -38,6 +38,38 @@ dev/lab/lab.py report .lab/t1/out.txt       # the host, the validation, the acce
 dev/lab/lab.py solve .lab/t1/out.txt        # the slots it decided, against the shipped table
 ```
 
+## Portable Fleet bench
+
+On Linux x86-64 with Bash, tar and xz, close busy applications and run
+these commands from a writable directory
+
+```fish
+tar -xf str-probe.tar.xz
+./str-probe/run-fleet
+```
+
+Send the single `CPU.TIMESTAMP.txt.xz` file printed at the end. It contains
+CPU and cache details, clock and load readings, validation and timings.
+The script uses one allowed CPU, leaves clock settings alone and uploads
+nothing. It needs no compiler, Python or root access. To select a core,
+run `taskset -c 2 ./str-probe/run-fleet` instead
+
+To make the archive, run `./build lab_probe` and share
+`.build/lab/str-probe.tar.xz`, or select `package_only` in the Fleet workflow
+and extract the archive from the `lab-bench` artifact. Local packaging uses
+Python 3.14 or newer to unpack the pinned Arch packages, Clang and LLD to
+link the static bench against glibc 2.43, and GNU tar and xz to package it.
+Use the same archive for all machines in a run
+
+Put returned files in `.lab/inbox` and import them into an empty directory
+for review before changing the training set
+
+```fish
+python3 dev/lab/import_fleet.py .lab/inbox .lab/imported
+```
+
+## GitHub Fleet
+
 The manual `Fleet` workflow in `.github/workflows/fleet.yml` builds the
 static bench once and runs `--validate --trace --accept` on 20 GitHub
 runners, 10 on Ubuntu 24.04 and 10 on 22.04. The runners land on

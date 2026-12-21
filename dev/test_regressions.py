@@ -342,6 +342,27 @@ class LabTest(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, 'validation failed'):
                 lab.compare(args)
 
+    def test_portable_fleet_output(self):
+        import lzma
+        import shutil
+        import subprocess
+
+        sample = 'V done bad=0\nW slot=memcpy\nA what=geomean runs=0\nE sink=0x1\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            package = root / 'str probe'
+            package.mkdir()
+            runner = shutil.copy(DEV / 'lab/run-fleet', package)
+            bench = package / 'bench'
+            bench.write_text('#!/bin/sh\ncat sample\n')
+            bench.chmod(0o755)
+            for data in (sample.replace('bad=0', 'bad=1'), sample.split('E sink')[0], sample):
+                (root / 'sample').write_text(data)
+                run = subprocess.run([runner], cwd=root, capture_output=True)
+                self.assertEqual(run.returncode == 0, data == sample, run.stdout + run.stderr)
+                self.assertEqual(len(list(root.glob('*.txt.xz'))), int(data == sample))
+            self.assertEqual(lzma.decompress(next(root.glob('*.txt.xz')).read_bytes()), sample.encode())
+
     def test_import_fleet_bridges_through_glibc(self):
         import import_fleet
         lines = ['C slot=s where=mix cands=s_avx2,jcc.s_sse2,s_glibc reach=1 of=1',

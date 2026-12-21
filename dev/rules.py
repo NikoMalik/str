@@ -1421,9 +1421,8 @@ def fit_model(src, hosts, wls, train_machines):
         if 'copy_of_loop_evex512' in src.base_needs:
             no_loop = Node(pred=('bit', 'ZMM'), yes=Node(choice='copy_of_loop_evex512', known_bits={'ZMM'}), no=no_loop)
         no_mode = {m: compose_mode_and_isa(Node(choice=m), isa_by_fam['copy_no'], known_bits=fsrm_bits) for m in ('nt2', 'rep')}
-        wide_copy = Node(pred=('cache_ge', 'l3_share_log2', 1), yes=no_mode['nt2'], no=Node(
-            pred=('cache_ge', 'l3_share_log2', 0), yes=no_loop, no=Node(
-                pred=('cache_ge', 'l2_log2', -6), yes=no_mode['rep'], no=no_loop)))
+        wide_copy = Node(pred=('cache_ge', 'l3_share_log2', 0), yes=no_mode['nt2'], no=Node(
+            pred=('cache_ge', 'l2_log2', -7), yes=no_mode['rep'], no=no_loop))
         other_copy = Node(pred=('cache_ge', 'l3_share_log2', 2), yes=no_mode['nt2'], no=Node(
             pred=('cache_ge', 'l2_log2', -7), yes=no_mode['rep'], no=no_loop))
         large_loop = Node(pred=('cache_ge', 'l2_log2', -8), yes=no_mode['rep'], no=no_loop)
@@ -1449,7 +1448,7 @@ def fit_model(src, hosts, wls, train_machines):
                     pred=('cache_ge', 'l2_log2', -7), yes=rep, no=loop)))
 
         large_forward = Node(pred=('cache_ge', 'l2_log2', -9), yes=rep, no=loop)
-        forward = Node(pred=wide, yes=forward_ranges(-3, 2), no=Node(pred=wide_l3, yes=large_forward, no=Node(
+        forward = Node(pred=wide, yes=forward_ranges(-3, 1), no=Node(pred=wide_l3, yes=large_forward, no=Node(
             pred=fsrm, yes=forward_ranges(-4, 3), no=class_trees['copy_of'])))
         amd_forward = Node(pred=('cache_ge', 'l2_log2', -5), yes=rep, no=loop)
         class_trees['copy_of'] = Node(pred=amd_zmm, yes=amd_forward, no=Node(
@@ -1478,7 +1477,7 @@ def fit_model(src, hosts, wls, train_machines):
             pred=('bit', 'ZMM'), yes=backward, no=class_trees['copy_ob']))
     if 'fill_nt_evex512' in src.base_needs:
         stream = Node(choice='fill_nt_evex512', known_bits={'ZMM'})
-        large = (*wide, ('cache_ge', 'l3_log2', -1))
+        large = (*wide, ('cache_ge', 'l3_log2', -2))
         fill_mode = {m: compose_mode_and_isa(Node(choice=m), isa_by_fam['fill'], known_bits=frozenset({'ERMS', 'FZRM'}))
                      for m in ('nt', 'rep', 'loop')}
         zero_fill = Node(pred=('cache_ge', 'l3_share_log2', 2), yes=fill_mode['nt'], no=Node(

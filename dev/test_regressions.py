@@ -349,16 +349,19 @@ class LabTest(unittest.TestCase):
         self.assertTrue(rules.depends_on_k(trees['fill']))
         self.assertEqual(rules.const_for_bits(trees['copy_ob'], bits), 'copy_ob_loop_evex512')
 
-        for log2 in (16, 19, 22):
+        host = {'bits': bits, 'l2_log2': 16, 'l3_share_log2': 20}
+        self.assertEqual(rules.compress_regimes(trees['copy_no'], host, 9, spill=True)[0][:2],
+                         ['copy_no_rep_avx2', 'copy_no_nt2_evex512'])
+        for log2 in (19, 22):
             host = {'bits': bits, 'l2_log2': log2, 'l3_share_log2': 20}
             copy = trees['copy_no']
             fns, cuts = rules.compress_regimes(copy, host, 9, spill=True)
-            self.assertEqual(cuts, [1 << (log2 - 6), 1 << 20])
-            self.assertEqual(fns, ['copy_of_loop_evex512', 'copy_no_rep_avx2', 'copy_of_loop_evex512'])
+            self.assertEqual(cuts, [1 << (log2 - 7), 1 << 20])
+            self.assertEqual(fns, ['copy_of_loop_evex512', 'copy_no_rep_avx2', 'copy_no_nt2_evex512'])
             self.assertEqual(copy.predict(host, 21), 'copy_no_nt2_evex512')
             forward = trees['copy_of']
             for k, mode in ((log2 - 8, 'loop'), (log2 - 7, 'rep'), (log2 - 4, 'rep'),
-                            (log2 - 3, 'loop'), (21, 'loop'), (22, 'rep')):
+                            (log2 - 3, 'loop'), (20, 'loop'), (21, 'rep')):
                 self.assertEqual(forward.predict(host, k), f'copy_of_{mode}_evex512')
             host['bits'] = bits - {'L3_INCL'}
             host['l3_share_log2'] = log2 + 1
@@ -384,7 +387,7 @@ class LabTest(unittest.TestCase):
             self.assertEqual(cuts[0], 1 << log2)
             self.assertEqual(fns[:2], ['chr_loop_evex512', 'chr_loop_evex'])
             fns, cuts = rules.compress_regimes(trees['fill'], host, 9)
-            self.assertEqual(cuts[0], 1 << (log2 - 1))
+            self.assertEqual(cuts[0], 1 << (log2 - 2))
             self.assertEqual(fns[:2], ['fill_loop_evex512', 'fill_nt_evex512'])
 
         amd = (bits - {'L3_INCL'}) | {'AMD', 'FAST_REP'}

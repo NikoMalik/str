@@ -249,6 +249,7 @@ replay_commands = []
 for replay_spec, bundles in (
     ("strlen", ("avx2", "evex512")),
     ("memset", ("evex512",)),
+    ("memchr", ("avx2", "avx2_jcc", "evex512")),
     ("strnlen", ("evex512",)),
     ("strcat", ("avx2", "evex", "evex512")),
     ("strcspn", ("avx2_jcc",)),

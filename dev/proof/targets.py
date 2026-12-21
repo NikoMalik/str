@@ -137,8 +137,9 @@ SMOKE = (
     ('memset_evex512', 'evex512.memset_evex512', 'memset', ('--induct', '--classes', '1')),
     ('memcmp_avx2', 'avx2.memcmp_avx2', 'memcmp', ('--induct', '--classes', '1')),
     ('memchr_avx2', 'avx2.memchr_avx2', 'memchr', ('--induct', '--classes', '1')),
+    ('memchr_evex512', 'evex512.memchr_evex512', 'memchr', ('--induct', '--classes', '4096', '--align', '191,4033')),
     # The alignment loop can test a pointer beyond the end before exiting.
-    ('chr_loop_evex512', 'chr_loop_evex512', 'memchr_large', ('--induct', '--classes', '256', '--align', '1')),
+    ('chr_loop_evex512', 'chr_loop_evex512', 'memchr_large', ('--induct', '--classes', '256', '--align', '1,224')),
     ('truffle_scan32_avx2_jcc', 'avx2_jcc.truffle_scan32_jcc', 'truffle_scan32', ('--induct', '--classes', '1')),
     ('copy_no_loop_sse2', 'copy_no_loop_sse2', 'copy_no', ('--induct', '--class-lo', '9', '--align', '0')),
     ('copy_no_loop_avx2', 'copy_no_loop_avx2', 'copy_no', ('--induct', '--class-lo', '9', '--align', '0')),

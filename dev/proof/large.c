@@ -25,6 +25,43 @@ static u8 *buffer(void) {
     return p;
 }
 
+static void check_chr_edges(u8 *end) {
+    assert(block >= 4096);
+    assert(str_memchr(end, 0, 0) == NULL);
+    assert(str_memchr(end + 4095, 0, 0) == NULL);
+    assert(str_memmem(end, 0, end, 0) == end);
+    assert(str_memmem(end, 0, "x", 1) == NULL);
+    str_memset(end - 1025, 0, 1025);
+    end[-1] = 255;
+
+    for (size_t n = 1; n <= 1025; n++) {
+        u8 *s = end - n;
+        assert(str_memchr(s, 1, n) == NULL);
+        assert(str_memchr(s, -1, SIZE_MAX) == end - 1);
+        assert(str_memmem(s, n, end - 1, 1) == end - 1);
+        assert(str_memmem(s, n - 1, end - 1, 1) == NULL);
+
+        if (n <= 64) {
+            assert(str_memchr(s, 255, 64) == end - 1);
+        }
+
+        for (size_t i = 0; i < n; i++) {
+            s[i] = 255;
+            assert(str_memchr(s, 0x1ff, i) == NULL);
+            assert(str_memchr(s, -1, n) == s + i);
+            s[i] = 0;
+        }
+
+        end[-1] = 255;
+    }
+
+    str_memset(end - 1025, 'a', 1023);
+    end[-2] = 'b';
+    end[-1] = 0;
+    assert(str_strstr((char *)end - 1025, "aaaaab") == (char *)end - 7);
+    assert(str_strstr((char *)end - 1025, "aaaaac") == NULL);
+}
+
 static void check_edges(u8 *end) {
     assert(block > 2049 + 64);
 
@@ -245,6 +282,7 @@ int main(void) {
     s[size - 1] = 255;
     assert(str_memchr(s, 255, size - 1) == NULL);
     assert(str_memchr(s, 255, size) == s + size - 1);
+    assert(str_memmem(s, size, "\xff", 1) == s + size - 1);
     assert(str_memcmp(d, s, size - 1) == 0);
     assert(str_memcmp(d, s, size) < 0);
     assert(str_memmem(s, size, "\0\xff", 2) == s + size - 2);
@@ -270,6 +308,7 @@ int main(void) {
     d[size - 1] = 255;
     str_explicit_bzero(d, size);
     assert(d[0] == 0 && d[size - 1] == 0);
+    check_chr_edges(s + size);
     check_edges(d + size);
     check_zero_edges(d + size, str_bzero);
     check_zero_edges(d + size, str_explicit_bzero);

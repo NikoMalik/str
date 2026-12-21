@@ -194,7 +194,7 @@ two_way:
     mov rdi, r11
     xor esi, esi
     mov rdx, r14
-    call .Llocal_str_memchr
+    call qword ptr [rip + .Lslot_memchr]
     lea r11, [r11 + r14]
     test rax, rax
     cmovne r11, rax
@@ -310,48 +310,28 @@ two_way:
 .globl str_memmem
 .type str_memmem, @function
 str_memmem:
+    cmp rsi, rcx
+    jb .Lmemmem_missing
+    cmp rcx, 1
+    ja .Lstr_memmem_3
+    jb .Lmemmem_empty
+    movzx eax, byte ptr [rdx]
+    mov rdx, rsi
+    mov esi, eax
+    jmp qword ptr [rip + .Lslot_memchr]
+.Lmemmem_empty:
+    mov rax, rdi
+    ret
+.Lmemmem_missing:
+    xor eax, eax
+    ret
+.Lstr_memmem_3:
     push rbx
     push rbp
     push r12
     push r13
     push r14
     push r15
-    test rcx, rcx
-    je .Lstr_memmem_1
-    cmp rsi, rcx
-    jae .Lstr_memmem_2
-.Lstr_memmem_0:
-    xor eax, eax
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbp
-    pop rbx
-    ret
-.Lstr_memmem_1:
-    mov rax, rdi
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbp
-    pop rbx
-    ret
-.Lstr_memmem_2:
-    cmp rcx, 1
-    jne .Lstr_memmem_3
-    movzx eax, byte ptr [rdx]
-    mov rdx, rsi
-    mov esi, eax
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbp
-    pop rbx
-    jmp .Llocal_str_memchr
-.Lstr_memmem_3:
     sub rsi, rcx
     lea r10, [rdi + rsi]
     lea r9, [rcx - 1]
@@ -384,7 +364,14 @@ str_memmem:
     .balign 32
 .Lstr_memmem_6:
     cmp rcx, r9
-    jne .Lstr_memmem_19
+    je .Lstr_memmem_7
+.Lstr_memmem_19:
+    inc rdi
+    mov rax, rdi
+    cmp rdi, r10
+    jbe .Lstr_memmem_4
+.Lstr_memmem_0:
+    xor eax, eax
 .Lstr_memmem_7:
     pop r15
     pop r14
@@ -494,12 +481,6 @@ str_memmem:
     mov rax, rdi
     cmp rdi, r10
     jbe .Lstr_memmem_15
-    jmp .Lstr_memmem_0
-.Lstr_memmem_19:
-    inc rdi
-    mov rax, rdi
-    cmp rdi, r10
-    jbe .Lstr_memmem_4
     jmp .Lstr_memmem_0
 .Lstr_memmem_20:
     mov ecx, 1

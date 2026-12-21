@@ -3,8 +3,11 @@
 .globl str_memchr
 .type str_memchr, @function
 str_memchr:
-.Llocal_str_memchr:
-    jmp qword ptr [rip + .Lslot_memchr]
+    mov rax, qword ptr [rip + .Lslot_memchr]
+    lea rcx, [rip + evex512.memchr_evex512]
+    cmp rcx, rax
+    je evex512.memchr_evex512
+    jmp rax
 .size str_memchr, . - str_memchr
 
 .subsection 20
@@ -254,6 +257,10 @@ avx2.memchr_avx2:
     jne .Lavx2.memchr_avx2_2
     cmp rdx, 32
     jbe .Lavx2.memchr_avx2_6
+    lea ecx, [rdi + 32]
+    and ecx, 127
+    sub rdi, rcx
+    add rdx, rcx
     jmp chr_loop_avx2
 .Lavx2.memchr_avx2_9:
     vpcmpeqb ymm0, ymm1, ymmword ptr [rdi + r8]
@@ -379,6 +386,10 @@ avx2_jcc.memchr_avx2_jcc:
     jne .Lavx2_jcc.memchr_avx2_jcc_2
     cmp rdx, 32
     jbe .Lavx2_jcc.memchr_avx2_jcc_6
+    lea ecx, [rdi + 32]
+    and ecx, 127
+    sub rdi, rcx
+    add rdx, rcx
     jmp chr_loop_avx2
 .Lavx2_jcc.memchr_avx2_jcc_9:
     vpcmpeqb ymm0, ymm1, ymmword ptr [rdi + r8]
@@ -654,28 +665,36 @@ evex_jcc.memchr_evex512_jcc:
 .space 32, 0xcc
 .type evex512.memchr_evex512, @function
 evex512.memchr_evex512:
-    test rdx, rdx
-    je .Levex512.memchr_evex512_0
     vpbroadcastb zmm16, esi
     mov r8d, edi
     and r8d, 4095
     cmp r8d, 4032
     ja .Levex512.memchr_evex512_1
+    cmp rdx, 64
+    jbe .Levex512.memchr_evex512_4
     vpcmpeqb k0, zmm16, zmmword ptr [rdi]
     kmovq rax, k0
-    cmp rdx, 64
-    ja .Levex512.memchr_evex512_4
+    test rax, rax
+    je .Levex512.memchr_evex512_6
+    tzcnt rax, rax
+    lea rax, [rdi + rax]
+    ret
+.Levex512.memchr_evex512_4:
+    test rdx, rdx
+    je .Levex512.memchr_evex512_0
+    vpcmpeqb k0, zmm16, zmmword ptr [rdi]
+    kmovq rax, k0
     bzhi rcx, rax, rdx
     tzcnt rax, rcx
-    lea rdx, [rdi + rax]
-    xor eax, eax
-    test rcx, rcx
-    cmovne rax, rdx
+    lea rax, [rdi + rax]
+    cmovc rax, rcx
     ret
 .Levex512.memchr_evex512_0:
     xor eax, eax
     ret
 .Levex512.memchr_evex512_1:
+    test rdx, rdx
+    je .Levex512.memchr_evex512_0
     mov rax, rdi
     and rax, -64
     vpcmpeqb k0, zmm16, zmmword ptr [rax]
@@ -690,12 +709,6 @@ evex512.memchr_evex512:
     xor eax, eax
     cmp rcx, rdx
     cmovb rax, rsi
-    ret
-.Levex512.memchr_evex512_4:
-    test rax, rax
-    je .Levex512.memchr_evex512_6
-    tzcnt rax, rax
-    lea rax, [rdi + rax]
     ret
 .Levex512.memchr_evex512_5:
     mov ecx, 4096
@@ -713,21 +726,30 @@ evex512.memchr_evex512:
     sub rax, rdi
     sub rdx, rax
     vpcmpeqb k0, zmm16, zmmword ptr [rcx]
-    kmovq rax, k0
-    mov rdi, rdx
-    test rax, rax
+    kortestq k0, k0
     jne .Levex512.memchr_evex512_9
     cmp rdx, 64
     jbe .Levex512.memchr_evex512_10
-    lea rdi, [rdx - 64]
     vpcmpeqb k0, zmm16, zmmword ptr [rcx + 64]
-    kmovq rax, k0
-    test rax, rax
+    kortestq k0, k0
     jne .Levex512.memchr_evex512_11
-    cmp rdi, 64
-    jbe .Levex512.memchr_evex512_12
-    lea rdi, [rcx + 96]
-    add rdx, -96
+    cmp rdx, 128
+    jbe .Levex512.memchr_evex512_10
+    vpcmpeqb k0, zmm16, zmmword ptr [rcx + 128]
+    kortestq k0, k0
+    jne .Lchr_hit128
+    cmp rdx, 192
+    jbe .Levex512.memchr_evex512_10
+    vpcmpeqb k0, zmm16, zmmword ptr [rcx + 192]
+    kortestq k0, k0
+    jne .Lchr_hit192
+    cmp rdx, 256
+    jbe .Levex512.memchr_evex512_10
+    lea rdi, [rcx + 256]
+    and rdi, -256
+    sub rdi, 32
+    sub rcx, rdi
+    add rdx, rcx
     cmp rdx, qword ptr [rip + .Lslot_chr_cut_0]
     ja .Levex512.memchr_evex512_13
     jmp qword ptr [rip + .Lslot_chr_0]
@@ -740,7 +762,7 @@ evex512.memchr_evex512:
     lea rcx, [rcx + rax]
     jmp .Levex512.memchr_evex512_3
 .Levex512.memchr_evex512_9:
-    mov rdx, rdi
+    kmovq rax, k0
     mov rdi, rcx
     jmp .Levex512.memchr_evex512_2
 .Levex512.memchr_evex512_10:
@@ -748,10 +770,16 @@ evex512.memchr_evex512:
     ret
 .Levex512.memchr_evex512_11:
     add rcx, 64
+    sub rdx, 64
     jmp .Levex512.memchr_evex512_9
-.Levex512.memchr_evex512_12:
-    xor eax, eax
-    ret
+.Lchr_hit128:
+    sub rcx, -128
+    sub rdx, 128
+    jmp .Levex512.memchr_evex512_9
+.Lchr_hit192:
+    add rcx, 192
+    sub rdx, 192
+    jmp .Levex512.memchr_evex512_9
 .Levex512.memchr_evex512_13:
     cmp rdx, qword ptr [rip + .Lslot_chr_cut_1]
     ja .Levex512.memchr_evex512_15
@@ -1080,6 +1108,9 @@ chr_loop_evex512:
     cmovb rax, rdx
     vpbroadcastb zmm22, esi
     lea rcx, [rdi + rax]
+    lea rdx, [rdi + 32]
+    test dl, 255
+    je .Lchr_loop_evex512_3
     add rdi, 32
     mov rsi, rdi
     and rsi, -16

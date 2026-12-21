@@ -339,6 +339,12 @@ dispatch_facts:
     lea r11, [rip + .Lmempcpy_entries]
     mov r11, qword ptr [r11 + rax*8]
     mov qword ptr [rip + .Lslot_mempcpy], r11
+    lea r11, [rip + .Lmemmem_entries]
+    mov r11, qword ptr [r11 + rax*8]
+    mov qword ptr [rip + .Lslot_memmem], r11
+    lea r11, [rip + .Lstrstr_entries]
+    mov r11, qword ptr [r11 + rax*8]
+    mov qword ptr [rip + .Lslot_strstr], r11
     lea rax, [rip + str_bundles]
     mov rax, qword ptr [r10 + rax]
     mov qword ptr [rip + chosen_cfg], rax

@@ -257,7 +257,8 @@ for replay_spec, bundles in (
     ("memmem", ()),
     ("strstr", ()),
 ):
-    funcs = ",".join(proof_targets.FUNCS[replay_spec][c] for c in bundles) if bundles else f"str_{replay_spec}"
+    funcs = ",".join(proof_targets.FUNCS[replay_spec][c] for c in bundles) if bundles else ",".join(
+        f"{replay_spec}_scan_{isa}" for isa in ("sse2", "avx2", "evex", "evex512"))
     replay_commands.append(f'python3 "$0" --elf "$1" --oracle "$2" --func {funcs} --spec {replay_spec} --n 200')
 
 proof_replay = command(

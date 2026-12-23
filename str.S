@@ -15,6 +15,7 @@
 #include "asm/memchr.S"
 #include "asm/strnlen.S"
 #include "asm/copy.S"
+#include "asm/copy_ntb.S"
 #include "asm/move_nt.S"
 #include "asm/fill.S"
 #include "asm/truffle.S"

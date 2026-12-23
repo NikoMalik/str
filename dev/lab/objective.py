@@ -208,10 +208,14 @@ def cand_facts(v):
     return base.endswith('_jcc'), unit, num
 
 
+def is_nt_kernel(name):
+    return any(tag in name for tag in ('_nt_', '_nt2_', '_ntb_'))
+
+
 def rank(v, facts, order):
     jcc, unit, num = cand_facts(v)
     base = v.split('+')[0]
-    special = 1 if ('_nt_' in base or '_nt2_' in base) else 0
+    special = int(is_nt_kernel(base))
     if unit < 0:
         pref = 6
     else:

@@ -378,8 +378,11 @@ class LabTest(unittest.TestCase):
 
     def test_wide_thresholds_without_training_samples(self):
         src = rules.Sources(DEV.parent)
-        trees = rules.fit_model(src, {}, {}, [])['class']
+        model = rules.fit_model(src, {}, {}, [])
+        trees = model['class']
         bits = frozenset({'SSE42', 'AVX2', 'AVX512', 'ZMM', 'ERMS', 'FSRM', 'L3_INCL'})
+        bundles, picker = rules.extract_bundles(src, model)
+        self.assertEqual(bundles[int(picker.predict({'bits': bits}))]['name'], 'evex512')
         self.assertTrue(rules.depends_on_k(trees['fill']))
         self.assertIsNone(rules.const_for_bits(trees['copy_ob'], bits))
 
@@ -390,9 +393,11 @@ class LabTest(unittest.TestCase):
             host = {'bits': bits, 'l2_log2': log2, 'l3_log2': 24, 'l3_share_log2': 20}
             copy = trees['copy_no']
             fns, cuts = rules.compress_regimes(copy, host, 9, spill=True)
-            self.assertEqual(cuts, [1 << (log2 - 7), 1 << 20])
+            self.assertEqual(cuts, [1 << (log2 - 7), 1 << 21])
             self.assertEqual(fns, ['copy_of_loop_evex512', 'copy_no_rep_avx2', 'copy_no_nt2_evex512'])
-            self.assertEqual(copy.predict(host, 21), 'copy_no_nt2_evex512')
+            self.assertEqual(copy.predict(host, 20), 'copy_no_rep_avx2')
+            for k in range(21, 64):
+                self.assertEqual(copy.predict(host, k), 'copy_no_nt2_evex512')
             forward = trees['copy_of']
             for k, mode in ((log2 - 8, 'loop'), (log2 - 7, 'rep'), (log2 - 4, 'rep'),
                             (log2 - 3, 'loop'), (20, 'loop'), (21, 'rep'), (22, 'rep'), (23, 'nt')):
@@ -421,8 +426,8 @@ class LabTest(unittest.TestCase):
             self.assertEqual(cuts[0], 1 << (log2 - 2))
             self.assertEqual(fns[:2], ['copy_ob_loop_evex512', 'copy_ob_nt_evex512'])
             fns, cuts = rules.compress_regimes(trees['chr'], host, 9)
-            self.assertEqual(cuts[0], 1 << log2)
-            self.assertEqual(fns[:2], ['chr_loop_evex512', 'chr_loop_evex'])
+            self.assertEqual(cuts, [(1 << 64) - 1] * rules.STR_CUTS)
+            self.assertEqual(fns, ['chr_loop_evex512'] * rules.STR_REGIMES)
             fns, cuts = rules.compress_regimes(trees['fill'], host, 9)
             self.assertEqual(cuts[0], 1 << (log2 - 2))
             self.assertEqual(fns[:2], ['fill_loop_evex512', 'fill_nt_evex512'])
@@ -640,6 +645,7 @@ class LabTest(unittest.TestCase):
         check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(extra_cand=('memcpy', 'memcpy_old'))), 'extra/obsolete candidate')
         check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(drop_cand=('memcpy', 'memcpy_avx2'))), 'missing new candidate')
         check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(drop_cand=('copy_ob.23', 'copy_ob_nt_avx2'))), 'missing new candidate')
+        check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(drop_cand=('copy_no.23', 'copy_no_ntb_avx2'))), 'missing new candidate')
         check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(drop_t_cand=('copy_no.12', 'copy_no_rep_sse2'))), 'disconnected/incomplete T pairs')
         check_fail(lambda p: (p / 'test-host.txt').write_text(render_run(bad_skip='cmp.15')), 'required slot\\(s\\) skipped')
 

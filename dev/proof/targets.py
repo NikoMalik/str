@@ -38,6 +38,8 @@ FUNCS = {
     'strcpy_long': kernels('strcpy_long', evex='evex'),
     # Representative loops. The runtime table also selects other kernels by size.
     'copy_no': {**kernels('copy_no_loop', evex='avx2'), 'evex512': 'copy_ob_loop_evex512'},
+    'copy_no_ntb': {c: 'copy_no_ntb_' + isa for c, isa in (
+        ('base', 'sse2'), ('avx2', 'avx2'), ('evex', 'evex'), ('evex512', 'evex512'))},
     'fill_large': kernels('fill_loop', evex='evex', evex512='evex'),
     'memcmp_large': kernels('cmp_loop'),
     'memchr_large': kernels('chr_loop'),
@@ -52,6 +54,7 @@ SPLIT = {
 }
 
 KERNEL_LO = {
+    **{func: 9 for func in FUNCS['copy_no_ntb'].values()},
     'copy_no_loop_sse2': 9,
     'copy_no_loop_avx2': 9,
     'copy_ob_loop_evex512': 9,
@@ -108,7 +111,7 @@ SLOW = (
     'strspn', 'strcspn', 'strcpy_long', 'strcmp_tail', 'strcmp', 'strcpy',
     'memchr', 'strnlen', 'memcmp', 'strspn_long', 'strcspn_long', 'strcat',
     'memmove', 'memcpy', 'memset', 'strlen', 'truffle_scan', 'truffle_scan32',
-    'memchr_large', 'strnlen_large', 'memcmp_large', 'copy_no',
+    'memchr_large', 'strnlen_large', 'memcmp_large', 'copy_no', 'copy_no_ntb',
     'strlen_tail', 'fill_large',
 )
 
@@ -147,9 +150,12 @@ SMOKE = (
     ('copy_ob_loop_evex512', 'copy_ob_loop_evex512', 'copy_ob', ('--max', '640', '--class-lo', '9', '--align', '0')),
     ('copy_of_nt_evex512', 'copy_of_nt_evex512', 'copy_of', ('--max', '640', '--class-lo', '9', '--align', '0')),
     ('copy_ob_nt_evex512', 'copy_ob_nt_evex512', 'copy_ob', ('--max', '640', '--class-lo', '9', '--align', '0')),
+    ('copy_no_ntb_evex512', 'copy_no_ntb_evex512', 'copy_no', ('--max', '640', '--class-lo', '9', '--align', '0')),
     ('copy_no_back_evex512', 'copy_ob_loop_evex512', 'copy_no', ('--induct', '--class-lo', '9', '--classes', '1')),
     ('fill_nt_evex512', 'fill_nt_evex512', 'fill_large', ('--induct', '--class-lo', '9', '--align', '0')),
     ('fill_loop_evex', 'fill_loop_evex', 'fill_large', ('--induct', '--class-lo', '9', '--align', '0')),
+    ('entry_memcpy', 'str_memcpy', 'memcpy_entry', ('--induct', '--classes', '1')),
+    ('entry_memmove', 'str_memmove', 'memmove_entry', ('--induct', '--classes', '1')),
     ('derived_bcmp', 'str_bcmp', 'bcmp', ('--induct', '--classes', '1')),
     ('derived_bcopy', 'str_bcopy', 'bcopy', ('--induct', '--classes', '1')),
     ('derived_mempcpy', 'str_mempcpy', 'mempcpy', ('--induct', '--classes', '1')),

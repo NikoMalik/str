@@ -36,8 +36,14 @@ directions at a protected page boundary. It checks `memcpy`, `mempcpy` and
 255, 256 or 257 bytes above the source at all 64 destination alignments.
 It also tests those copies and `bcopy` for lengths 0 through 1025 at a guard page, including both
 directions of overlap for `bcopy` with offsets 0 through 65.
-For disjoint copies it checks the byte before, at and after the 8 KiB,
-1 MiB and 2 MiB size thresholds with a guard page after either buffer.
+For lengths 0 through 65 and 513 through 1025 it tests both directions
+of `memmove` with offsets 1 through 63.
+For disjoint copies it checks lengths one byte below, at and one byte above
+4 KiB, 8 KiB, 1 MiB, 2 MiB and 4 MiB with a guard page after either buffer.
+The last 6 MiB of each mapping have distinct storage.
+For `memcmp` it moves the first mismatch across each test length and
+checks both argument orders with an opposite mismatch at the last byte
+
 Native replay and symbolic proofs cover the individual kernels separately
 
 `prove_symbolic` runs `proof_check_assembly`, links the assembly archive with `ld.lld`,
@@ -48,11 +54,18 @@ The machine-code prover requires Z3 and can also use Bitwuzla. The smoke
 cases include bounded checks, individual alignments and unbounded proofs
 by induction. See `targets.py` for the precise scope of each case.
 
-The `mempcpy` and `bcopy` proofs explore the initial `mempcpy` slot and
-each distinct target in the seven linked dispatch entries. They check
-the active bytes of masked reads against the source range. Larger copies
-use the contracts of `memcpy`, `copy_no` or `memmove` after checking their
-arguments
+The `entry_memcpy` and `entry_memmove` proofs check reads against the source
+range for lengths up to 64 bytes, including zero. For longer copies the
+public entries must pass the original pointers and length to their own
+dispatch slots. For `memcpy` the prover leaves the low byte of
+`chosen_cfg.needs` symbolic so both the SSE2 and EVEX paths for 33 through
+64 bytes are checked. `dev/lab/check_dispatch.py` checks the AVX512 flag
+of each selected bundle against the input CPU flags
+
+The `derived_mempcpy` and `derived_bcopy` proofs explore
+the initial `mempcpy` slot and each distinct target in the seven linked
+dispatch entries. They check the active bytes of masked reads against
+the source range
 
 The EVEX512 checks for `memcpy`, `mempcpy` and `memmove` follow the shared
 16-register copy for 513 through 1024 bytes and check each return pointer.
@@ -60,7 +73,19 @@ For larger disjoint copies the checks follow both inline `rep movsb`
 paths, including the saved first cache line for unaligned destinations.
 A direct branch to `copy_ob_loop_evex512` requires disjoint buffers and
 more than 512 bytes. The `copy_no_back_evex512` proof checks the loop
-under those conditions for every alignment and length. Indirect jumps
+under those conditions for every alignment and length.
+The smoke suite checks `copy_no_ntb_evex512` up to 640 bytes. The extended graph covers
+all four variants and the EVEX512 comparison loop
+
+```fish
+./build -j2 proof_copy_no_ntb_base proof_copy_no_ntb_avx2 proof_copy_no_ntb_evex proof_copy_no_ntb_evex512 proof_memcmp_large_evex512
+```
+
+The four `copy_no_ntb` checks track two written ranges, one from each
+end of the destination. Each iteration must add 64 bytes to each range.
+When the pointers meet, the kernel copies the remaining cache line
+before the final fence. The return check includes both ranges and the
+stores outside the loop. Indirect jumps
 through `copy_ob` still require backward overlap.
 The `memset_evex512` check covers the unrolled stores through 2048 bytes.
 For transfers to a kernel the proofs check the arguments against its

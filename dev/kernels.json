@@ -53,6 +53,7 @@
   "copy_ob_loop_sse2": "sse2",
   "copy_ob_nt_sse2": "sse2",
   "copy_no_nt_sse2": "sse2",
+  "copy_no_ntb_sse2": "sse2",
   "fill_rep": "sse2",
   "fill_loop_sse2": "sse2",
   "fill_nt_sse2": "sse2",
@@ -97,6 +98,7 @@
   "copy_ob_nt_avx2": "avx2",
   "copy_no_nt_avx2": "avx2",
   "copy_no_nt2_avx2": "avx2",
+  "copy_no_ntb_avx2": "avx2",
   "fill_loop_avx2": "avx2",
   "fill_nt_avx2": "avx2",
   "memset_avx2": "avx2",
@@ -125,6 +127,7 @@
   "copy_ob_loop_evex": "evex",
   "copy_ob_nt_evex": "evex",
   "copy_no_nt_evex": "evex",
+  "copy_no_ntb_evex": "evex",
   "fill_loop_evex": "evex",
   "memset_evex": "evex",
   "strcat_evex": "evex",
@@ -146,6 +149,7 @@
   "copy_ob_nt_evex512": "evex512",
   "copy_no_nt_evex512": "evex512",
   "copy_no_nt2_evex512": "evex512",
+  "copy_no_ntb_evex512": "evex512",
   "fill_loop_evex512": "evex512",
   "fill_nt_evex512": "evex512",
   "memset_evex512": "evex512",
@@ -181,6 +185,11 @@
     63
    ],
    [
+    "copy_no_ntb_sse2",
+    9,
+    63
+   ],
+   [
     "copy_no_rep_avx2",
     9,
     63
@@ -201,12 +210,22 @@
     63
    ],
    [
+    "copy_no_ntb_avx2",
+    9,
+    63
+   ],
+   [
     "copy_no_loop_evex",
     9,
     63
    ],
    [
     "copy_no_nt_evex",
+    9,
+    63
+   ],
+   [
+    "copy_no_ntb_evex",
     9,
     63
    ],
@@ -222,6 +241,11 @@
    ],
    [
     "copy_no_nt2_evex512",
+    9,
+    63
+   ],
+   [
+    "copy_no_ntb_evex512",
     9,
     63
    ]

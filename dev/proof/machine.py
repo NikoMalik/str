@@ -366,6 +366,9 @@ def load(m, st, addr, n, rip, conds=None):
     if sec is not None and not sec.flags & 1:
         return [const(8, m.image.byte(addr.val + i)) for i in range(n)]
     if sec is not None:
+        cfg = getattr(m.image, 'symbols', {}).get('chosen_cfg')
+        if cfg is not None and addr.val == cfg + 8 and n == 1:
+            return [var('chosen_needs', 8) if st.cmem is None else const(8, m.image.byte(addr.val))]
         for name in ('copy_no_cut_2', 'copy_of_cut_2', 'copy_of_cut_3'):
             cut = getattr(m.image, 'symbols', {}).get(name)
             if cut is not None and cut <= addr.val and addr.val + n <= cut + 8:

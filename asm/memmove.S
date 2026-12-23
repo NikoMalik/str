@@ -1,3 +1,32 @@
+.macro copy_short dst, src, large, return_end
+    cmp rdx, 64
+    ja \large
+    lea rax, [rip + .Lmempcpy_evex512]
+    cmp qword ptr [rip + .Lslot_mempcpy], rax
+    jne .Lplain\@
+    cmp rdx, 32
+    jbe .Lmasked\@
+    vmovdqu64 ymm16, ymmword ptr [\src]
+    vmovdqu64 ymm17, ymmword ptr [\src + rdx - 32]
+    vmovdqu64 ymmword ptr [\dst], ymm16
+    vmovdqu64 ymmword ptr [\dst + rdx - 32], ymm17
+    jmp .Ldone\@
+.Lmasked\@:
+    mov ecx, -1
+    bzhi ecx, ecx, edx
+    kmovd k1, ecx
+    vmovdqu8 ymm16{k1}{z}, ymmword ptr [\src]
+    vmovdqu8 ymmword ptr [\dst]{k1}, ymm16
+.Ldone\@:
+.if \return_end
+    lea rax, [rdi + rdx]
+.else
+    mov rax, \dst
+.endif
+    ret
+.Lplain\@:
+.endm
+
 .macro move_forward_tail
     cmp rdx, qword ptr [rip + copy_of_cut_2]
     ja 1f

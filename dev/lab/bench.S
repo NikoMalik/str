@@ -39,6 +39,7 @@ str_kernels:
     variants copy_no_loop_\isa, \needs, 0, 9, 0
     variants copy_no_nt_\isa, \needs, 0, 9, 0
     variants copy_no_nt2_\isa, \needs, 0, 9, 0
+    variants copy_no_ntb_\isa, \needs, 0, 9, 0
     variants copy_of_rep_\isa, \needs, 1, 9, 0
     variants copy_of_loop_\isa, \needs, 1, 9, 0
     variants copy_of_nt_\isa, \needs, 1, 9, 0

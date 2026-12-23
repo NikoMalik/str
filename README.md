@@ -64,6 +64,15 @@ and `tables.S` contains the dispatch table, bundles and constants.
 Numbered assembler subsections keep the measured function order across
 source files. Padding preserves entry alignment and the JCC workaround
 
+`memcpy` handles up to 7 bytes first. It skips memory accesses for zero,
+copies one byte for length 1 and uses a word and the last byte for lengths
+2 and 3. For lengths 4 through 7 it copies the first and last 4 bytes,
+lengths 8 through 15 use the first and last 8 bytes
+
+For lengths 33 through 64, `memcpy` uses two YMM loads and stores on EVEX
+and EVEX512. Other bundles and calls before dispatch use the SSE2 block
+with four XMM loads and stores
+
 The EVEX512 bundle uses a masked load and store for `mempcpy` and `bcopy`
 up to 32 bytes. For 33 to 64 bytes it loads both ends before writing
 either one, so `bcopy` also handles overlapping ranges
@@ -92,11 +101,11 @@ On CPUs with ZMM, ERMS, FSRM and an inclusive L3 cache, backward
 overlapping moves above 512 bytes use 64-byte vectors. With a 512 KiB L2
 and a 12 MiB L3, the following thresholds apply
 
-- Non-overlapping copies on non-AMD CPUs use four ranges above 1024
-  bytes. With a 1 MiB L3 share, the ZMM loop runs through 8 KiB, then
-  `rep movsb` through 1 MiB, the ZMM loop through 2 MiB and streaming
-  stores above 2 MiB. The cuts are L2 / 64, the L3 share and twice
-  the L3 share. When the second slot selects
+- Non-overlapping copies on non-AMD CPUs use three ranges above 1024
+  bytes. With a 1 MiB L3 share, the ZMM loop runs through 4 KiB, then
+  `rep movsb` through 2 MiB and `copy_no_nt2` for all larger copies.
+  The cuts are L2 / 128 and twice the L3 share. Fleet still benchmarks
+  `copy_no_ntb` as a candidate. When the second slot selects
   `copy_no_rep_avx2`, EVEX512 shares this path across `memcpy`, `mempcpy`
   and non-overlapping `memmove`. If the low 32 bits of `dst - src` are
   in 1..255, it copies backwards with 64-byte vectors to avoid a slow
@@ -105,16 +114,15 @@ and a 12 MiB L3, the following thresholds apply
   destination goes straight to `rep movsb`. For an unaligned destination,
   it saves the first 64 bytes in one ZMM register, copies from the next
   cache line and writes the saved bytes last
-- Forward overlapping moves on non-AMD CPUs use four ranges above 1024
+- Forward overlapping moves on non-AMD CPUs use five ranges above 1024
   bytes. With a 1 MiB L3 share, the ZMM loop runs through 4 KiB, then
-  `rep movsb` through 64 KiB, the ZMM loop through 4 MiB and `rep movsb`
-  above 4 MiB. The cuts are L2 / 128, L2 / 8 and 4 * the L3 share.
-  The second range shares the destination alignment code with `memcpy`.
-  Gaps below 64 bytes use the ZMM loop in both `rep movsb` ranges
-- `memchr` switches to 32-byte vectors when the remaining scan exceeds
-  16 MiB, computed as `1 << l3_log2`
+  `rep movsb` through 64 KiB, the ZMM loop through 2 MiB and `rep movsb`
+  through 8 MiB. Larger moves use streaming stores for gaps of at least
+  256 bytes. The second range shares the destination alignment code with
+  `memcpy` for gaps of at least 64 bytes
+- `memchr` keeps 64-byte vectors for long scans even beyond the L3 cache
 - Fills switch to `rep stosb` above 4 KiB and to streaming stores
-  above 8 MiB, computed as `1 << (l3_log2 - 1)`
+  above 4 MiB, computed as `1 << (l3_log2 - 2)`
 
 Other CPUs use rules from the GitHub runner measurements
 
@@ -160,8 +168,8 @@ python3 dev/proof/report.py --check-smoke
 
 `libstr` assembles `.build/libstr.o` and archives it in `.build/libstr.a`.
 `proof_large` checks the 4 GiB boundary on Linux with guard pages. The
-middle of each mapping reuses a 2 MiB block, with separate first and last
-blocks. This checks lengths and end accesses with little physical memory
+middle of each mapping reuses a 2 MiB block. The first 2 MiB and the last
+6 MiB have their own storage so tests around 4 MiB can use distinct data
 
 Run the [built-in benchmarks](dev/lab/README.md) against the host static glibc
 

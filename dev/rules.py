@@ -116,10 +116,11 @@ MODE_NEEDS = {
     'rep': frozenset({'ERMS'}),
     'nt': frozenset(),
     'nt2': frozenset({'AVX2'}),
+    'ntb': frozenset(),
     'w256': frozenset(),
     'w512': frozenset(),
 }
-MODE_PRIOR_RANK = {'loop': 0, 'w512': 0, 'w256': 1, 'rep': 2, 'nt': 3, 'nt2': 4}
+MODE_PRIOR_RANK = {'loop': 0, 'w512': 0, 'w256': 1, 'rep': 2, 'nt': 3, 'nt2': 4, 'ntb': 5}
 
 # ANSI colors for --raw / --smooth terminal views (1 char per bucket, no emoji).
 ANSI_RESET = '\033[0m'
@@ -140,6 +141,8 @@ def kernel_mode(fam, name):
         return 'w512' if name.endswith('_evex512') else 'w256'
     if '_rep' in name:
         return 'rep'
+    if '_ntb_' in name:
+        return 'ntb'
     if '_nt2_' in name:
         return 'nt2'
     if '_nt_' in name:
@@ -184,7 +187,7 @@ class Sources:
         self.base_needs = {}
         for name, unit in self.unit.items():
             needs = set(UNITS[unit])
-            if unit == 'evex512' and name.startswith(ZMM_STORE_PREFIXES) and '_nt_' not in name and '_nt2_' not in name:
+            if unit == 'evex512' and name.startswith(ZMM_STORE_PREFIXES) and not objective.is_nt_kernel(name):
                 needs.add('ZMM')
             if '_rep' in name:
                 needs.add('ERMS')
@@ -483,11 +486,11 @@ def canonical_rank(cand, known_bits, is_param=False, param_name=None):
         return (cand != default, 0 if cand == str(objective.NEVER) else 1, int(cand))
     u = isa_of_kernel(cand)
     u_ord = {'evex512': 0, 'evex': 1, 'avx2': 2, 'sse42': 3, 'sse2': 4, 'rep': 5}
-    if 'ZMM' not in known_bits and cand.startswith(ZMM_STORE_PREFIXES) and '_nt_' not in cand and '_nt2_' not in cand:
+    if 'ZMM' not in known_bits and cand.startswith(ZMM_STORE_PREFIXES) and not objective.is_nt_kernel(cand):
         u_ord['evex'] = 0
         u_ord['evex512'] = 1
     is_flags = 1 if cand.endswith('_flags') else 0
-    is_nt = 1 if ('_nt_' in cand or '_nt2_' in cand) else 0
+    is_nt = int(objective.is_nt_kernel(cand))
     return (is_nt, u_ord.get(u, 6), is_flags, cand)
 
 
@@ -839,7 +842,7 @@ def resolve_mode_isa_map(fam, gcands, cand_needs, hosts, wls, train_machines, ge
                     if rel_machines:
                         other = next(c for c in evex_cands if c != canon)
                         # Focus on buckets where this mode is relevant (all buckets for loop; k>=20 for nt).
-                        k_lo = 20 if mode in ('nt', 'nt2') else gen_lo
+                        k_lo = 20 if mode in ('nt', 'nt2', 'ntb') else gen_lo
                         mach_means, mach_vars = [], []
                         for m in rel_machines:
                             wsum, wd = 0.0, 0.0
@@ -963,7 +966,7 @@ def smooth_family_dp(fam, ks, host, wls_m, legal_modes, tier_choice,
         tie = 0.0008 * MODE_PRIOR_RANK.get(mode, 5) * L
         return max(L * pool_lcb, blcb_sum) + tie
 
-    size_rank = {'loop': 0, 'rep': 1, 'nt': 2, 'nt2': 2}
+    size_rank = {'loop': 0, 'rep': 1, 'nt': 2, 'nt2': 2, 'ntb': 2}
     n = len(valid_ks)
     dp = [{} for _ in range(n + 1)]
     dp[0][(0, None)] = (0.0, 0, None)
@@ -1169,7 +1172,7 @@ def fit_mode_tree(fam, samples, hosts, all_modes, lam, max_depth=4, min_hw_machi
     # the subtrees, larger k must never revert backward in loop (0) <= rep (1) <= nt (2).
     # This prevents both nt -> cached reversals and synthetic-CPU oscillations (e.g. AMD+L3_INCL
     # going loop -> rep -> loop -> nt and exceeding STR_REGIMES=3).
-    size_rank = {'loop': 0, 'rep': 1, 'nt': 2, 'nt2': 2}
+    size_rank = {'loop': 0, 'rep': 1, 'nt': 2, 'nt2': 2, 'ntb': 2}
 
     def tree_hw_bits(node):
         if node.choice is not None:
@@ -1421,7 +1424,7 @@ def fit_model(src, hosts, wls, train_machines):
         if 'copy_of_loop_evex512' in src.base_needs:
             no_loop = Node(pred=('bit', 'ZMM'), yes=Node(choice='copy_of_loop_evex512', known_bits={'ZMM'}), no=no_loop)
         no_mode = {m: compose_mode_and_isa(Node(choice=m), isa_by_fam['copy_no'], known_bits=fsrm_bits) for m in ('nt2', 'rep')}
-        wide_copy = Node(pred=('cache_ge', 'l3_share_log2', 0), yes=no_mode['nt2'], no=Node(
+        wide_copy = Node(pred=('cache_ge', 'l3_share_log2', 1), yes=no_mode['nt2'], no=Node(
             pred=('cache_ge', 'l2_log2', -7), yes=no_mode['rep'], no=no_loop))
         other_copy = Node(pred=('cache_ge', 'l3_share_log2', 2), yes=no_mode['nt2'], no=Node(
             pred=('cache_ge', 'l2_log2', -7), yes=no_mode['rep'], no=no_loop))
@@ -1470,10 +1473,8 @@ def fit_model(src, hosts, wls, train_machines):
                     pred=('cache_ge', 'l2_log2', -7), yes=amd_rep, no=zmm)))
             class_trees['copy_no'] = Node(pred=amd_wide_l3, yes=amd_copy, no=class_trees['copy_no'])
             class_trees['copy_of'] = Node(pred=amd_wide_l3, yes=amd_forward, no=class_trees['copy_of'])
-    if {'chr_loop_evex512', 'chr_loop_evex'} <= src.base_needs.keys():
-        scan = Node(pred=('cache_ge', 'l3_log2', 0),
-                    yes=Node(choice='chr_loop_evex', known_bits={'AVX512'}),
-                    no=Node(choice='chr_loop_evex512', known_bits={'AVX512'}))
+    if 'chr_loop_evex512' in src.base_needs:
+        scan = Node(choice='chr_loop_evex512', known_bits={'AVX512'})
         class_trees['chr'] = Node(pred=wide, yes=scan, no=class_trees['chr'])
     if 'copy_ob_loop_evex512' in src.base_needs:
         backward = Node(choice='copy_ob_loop_evex512', known_bits={'ZMM'})
@@ -1684,7 +1685,7 @@ def extract_bundles(src, model):
         fixed = {}
         for fam in BUNDLE_FIXED_FAMILIES:
             if fam in class_trees:
-                c = const_for_bits(class_trees[fam], bits)
+                c = None if fam == 'chr' and 'AVX512' in bits else const_for_bits(class_trees[fam], bits)
                 fixed[fam + '_fixed'] = (c + ('_jcc' if jcc else '')) if c is not None else None
         fixed_key = tuple(fixed.get(fam + '_fixed') for fam in BUNDLE_FIXED_FAMILIES)
         key = (fns, params, fixed_key, jcc)
@@ -1803,11 +1804,10 @@ def validate_run(src, run, host_wls=None):
     bits = {name for name, val in src.bits.items() if run.facts & val}
     is_jcc = 'JCC' in bits
     exp_map = src.expected_slots(bits)
-    move_nt = ('copy_of_nt_', 'copy_ob_nt_')
-    if not any(c.startswith(move_nt) for cs in run.cands.values() for c in cs):
-        for slot, names in exp_map.items():
-            if slot.startswith(('copy_of.', 'copy_ob.')):
-                exp_map[slot] = {c for c in names if not c.startswith(move_nt)}
+    for group in (('copy_of_nt_', 'copy_ob_nt_'), ('copy_no_ntb_',)):
+        if not any(c.startswith(group) for cs in run.cands.values() for c in cs):
+            for slot, names in exp_map.items():
+                exp_map[slot] = {c for c in names if not c.startswith(group)}
 
     if host_wls is None:
         try:
@@ -2014,6 +2014,8 @@ def _char_of_kernel(name):
     isa = isa_of_kernel(name)
     if name.endswith('_rep'):
         return 'rep', 'R'
+    if '_ntb_' in name:
+        return isa, 'B'
     if '_nt2_' in name:
         return isa, '2'
     if '_nt_' in name:

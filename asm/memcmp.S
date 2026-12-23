@@ -962,52 +962,52 @@ cmp_loop_evex512:
     sub eax, ecx
     ret
 .Lcmp_loop_evex512_1:
-    mov ecx, edi
-    and ecx, 63
-    mov eax, 64
-    sub rax, rcx
-    jmp .Lcmp_loop_evex512_3
-    .balign 16
+    mov eax, edi
+    and eax, 63
+    mov ecx, 64
+    sub rcx, rax
+    lea rax, [rdx - 256]
+    cmp rcx, rax
+    jae .Lcmp_loop_evex512_3
+    .balign 64
 .Lcmp_loop_evex512_2:
-    vmovdqa64 zmm16, zmmword ptr [rdi + rax]
-    vpxord zmm20, zmm16, zmmword ptr [rsi + rax]
-    vmovdqa64 zmm16, zmmword ptr [rdi + rax + 64]
-    vpxord zmm19, zmm16, zmmword ptr [rsi + rax + 64]
-    vmovdqa64 zmm16, zmmword ptr [rdi + rax + 128]
-    vpxord zmm18, zmm16, zmmword ptr [rsi + rax + 128]
-    vmovdqa64 zmm16, zmmword ptr [rdi + rax + 192]
-    vpxord zmm17, zmm16, zmmword ptr [rsi + rax + 192]
+    vmovdqu64 zmm16, zmmword ptr [rsi + rcx]
+    vpxord zmm20, zmm16, zmmword ptr [rdi + rcx]
+    vmovdqu64 zmm16, zmmword ptr [rsi + rcx + 64]
+    vpxord zmm19, zmm16, zmmword ptr [rdi + rcx + 64]
+    vmovdqu64 zmm16, zmmword ptr [rsi + rcx + 128]
+    vpxord zmm18, zmm16, zmmword ptr [rdi + rcx + 128]
+    vmovdqu64 zmm16, zmmword ptr [rsi + rcx + 192]
+    vpxord zmm17, zmm16, zmmword ptr [rdi + rcx + 192]
     vpord zmm16, zmm18, zmm17
     vpternlogd zmm16, zmm19, zmm20, 254
     vptestmb k0, zmm16, zmm16
     kortestq k0, k0
     jne .Lcmp_loop_evex512_7
-    mov rax, rcx
-.Lcmp_loop_evex512_3:
-    lea rcx, [rax + 256]
-    cmp rcx, rdx
+    add rcx, 256
+    cmp rcx, rax
     jb .Lcmp_loop_evex512_2
-    vmovdqu64 zmm16, zmmword ptr [rdi + rdx - 256]
-    vpxord zmm20, zmm16, zmmword ptr [rsi + rdx - 256]
-    vmovdqu64 zmm16, zmmword ptr [rdi + rdx - 192]
-    vpxord zmm19, zmm16, zmmword ptr [rsi + rdx - 192]
-    vmovdqu64 zmm16, zmmword ptr [rdi + rdx - 128]
-    vpxord zmm18, zmm16, zmmword ptr [rsi + rdx - 128]
-    vmovdqu64 zmm16, zmmword ptr [rdi + rdx - 64]
-    vpxord zmm17, zmm16, zmmword ptr [rsi + rdx - 64]
+.Lcmp_loop_evex512_3:
+    vmovdqu64 zmm16, zmmword ptr [rsi + rax]
+    vpxord zmm20, zmm16, zmmword ptr [rdi + rax]
+    vmovdqu64 zmm16, zmmword ptr [rsi + rax + 64]
+    vpxord zmm19, zmm16, zmmword ptr [rdi + rax + 64]
+    vmovdqu64 zmm16, zmmword ptr [rsi + rax + 128]
+    vpxord zmm18, zmm16, zmmword ptr [rdi + rax + 128]
+    vmovdqu64 zmm16, zmmword ptr [rsi + rax + 192]
+    vpxord zmm17, zmm16, zmmword ptr [rdi + rax + 192]
     vpord zmm16, zmm18, zmm17
     vpternlogd zmm16, zmm19, zmm20, 254
     vptestmb k0, zmm16, zmm16
-    lea rax, [rdx - 256]
     kortestq k0, k0
-    je .Lcmp_loop_evex512_8
+    je .Lcmp_loop_evex512_9
     vptestmb k0, zmm20, zmm20
     kmovq rcx, k0
     test rcx, rcx
-    je .Lcmp_loop_evex512_9
-    tzcnt rcx, rcx
+    je .Lcmp_loop_evex512_10
+    tzcnt rdx, rcx
 .Lcmp_loop_evex512_4:
-    lea rcx, [rax + rcx]
+    lea rcx, [rax + rdx]
     jmp .Lcmp_loop_evex512_0
 .Lcmp_loop_evex512_5:
     vmovdqu64 zmm16, zmmword ptr [rdi + rdx - 128]
@@ -1015,29 +1015,31 @@ cmp_loop_evex512:
     kmovq rcx, k0
     lea rax, [rdx - 128]
     test rcx, rcx
-    je .Lcmp_loop_evex512_10
+    je .Lcmp_loop_evex512_11
 .Lcmp_loop_evex512_6:
-    tzcnt rcx, rcx
+    tzcnt rdx, rcx
     jmp .Lcmp_loop_evex512_4
 .Lcmp_loop_evex512_7:
     vptestmb k0, zmm20, zmm20
-    kmovq rcx, k0
-    test rcx, rcx
-    je .Lcmp_loop_evex512_11
-    tzcnt rcx, rcx
-    jmp .Lcmp_loop_evex512_4
+    kmovq rax, k0
+    test rax, rax
+    je .Lcmp_loop_evex512_12
+    tzcnt rdx, rax
 .Lcmp_loop_evex512_8:
+    mov rax, rcx
+    jmp .Lcmp_loop_evex512_4
+.Lcmp_loop_evex512_9:
     xor eax, eax
     ret
-.Lcmp_loop_evex512_9:
+.Lcmp_loop_evex512_10:
     vptestmb k0, zmm19, zmm19
     kmovq rcx, k0
     test rcx, rcx
-    je .Lcmp_loop_evex512_12
+    je .Lcmp_loop_evex512_13
     tzcnt rcx, rcx
-    add rcx, 64
+    lea rdx, [rcx + 64]
     jmp .Lcmp_loop_evex512_4
-.Lcmp_loop_evex512_10:
+.Lcmp_loop_evex512_11:
     vmovdqu64 zmm16, zmmword ptr [rdi + rdx - 64]
     vpcmpnequb k0, zmm16, zmmword ptr [rsi + rdx - 64]
     kmovq rcx, k0
@@ -1046,42 +1048,42 @@ cmp_loop_evex512:
     jne .Lcmp_loop_evex512_6
     xor eax, eax
     ret
-.Lcmp_loop_evex512_11:
-    vptestmb k0, zmm19, zmm19
-    kmovq rcx, k0
-    test rcx, rcx
-    je .Lcmp_loop_evex512_13
-    tzcnt rcx, rcx
-    add rcx, 64
-    jmp .Lcmp_loop_evex512_4
 .Lcmp_loop_evex512_12:
-    vptestmb k0, zmm18, zmm18
-    kmovq rcx, k0
-    test rcx, rcx
+    vptestmb k0, zmm19, zmm19
+    kmovq rax, k0
+    test rax, rax
     je .Lcmp_loop_evex512_14
-    tzcnt rcx, rcx
-    sub rcx, -128
-    jmp .Lcmp_loop_evex512_4
+    tzcnt rax, rax
+    lea rdx, [rax + 64]
+    jmp .Lcmp_loop_evex512_8
 .Lcmp_loop_evex512_13:
     vptestmb k0, zmm18, zmm18
     kmovq rcx, k0
     test rcx, rcx
     je .Lcmp_loop_evex512_15
     tzcnt rcx, rcx
-    sub rcx, -128
+    lea rdx, [rcx + 128]
     jmp .Lcmp_loop_evex512_4
 .Lcmp_loop_evex512_14:
-    vptestmb k0, zmm17, zmm17
-    kmovq rcx, k0
-    tzcnt rcx, rcx
-    add rcx, 192
-    jmp .Lcmp_loop_evex512_4
+    vptestmb k0, zmm18, zmm18
+    kmovq rax, k0
+    test rax, rax
+    je .Lcmp_loop_evex512_16
+    tzcnt rax, rax
+    lea rdx, [rax + 128]
+    jmp .Lcmp_loop_evex512_8
 .Lcmp_loop_evex512_15:
     vptestmb k0, zmm17, zmm17
     kmovq rcx, k0
     tzcnt rcx, rcx
-    add rcx, 192
+    lea rdx, [rcx + 192]
     jmp .Lcmp_loop_evex512_4
+.Lcmp_loop_evex512_16:
+    vptestmb k0, zmm17, zmm17
+    kmovq rax, k0
+    tzcnt rax, rax
+    lea rdx, [rax + 192]
+    jmp .Lcmp_loop_evex512_8
 .size cmp_loop_evex512, . - cmp_loop_evex512
 
 .subsection 163

@@ -2263,6 +2263,15 @@ class CopyWrapper:
                 for name, reg, arg in (('d', 'rdi', self.d), ('s', 'rsi', self.s), ('n', 'rdx', self.n))]
 
 
+class MemcpyEntry(Copy):
+    table_slots = ('memcpy',)
+    early = CopyWrapper.early
+
+
+class MemmoveEntry(CopyWrapper, Move):
+    table_slots = ('memmove',)
+
+
 class OverBcopy(CopyWrapper, Move):
     table_slots = ()
 
@@ -2488,7 +2497,8 @@ class OverStrtok(OverStrtokR):
 
 SPECS = {'strlen': Strlen, 'strlen_tail': StrlenTail, 'memchr': Memchr, 'memchr_large': MemchrLarge, 'strnlen': Strnlen, 'strnlen_large': StrnlenLarge,
          'memset': Fill, 'fill_large': FillLarge, 'memcpy': Copy,
-         'memmove': Move, 'copy_large': CopyLarge, 'copy_no': CopyNo, 'copy_of': CopyOf, 'copy_ob': CopyOb,
+         'memcpy_entry': MemcpyEntry, 'memmove_entry': MemmoveEntry,
+         'memmove': Move, 'copy_large': CopyLarge, 'copy_no': CopyNo, 'copy_no_ntb': CopyNo, 'copy_of': CopyOf, 'copy_ob': CopyOb,
          'memcmp': Compare, 'memcmp_large': MemcmpLarge, 'strcmp': StrCompare, 'strcmp_tail': StrCompare, 'strcpy': StrCopy, 'strcpy_long': StrCopyLong, 'strcat': StrCat, 'strspn': Span, 'strcspn': Cspan, 'strspn_long': SpanLong, 'strcspn_long': CspanLong, 'truffle_scan': TruffleScan, 'truffle_scan32': TruffleScan32,
          'bcmp': OverBcmp, 'bcopy': OverBcopy, 'bzero': OverBzero, 'explicit_bzero': OverBzero, 'mempcpy': OverMempcpy, 'strncat': OverStrncat, 'strlcpy': OverStrlcpy, 'strlcat': OverStrlcat, 'strpbrk': OverStrpbrk, 'strsep': OverStrsep, 'strtok_r': OverStrtokR,
          'strtok': OverStrtok}
@@ -3143,10 +3153,16 @@ class Prover:
         windows = []
         a = S.sub(a1, k) if down else S.add(a1, k)
         lo, hi = (S.add(a, const(64, step)), S.add(a1, const(64, step))) if down else (a1, a)
-        w = None
+        w = reverse_end = None
         if hasattr(self.spec, 'cover_general'):
             sts = [e[0] for e in s2.stores[len(s1.stores):]]
             low = [x for x in sts if all(S.is_const(S.sub(y, x)) and S.signed(S.sub(y, x)) >= 0 for y in sts)]
+            if sts and not low and isinstance(self.spec, CopyNo) and not down and a1 in sts:
+                high = [s1.gpr[r] for r, d in moved.items() if d == -step and s1.gpr[r] in sts]
+                if len(high) == 1:
+                    low = [a1]
+                    end = S.add(S.sub(high[0], self.spec.d), const(64, step))
+                    reverse_end = S.sub(end, k)
             if sts and not low:
                 raise Failure('loop at %#x: no store of the first iteration the lowest' % s1.rip)
             w1 = S.sub(low[0], self.spec.d) if sts else None
@@ -3155,6 +3171,8 @@ class Prover:
                 g.cover = self.spec.cover_general(s1, S.add(w, const(64, step)), S.add(w1, const(64, step))) if down else self.spec.cover_general(s1, w1, w)
             else:
                 g.cover = self.spec.cover_general(s1, None, None)
+            if reverse_end is not None:
+                g.cover.append((reverse_end, end, S.TRUE))
         if getattr(self.spec, 'window', False):
             for i, (b, arr) in enumerate(s1.regions):
                 if arr is not s2.regions[i][1]:
@@ -3204,7 +3222,7 @@ class Prover:
         g.gen = {'head': s1.rip, 'front': a, 'moved': moved, 'havoc': havoc, 'step': step, 'mode': mode, 'regs': dict(g.gpr), 'pc': len(g.pc),
                  'steps': g.steps, 'kept': kept, 'k': k, 'vec': dict(g.vec), 'vmoved': vmoved, 'kregs': dict(g.k),
                  'mem': [arr for _, arr in g.regions], 'down': down, 'a1': a1, 'windows': windows, 'parent': s1.gen, 'fresh': g.fresh, 'w': w,
-                 'side': side, 'swin': swin}
+                 'side': side, 'swin': swin, 'reverse_end': reverse_end}
         if self.args.verbose:
             print('  loop at %#x: step %s, frontier %s, loads %s, %s move, %s recomputed, %d invariant candidates; vectors kept %s, moved %s' % (
                 s1.rip, 'any' if variable else ('-' if down else '') + str(step), front[0] if len(front) == 1 else 'from the accesses', mode,
@@ -3358,7 +3376,11 @@ class Prover:
         out = []
         if off_form:
             out.append(('the registers come back in the general form', [S.or_(*off_form)]))
-        if gen['down']:
+        if gen['reverse_end'] is not None:
+            end = gen['reverse_end']
+            ivs = self.spec.intervals(st.stores)
+            out.append(('the iteration covers the reverse block', self.spec.uncovered(ivs, S.sub(end, D), end)))
+        if gen['down'] or gen['reverse_end'] is not None:
             out.append(('a loop down moves by its step', [S.not_(S.eq(D, const(64, step)))]))
         elif step > 1 and (not S.is_const(D) or D.val % step) and \
                 self.solver.check(*st.pc, S.not_(S.is_zero(S.band(D, const(64, step - 1))))) != 'unsat':

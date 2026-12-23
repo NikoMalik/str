@@ -12,7 +12,7 @@ pick_rules_copy_no:
     RULE STR_AMD, F_L1, 3, F_L3_SHARE, 1, .Lpick_copy_no_4
     RULE STR_AMD, F_L1, 3, F_NONE, 0, .Lpick_copy_no_5
     RULE STR_AMD, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_6
-    RULE STR_ZMM|STR_ERMS|STR_FSRM|STR_L3_INCL, F_L3_SHARE, 0, F_NONE, 0, .Lpick_copy_no_7
+    RULE STR_ZMM|STR_ERMS|STR_FSRM|STR_L3_INCL, F_L3_SHARE, 1, F_NONE, 0, .Lpick_copy_no_7
     RULE STR_ZMM|STR_ERMS|STR_FSRM|STR_L3_INCL, F_L2, -7, F_NONE, 0, .Lpick_copy_no_2
     RULE STR_ZMM|STR_ERMS|STR_FSRM|STR_L3_INCL, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_3
     RULE STR_ZMM|STR_ERMS|STR_FSRM|LARGE_L3_SHARE, F_L3_SHARE, 2, F_NONE, 0, .Lpick_copy_no_7
@@ -233,23 +233,22 @@ pick_rules_fill:
     .quad fill_nt_sse2, fill_nt_sse2
 .balign 8
 pick_rules_chr:
-    RULE STR_ZMM|STR_ERMS|STR_FSRM|STR_L3_INCL, F_L3, 0, F_NONE, 0, .Lpick_chr_0
-    RULE STR_ZMM|STR_ERMS|STR_FSRM|STR_L3_INCL, F_NONE, 0, F_NONE, 0, .Lpick_chr_1
-    RULE STR_AVX512, F_L3, -1, F_NONE, 0, .Lpick_chr_0
-    RULE STR_AVX512, F_NONE, 0, F_NONE, 0, .Lpick_chr_1
+    RULE STR_ZMM|STR_ERMS|STR_FSRM|STR_L3_INCL, F_NONE, 0, F_NONE, 0, .Lpick_chr_0
+    RULE STR_AVX512, F_L3, -1, F_NONE, 0, .Lpick_chr_1
+    RULE STR_AVX512, F_NONE, 0, F_NONE, 0, .Lpick_chr_0
     RULE 0, F_NONE, 0, F_NONE, 0, .Lpick_chr_2
 .Lpick_chr_0:
-    .quad chr_loop_evex, jcc.chr_loop_evex
-    .quad chr_loop_evex, jcc.chr_loop_evex
-    .quad chr_loop_evex, jcc.chr_loop_evex
-    .quad chr_loop_evex, jcc.chr_loop_evex
-    .quad chr_loop_evex, jcc.chr_loop_evex
+    .quad chr_loop_evex512, jcc.chr_loop_evex512
+    .quad chr_loop_evex512, jcc.chr_loop_evex512
+    .quad chr_loop_evex512, jcc.chr_loop_evex512
+    .quad chr_loop_evex512, jcc.chr_loop_evex512
+    .quad chr_loop_evex512, jcc.chr_loop_evex512
 .Lpick_chr_1:
-    .quad chr_loop_evex512, jcc.chr_loop_evex512
-    .quad chr_loop_evex512, jcc.chr_loop_evex512
-    .quad chr_loop_evex512, jcc.chr_loop_evex512
-    .quad chr_loop_evex512, jcc.chr_loop_evex512
-    .quad chr_loop_evex512, jcc.chr_loop_evex512
+    .quad chr_loop_evex, jcc.chr_loop_evex
+    .quad chr_loop_evex, jcc.chr_loop_evex
+    .quad chr_loop_evex, jcc.chr_loop_evex
+    .quad chr_loop_evex, jcc.chr_loop_evex
+    .quad chr_loop_evex, jcc.chr_loop_evex
 .Lpick_chr_2:
     .quad chr_loop_avx2, jcc.chr_loop_avx2
     .quad chr_loop_avx2, jcc.chr_loop_avx2

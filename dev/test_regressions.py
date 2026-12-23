@@ -460,6 +460,24 @@ class LabTest(unittest.TestCase):
             host['l3_share_log2'] -= 1
             self.assertNotEqual(forward.predict(host, l2 - 7), 'copy_of_rep_evex512')
 
+    def test_n150_copy_thresholds(self):
+        trees = rules.fit_model(rules.Sources(DEV.parent), {}, {}, [])['class']
+        bits = frozenset({'SSE42', 'AVX2', 'ERMS', 'FSRM'})
+        for l2 in (20, 21):
+            host = dict(bits=bits, l2_log2=l2, l3_log2=l2 + 2, l3_share_log2=l2)
+            self.assertEqual(trees['copy_no'].predict(host, l2 - 8), 'copy_no_loop_avx2')
+            self.assertEqual(trees['copy_no'].predict(host, l2 - 7), 'copy_no_rep_avx2')
+            for fam in ('copy_no', 'copy_of', 'copy_ob'):
+                cached = '_rep_avx2' if fam == 'copy_no' else '_loop_sse2'
+                self.assertEqual(trees[fam].predict(host, l2 - 1), fam + cached)
+                self.assertEqual(trees[fam].predict(host, l2), fam + '_nt_avx2')
+                self.assertEqual(trees[fam].predict(host, l2 + 3), fam + '_nt_avx2')
+            for other in (dict(host, bits=bits | {'FSRS'}), dict(host, bits=bits | {'AVX512'}),
+                          dict(host, l3_share_log2=l2 + 1), dict(host, l3_log2=l2 + 3)):
+                self.assertEqual(trees['copy_no'].predict(other, l2), 'copy_no_rep_avx2')
+                for fam in ('copy_of', 'copy_ob'):
+                    self.assertNotEqual(trees[fam].predict(other, l2), fam + '_nt_avx2')
+
     def test_amd_fill_until_l2(self):
         bits = frozenset({'SSE42', 'AVX2', 'AMD', 'ERMS', 'FSRM'})
         host = dict(bits=bits, l1_log2=15, l2_log2=19, l3_log2=24, l3_share_log2=21)

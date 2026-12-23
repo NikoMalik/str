@@ -40,13 +40,24 @@ dev/lab/lab.py solve .lab/t1/out.txt        # the slots it decided, against the 
 
 ## Portable Fleet bench
 
-On Linux x86-64 with Bash, tar and xz, close busy applications and run
-these commands from a writable directory
+On Linux x86-64 with Bash, curl, tar and xz, close busy applications and
+run this command from a writable directory. It downloads the archive of
+the last Fleet run on main from the `probe` release
 
 ```fish
-tar -xf str-probe.tar.xz
-./str-probe/run-fleet
+curl -fL https://github.com/NikoMalik/str/releases/download/probe/str-probe.tar.xz | tar -xJ && ./str-probe/run-fleet
 ```
+
+On Windows install WSL once with `wsl --install` from an administrator
+PowerShell, then run this in PowerShell. The result lands in Downloads
+
+```powershell
+wsl -e bash -c "cd ~ && curl -fL https://github.com/NikoMalik/str/releases/download/probe/str-probe.tar.xz | tar -xJ && ./str-probe/run-fleet && cp ~/*.txt.xz /mnt/c/Users/$env:USERNAME/Downloads/"
+```
+
+WSL runs the bench in a virtual machine, so its timings are noisier.
+With an archive at hand, run `tar -xf str-probe.tar.xz` and
+`./str-probe/run-fleet` instead
 
 Send the single `CPU.TIMESTAMP.txt.xz` file printed at the end. It contains
 CPU and cache details, clock and load readings, validation and timings.
@@ -56,7 +67,8 @@ run `taskset -c 2 ./str-probe/run-fleet` instead
 
 To make the archive, run `./build lab_probe` and share
 `.build/lab/str-probe.tar.xz`, or select `package_only` in the Fleet workflow
-and extract the archive from the `lab-bench` artifact. Local packaging uses
+and extract the archive from the `lab-bench` artifact. A Fleet run on main
+also replaces the asset of the `probe` release. Local packaging uses
 Python 3.14 or newer to unpack the pinned Arch packages, Clang and LLD to
 link the static bench against glibc 2.43, and GNU tar and xz to package it.
 Use the same archive for all machines in a run

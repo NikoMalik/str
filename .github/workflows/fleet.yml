@@ -55,6 +55,30 @@ jobs:
     outputs:
       slots: ${{ steps.slots.outputs.list }}
 
+  publish:
+    name: Publish bench
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download bench
+        uses: actions/download-artifact@v4
+        with:
+          name: lab-bench
+
+      - name: Replace the asset of the probe release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view probe --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create probe --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+              --title "Portable fleet bench" --notes "The str-probe.tar.xz of the last Fleet run on main"
+          fi
+          gh release upload probe str-probe.tar.xz --repo "$GITHUB_REPOSITORY" --clobber
+
   probe:
     name: Probe ${{ matrix.slot }} (${{ matrix.os }})
     needs: build

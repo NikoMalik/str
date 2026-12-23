@@ -312,6 +312,8 @@ class Node:
 
 
 N150_BITS = frozenset({'SSE42', 'AVX2', 'ERMS', 'FSRM'})
+HELD_OUT = set()
+GROUP_ONLY = frozenset({'11th-gen-intel-core-i5-11400f', 'intel-n150'})
 
 
 def eval_pred(pred, host, k=None):
@@ -485,6 +487,20 @@ def simplify_tree(node):
         pred=node.pred, yes=yes, no=no, loss=node.loss,
         known_isa=node.known_isa, forbidden_isa=node.forbidden_isa, known_bits=node.known_bits,
     )
+
+
+def prune_known_bits(node, on=frozenset(), off=frozenset()):
+    if node.choice is not None:
+        return node
+    p = node.pred
+    if p[0] == 'bit' and p[1] in on:
+        return prune_known_bits(node.yes, on, off)
+    if p[0] == 'bit' and p[1] in off:
+        return prune_known_bits(node.no, on, off)
+    yes_on = on | {p[1]} if p[0] == 'bit' else on
+    no_off = off | {p[1]} if p[0] == 'bit' else off
+    return Node(pred=p, yes=prune_known_bits(node.yes, yes_on, off), no=prune_known_bits(node.no, on, no_off),
+                loss=node.loss, known_isa=node.known_isa, forbidden_isa=node.forbidden_isa, known_bits=node.known_bits)
 
 
 def legal_cands_for(all_cands, cand_needs, known_isa, forbidden_isa):
@@ -1139,9 +1155,14 @@ def _mode_preds(sub, hosts, fam, legal_modes, known_erms, forbidden_erms, used_b
         if len(ym) >= min_hw_machines and len(nm) >= min_hw_machines:
             preds.append(('bit', feat))
 
+    sizes = {b for b in used_bits if b.startswith('size:')}
+
+    def size_ok(field):
+        return len(sizes) < 2 or 'size:%s' % field in sizes
+
     # 3. Fixed size thresholds k >= T.
     ks = sorted({k for _, k, _ in sub})
-    for t in ks[1:]:
+    for t in ks[1:] if size_ok(None) else ():
         preds.append(('k_ge', t))
 
     # 4. Cache-relative thresholds k >= cache_log2 + off.
@@ -1152,6 +1173,8 @@ def _mode_preds(sub, hosts, fam, legal_modes, known_erms, forbidden_erms, used_b
         ('l3_log2', range(-1, 3)),
     )
     for field, offs in cache_specs:
+        if not size_ok(field):
+            continue
         for off in offs:
             p = ('cache_ge', field, off)
             y_cnt = sum(1 for mach, k, _ in sub if eval_pred(p, hosts[mach], k))
@@ -1281,7 +1304,9 @@ def fit_mode_tree(fam, samples, hosts, all_modes, lam, max_depth=4, min_hw_machi
                 tot = yn.loss + (nn.loss if n_idx else 0.0) + pen
             else:
                 nbits = used_bits | ({p[1]} if p[0] == 'bit' else frozenset())
-                yn = solve(y_idx, depth - 1, known_erms, forbidden_erms, nbits)
+                field = p[1] if p[0] == 'cache_ge' else None
+                ybits = nbits | ({'size:%s' % field} if p[0] in ('cache_ge', 'k_ge') else frozenset())
+                yn = solve(y_idx, depth - 1, known_erms, forbidden_erms, ybits)
                 nn = solve(n_idx, depth - 1, known_erms, forbidden_erms, nbits)
                 ys = [samples[i] for i in y_idx]
                 ns = [samples[i] for i in n_idx]
@@ -1340,92 +1365,119 @@ def _stamp_context(node, known_bits=frozenset(), known_isa=frozenset(), forbidde
     )
 
 
-def fit_model(src, hosts, wls, train_machines):
+def fit_model(src, hosts, wls, train_machines, group_only=GROUP_ONLY):
     """Fit full 2-stage DP + Mode x ISA dispatch model on train_machines."""
-    n_m = len(train_machines)
-    scale = math.sqrt(max(1, n_m) / 5.0)
-    min_hw = 1 if n_m <= 6 else max(2, int(round(0.05 * n_m)))
-    min_dev = 2 if n_m >= 2 else 1
+    def learn(train):
+        n_m = len(train)
+        scale = math.sqrt(max(1, n_m) / 5.0)
+        min_hw = 1 if n_m <= 6 else max(2, int(round(0.05 * n_m)))
+        min_dev = 2 if n_m >= 2 else 1
 
-    scalar_trees = {}
-    for slot in src.slots:
-        cands = sorted({objective.strip_jcc(c) for c in src.candidates[slot]})
-        samples = [(m, None, 1.0, wls[m][slot]) for m in train_machines if slot in wls[m]]
-        scalar_trees[slot] = fit_scalar_tree(
-            samples, hosts, cands, src.base_needs,
-            lam_vendor=SCALAR_VENDOR_LAM * scale,
-            min_vendor_machines=min_hw,
-            min_dev_machines=min_dev,
-        )
-
-    param_trees = {}
-    for p in src.params:
-        samples = [(m, None, 1.0, wls[m][p]) for m in train_machines if p in wls[m]]
-        param_trees[p] = _fit_param_tree(
-            samples, hosts, SETTINGS[p], p, lam=BASE_LAM_PARAM * scale, min_vendor_machines=min_hw,
-        )
-
-    fixed_trees = {}
-    class_trees = {}
-    mode_trees_by_fam = {}
-    dp_smooth_by_fam = {}
-    family_meta = {}
-    isa_by_fam = {}
-
-    for fam in FAMILIES:
-        fixed_ks, gen_lo, cand_ranges = src.family_structure(fam)
-        family_meta[fam] = (fixed_ks, gen_lo, cand_ranges)
-        # Low buckets k < gen_lo are only reachable from pure SSE2 entries: always safe SSE2 prior.
-        for kf in fixed_ks:
-            kcands = sorted(c for c, (lo, hi) in cand_ranges.items() if lo <= kf <= hi and 'ERMS' not in src.base_needs.get(c, ()))
-            if not kcands:
-                kcands = sorted(c for c, (lo, hi) in cand_ranges.items() if lo <= kf <= hi)
-            fixed_trees[(fam, kf)] = prior_capability_tree(kcands, src.base_needs)
-
-        gcands = sorted(c for c, (lo, hi) in cand_ranges.items() if lo <= gen_lo and hi >= 63)
-        all_modes = sorted({kernel_mode(fam, c) for c in gcands}, key=lambda x: MODE_PRIOR_RANK.get(x, 9))
-        tier_choice, isa_trees = resolve_mode_isa_map(fam, gcands, src.base_needs, hosts, wls, train_machines, gen_lo)
-        isa_by_fam[fam] = isa_trees
-
-        # Stage 1: DP smooth every training host's curve for this family.
-        dp_info = {}
-        stage2_samples = []
-        for m in train_machines:
-            h = hosts[m]
-            if fam in ('cmp', 'chr') and 'AVX512' not in h['bits']:
-                # Non-AVX512 hosts cannot distinguish w256 vs w512; keep them out of width tree fitting.
-                continue
-            ks = [k for k in range(gen_lo, 26) if '%s.%d' % (fam, k) in wls[m]]
-            legal_m = [mode for mode in all_modes if MODE_NEEDS[mode] <= h['bits']]
-            segs, smoothed = smooth_family_dp(fam, ks, h, wls[m], legal_m, tier_choice)
-            dp_info[m] = (segs, smoothed)
-            for k, row in smoothed.items():
-                stage2_samples.append((m, k, row))
-        dp_smooth_by_fam[fam] = dp_info
-
-        # Stage 2: Fit physical mode tree & compose with canonical ISA ladders.
-        if fam in ('cmp', 'chr'):
-            width_tree = fit_mode_tree(
-                fam, stage2_samples, hosts, ['w256', 'w512'],
-                lam=BASE_LAM_WIDTH * scale, max_depth=3, min_hw_machines=min_hw,
+        scalar_trees = {}
+        for slot in src.slots:
+            cands = sorted({objective.strip_jcc(c) for c in src.candidates[slot]})
+            samples = [(m, None, 1.0, wls[m][slot]) for m in train if slot in wls[m]]
+            scalar_trees[slot] = fit_scalar_tree(
+                samples, hosts, cands, src.base_needs,
+                lam_vendor=SCALAR_VENDOR_LAM * scale,
+                min_vendor_machines=min_hw,
+                min_dev_machines=min_dev,
             )
-            mode_trees_by_fam[fam] = width_tree
-            # Hoist AVX512 outside the width tree so non-AVX512 CPUs never test k_wide!
-            hi_tree = _replace_leaves(width_tree, {'w256': tier_choice[('w256', 'evex')], 'w512': tier_choice[('w512', 'evex512')]},
-                                      known_isa=ISA_IMPLIES['AVX512'], known_bits=frozenset({'SSE42', 'AVX2', 'AVX512'}))
-            lo_a2 = Node(choice=tier_choice[('w256', 'avx2')], known_isa=ISA_IMPLIES['AVX2'],
-                         forbidden_isa=ISA_FORBIDS['AVX512'], known_bits=frozenset({'SSE42', 'AVX2'}), stats='canon')
-            lo_s2 = Node(choice=tier_choice[('w256', 'sse2')], known_isa=frozenset(),
-                         forbidden_isa=ISA_FORBIDS['AVX2'], known_bits=frozenset(), stats='canon')
-            lo_tree = Node(pred=('bit', 'AVX2'), yes=lo_a2, no=lo_s2, forbidden_isa=ISA_FORBIDS['AVX512'])
-            class_trees[fam] = simplify_tree(Node(pred=('bit', 'AVX512'), yes=hi_tree, no=lo_tree))
-        else:
-            mtree = fit_mode_tree(
-                fam, stage2_samples, hosts, all_modes,
-                lam=BASE_LAM_MODE * scale, max_depth=4, min_hw_machines=min_hw,
+
+        param_trees = {}
+        for p in src.params:
+            samples = [(m, None, 1.0, wls[m][p]) for m in train if p in wls[m]]
+            param_trees[p] = _fit_param_tree(
+                samples, hosts, SETTINGS[p], p, lam=BASE_LAM_PARAM * scale, min_vendor_machines=min_hw,
             )
-            mode_trees_by_fam[fam] = mtree
-            class_trees[fam] = compose_mode_and_isa(mtree, isa_trees)
+
+        fixed_trees = {}
+        class_trees = {}
+        mode_trees_by_fam = {}
+        dp_smooth_by_fam = {}
+        family_meta = {}
+        isa_by_fam = {}
+
+        for fam in FAMILIES:
+            fixed_ks, gen_lo, cand_ranges = src.family_structure(fam)
+            family_meta[fam] = (fixed_ks, gen_lo, cand_ranges)
+            # Low buckets k < gen_lo are only reachable from pure SSE2 entries: always safe SSE2 prior.
+            for kf in fixed_ks:
+                kcands = sorted(c for c, (lo, hi) in cand_ranges.items() if lo <= kf <= hi and 'ERMS' not in src.base_needs.get(c, ()))
+                if not kcands:
+                    kcands = sorted(c for c, (lo, hi) in cand_ranges.items() if lo <= kf <= hi)
+                fixed_trees[(fam, kf)] = prior_capability_tree(kcands, src.base_needs)
+
+            gcands = sorted(c for c, (lo, hi) in cand_ranges.items() if lo <= gen_lo and hi >= 63)
+            all_modes = sorted({kernel_mode(fam, c) for c in gcands}, key=lambda x: MODE_PRIOR_RANK.get(x, 9))
+            tier_choice, isa_trees = resolve_mode_isa_map(fam, gcands, src.base_needs, hosts, wls, train, gen_lo)
+            isa_by_fam[fam] = isa_trees
+
+            # Stage 1: DP smooth every training host's curve for this family.
+            dp_info = {}
+            stage2_samples = []
+            for m in train:
+                h = hosts[m]
+                if fam in ('cmp', 'chr') and 'AVX512' not in h['bits']:
+                    # Non-AVX512 hosts cannot distinguish w256 vs w512; keep them out of width tree fitting.
+                    continue
+                ks = [k for k in range(gen_lo, 26) if '%s.%d' % (fam, k) in wls[m]]
+                legal_m = [mode for mode in all_modes if MODE_NEEDS[mode] <= h['bits']]
+                segs, smoothed = smooth_family_dp(fam, ks, h, wls[m], legal_m, tier_choice)
+                dp_info[m] = (segs, smoothed)
+                for k, row in smoothed.items():
+                    stage2_samples.append((m, k, row))
+            dp_smooth_by_fam[fam] = dp_info
+
+            # Stage 2: Fit physical mode tree & compose with canonical ISA ladders.
+            if fam in ('cmp', 'chr'):
+                width_tree = fit_mode_tree(
+                    fam, stage2_samples, hosts, ['w256', 'w512'],
+                    lam=BASE_LAM_WIDTH * scale, max_depth=3, min_hw_machines=min_hw,
+                )
+                mode_trees_by_fam[fam] = width_tree
+                # Hoist AVX512 outside the width tree so non-AVX512 CPUs never test k_wide!
+                hi_tree = _replace_leaves(width_tree, {'w256': tier_choice[('w256', 'evex')], 'w512': tier_choice[('w512', 'evex512')]},
+                                          known_isa=ISA_IMPLIES['AVX512'], known_bits=frozenset({'SSE42', 'AVX2', 'AVX512'}))
+                lo_a2 = Node(choice=tier_choice[('w256', 'avx2')], known_isa=ISA_IMPLIES['AVX2'],
+                             forbidden_isa=ISA_FORBIDS['AVX512'], known_bits=frozenset({'SSE42', 'AVX2'}), stats='canon')
+                lo_s2 = Node(choice=tier_choice[('w256', 'sse2')], known_isa=frozenset(),
+                             forbidden_isa=ISA_FORBIDS['AVX2'], known_bits=frozenset(), stats='canon')
+                lo_tree = Node(pred=('bit', 'AVX2'), yes=lo_a2, no=lo_s2, forbidden_isa=ISA_FORBIDS['AVX512'])
+                class_trees[fam] = simplify_tree(Node(pred=('bit', 'AVX512'), yes=hi_tree, no=lo_tree))
+            else:
+                mtree = fit_mode_tree(
+                    fam, stage2_samples, hosts, all_modes,
+                    lam=BASE_LAM_MODE * scale, max_depth=4, min_hw_machines=min_hw,
+                )
+                mode_trees_by_fam[fam] = mtree
+                class_trees[fam] = compose_mode_and_isa(mtree, isa_trees)
+
+        return (scalar_trees, param_trees, fixed_trees, class_trees, mode_trees_by_fam, dp_smooth_by_fam,
+                family_meta, isa_by_fam)
+
+    groups = (
+        lambda b: 'AMD' in b,
+        lambda b: 'AMD' not in b and 'AVX512' in b,
+        lambda b: 'AMD' not in b and 'AVX512' not in b,
+    )
+    whole = learn([m for m in train_machines if m not in group_only] or train_machines)
+    parts = []
+    for keep in groups:
+        train = [m for m in train_machines if keep(hosts[m]['bits'])]
+        parts.append(learn(train) if len(train) >= 2 else whole)
+
+    def by_vendor(amd, avx512, avx2):
+        intel = Node(pred=('bit', 'AVX512'), yes=avx512, no=avx2)
+        return simplify_tree(prune_known_bits(_stamp_context(Node(pred=('bit', 'AMD'), yes=amd, no=intel))))
+
+    def merge(trees):
+        return {key: by_vendor(*(t[key] for t in trees)) for key in trees[0]}
+
+    scalar_trees, param_trees, fixed_trees, _, mode_trees_by_fam, dp_smooth_by_fam, family_meta, _ = whole
+    class_trees = {fam: tree if fam in BUNDLE_FIXED_FAMILIES else by_vendor(*(p[3][fam] for p in parts))
+                   for fam, tree in whole[3].items()}
+    isa_by_fam = {fam: merge([p[7][fam] for p in parts]) for fam in whole[7]}
 
     wide = ('all', ('bit', 'ZMM'), ('bit', 'ERMS'), ('bit', 'FSRM'), ('bit', 'L3_INCL'))
     wide_l3 = ('all', ('bit', 'ZMM'), ('bit', 'ERMS'), ('cache_diff_ge', 'l3_share_log2', 'l2_log2', 3))
@@ -1985,10 +2037,8 @@ def decide(root=ROOT, fleet_dir=None, exclude=(), bootstrap=False, expected_slug
     unknown = excl - set(hosts)
     if unknown:
         raise ValueError('unknown --exclude machine(s): %s' % ', '.join(sorted(unknown)))
-    # The N150 has its own measured copy profile. Keep it for validation
-    # and audits without retuning unrelated CPUs. Explicit fleets use all hosts.
     if not fleet_dir:
-        excl.add('intel-n150')
+        excl |= HELD_OUT
     train_machines = sorted(m for m in hosts if m not in excl)
     if not train_machines:
         raise ValueError('cannot exclude every machine in fleet')

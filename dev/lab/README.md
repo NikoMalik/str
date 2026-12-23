@@ -93,11 +93,28 @@ CPUs are written by hand on top of the learned trees in `fit_model`. After
 either change run `python3 dev/rules.py --asm asm/pick_rules.S` and compare
 the new table with `lab.py compare`
 
-The default model validates and audits the Intel N150 run but excludes
-it from training the shared rules. Its copy profile comes from the N150
-tournament and A/B measurements. To see the effect of training on every
-host, run `python3 dev/rules.py --fleet dev/lab/fleet --asm` and compare
-the output with `asm/pick_rules.S`.
+The model learns AMD, Intel with AVX-512 and Intel without AVX-512 apart,
+so a run moves only the rules of its own group. A group with fewer than
+two training hosts uses the model of the whole fleet. Before a new run
+joins the training set, check it against every known host and the runs
+of a Fleet workflow
+
+```fish
+python3 dev/lab/gate.py .lab/imported/NEW.txt.xz --check .lab/fleet-probes
+```
+
+It trains the model with and without the new runs and prints the mean
+regret of every CPU. It fails when one gets worse by more than
+`--tolerance` percentage points, 0.3 by default. Then try `--group-only`,
+which keeps the run out of the shared parts, the parameters and the
+`cmp` and `chr` kernels written into the bundles of `asm/tables.S`, and
+list the run in `GROUP_ONLY` in `dev/rules.py` if that passes, or keep
+it for validation only in `HELD_OUT`
+
+The default model leaves the `HELD_OUT` runs out of training and still
+validates and audits them. To see the effect of training on every host,
+run `python3 dev/rules.py --fleet dev/lab/fleet --asm` and compare the
+output with `asm/pick_rules.S`.
 
 Remote hosts live in `.lab/hosts.json`, which is not tracked. Each key is a
 host name for `--hosts`, `ssh` is the ssh destination, `cpu` is the measured

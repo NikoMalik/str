@@ -20,9 +20,17 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(rules.make_pick_asm(), (rules.ROOT / 'asm/pick_rules.S').read_text(),
                          'run python3 dev/rules.py --asm asm/pick_rules.S')
 
-    def test_n150_validation_only_in_default_fleet(self):
+    def test_intel_host_leaves_amd_rules(self):
+        src, hosts, wls, model, _, _ = rules.decide()
+        without = rules.fit_model(src, hosts, wls, [m for m in model['train_machines'] if m != 'intel-n150'])
+        for m, host in hosts.items():
+            if 'AMD' in host['bits']:
+                self.assertEqual(rules.predict_host(src, model, host), rules.predict_host(src, without, host), m)
+
+    def test_held_out_only_in_default_fleet(self):
         with patch.object(rules, 'fit_model', side_effect=lambda *args: {}) as fit, \
-                patch.object(rules, 'extract_bundles', return_value=([], None)):
+                patch.object(rules, 'extract_bundles', return_value=([], None)), \
+                patch.object(rules, 'HELD_OUT', {'intel-n150'}):
             _, hosts, wls, _, _, _ = rules.decide()
             self.assertIn('intel-n150', wls)
             self.assertEqual(set(fit.call_args.args[3]), set(hosts) - {'intel-n150'})

@@ -87,6 +87,9 @@ When the pointers meet, the kernel copies the remaining cache line
 before the final fence. The return check includes both ranges and the
 stores outside the loop. Indirect jumps
 through `copy_ob` still require backward overlap.
+The AVX2 and EVEX backward loops copy 256 bytes per iteration. Their
+smoke checks cover 513 through 1024 bytes with a 64-byte aligned source
+
 The `memset_evex512` check covers the unrolled stores through 2048 bytes.
 For transfers to a kernel the proofs check the arguments against its
 contract. The separate check for `copy_ob_loop_evex512`

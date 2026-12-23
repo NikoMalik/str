@@ -314,41 +314,33 @@ jcc.copy_of_loop_avx2:
 copy_ob_loop_avx2:
 .type jcc.copy_ob_loop_avx2, @function
 jcc.copy_ob_loop_avx2:
-    lea rax, [rdi + rdx]
-    lea rcx, [rax - 1]
+    lea rcx, [rdi + rdx - 1]
     and rcx, -32
-    mov r8, rcx
-    sub r8, rdi
-    vmovdqu ymm8, ymmword ptr [rsi]
-    vmovdqu ymm7, ymmword ptr [rsi + 32]
-    vmovdqu ymm6, ymmword ptr [rsi + 64]
-    vmovdqu ymm5, ymmword ptr [rsi + 96]
-    vmovdqu ymm4, ymmword ptr [rsi + rdx - 32]
-    lea rax, [rdi + 128]
-    lea rsi, [rsi + r8]
-    cmp rcx, rax
-    jbe .Lcopy_ob_loop_avx2_1
+    .irp reg, 4, 5, 6, 7, 8, 9, 10, 11
+        vmovdqu ymm\reg, ymmword ptr [rsi + (\reg - 4) * 32]
+    .endr
+    vmovdqu ymm12, ymmword ptr [rsi + rdx - 32]
+    sub rsi, rdi
+    lea rax, [rdi + 256]
     .balign 32
 .Lcopy_ob_loop_avx2_0:
-    lea r8, [rcx - 128]
-    vmovdqu ymm3, ymmword ptr [rsi - 32]
-    vmovdqu ymm2, ymmword ptr [rsi - 64]
-    vmovdqu ymm1, ymmword ptr [rsi - 96]
-    vmovdqu ymm0, ymmword ptr [rsi - 128]
-    vmovdqa ymmword ptr [rcx - 32], ymm3
-    vmovdqa ymmword ptr [rcx - 64], ymm2
-    vmovdqa ymmword ptr [rcx - 96], ymm1
-    vmovdqa ymmword ptr [r8], ymm0
-    add rsi, -128
-    mov rcx, r8
-    cmp r8, rax
+    .rept 2
+        vmovdqu ymm3, ymmword ptr [rcx + rsi - 32]
+        vmovdqu ymm2, ymmword ptr [rcx + rsi - 64]
+        vmovdqu ymm1, ymmword ptr [rcx + rsi - 96]
+        vmovdqu ymm0, ymmword ptr [rcx + rsi - 128]
+        vmovdqa ymmword ptr [rcx - 32], ymm3
+        vmovdqa ymmword ptr [rcx - 64], ymm2
+        vmovdqa ymmword ptr [rcx - 96], ymm1
+        vmovdqa ymmword ptr [rcx - 128], ymm0
+        add rcx, -128
+    .endr
+    cmp rcx, rax
     ja .Lcopy_ob_loop_avx2_0
-.Lcopy_ob_loop_avx2_1:
-    vmovdqu ymmword ptr [rdi + rdx - 32], ymm4
-    vmovdqu ymmword ptr [rdi + 96], ymm5
-    vmovdqu ymmword ptr [rdi + 64], ymm6
-    vmovdqu ymmword ptr [rdi + 32], ymm7
-    vmovdqu ymmword ptr [rdi], ymm8
+    vmovdqu ymmword ptr [rdi + rdx - 32], ymm12
+    .irp reg, 11, 10, 9, 8, 7, 6, 5, 4
+        vmovdqu ymmword ptr [rdi + (\reg - 4) * 32], ymm\reg
+    .endr
     mov rax, rdi
     vzeroupper
     ret
@@ -577,41 +569,33 @@ jcc.copy_of_loop_evex:
 copy_ob_loop_evex:
 .type jcc.copy_ob_loop_evex, @function
 jcc.copy_ob_loop_evex:
-    lea rax, [rdi + rdx]
-    lea rcx, [rax - 1]
+    lea rcx, [rdi + rdx - 1]
     and rcx, -32
-    mov r8, rcx
-    sub r8, rdi
-    vmovdqu64 ymm24, ymmword ptr [rsi]
-    vmovdqu64 ymm23, ymmword ptr [rsi + 32]
-    vmovdqu64 ymm22, ymmword ptr [rsi + 64]
-    vmovdqu64 ymm21, ymmword ptr [rsi + 96]
-    vmovdqu64 ymm20, ymmword ptr [rsi + rdx - 32]
-    lea rax, [rdi + 128]
-    lea rsi, [rsi + r8]
-    cmp rcx, rax
-    jbe .Lcopy_ob_loop_evex_1
-    .balign 16
+    .irp reg, 20, 21, 22, 23, 24, 25, 26, 27
+        vmovdqu64 ymm\reg, ymmword ptr [rsi + (\reg - 20) * 32]
+    .endr
+    vmovdqu64 ymm28, ymmword ptr [rsi + rdx - 32]
+    sub rsi, rdi
+    lea rax, [rdi + 256]
+    .balign 32
 .Lcopy_ob_loop_evex_0:
-    lea r8, [rcx - 128]
-    vmovdqu64 ymm19, ymmword ptr [rsi - 32]
-    vmovdqu64 ymm18, ymmword ptr [rsi - 64]
-    vmovdqu64 ymm17, ymmword ptr [rsi - 96]
-    vmovdqu64 ymm16, ymmword ptr [rsi - 128]
-    vmovdqa64 ymmword ptr [rcx - 32], ymm19
-    vmovdqa64 ymmword ptr [rcx - 64], ymm18
-    vmovdqa64 ymmword ptr [rcx - 96], ymm17
-    vmovdqa64 ymmword ptr [r8], ymm16
-    add rsi, -128
-    mov rcx, r8
-    cmp r8, rax
+    .rept 2
+        vmovdqu64 ymm19, ymmword ptr [rcx + rsi - 32]
+        vmovdqu64 ymm18, ymmword ptr [rcx + rsi - 64]
+        vmovdqu64 ymm17, ymmword ptr [rcx + rsi - 96]
+        vmovdqu64 ymm16, ymmword ptr [rcx + rsi - 128]
+        vmovdqa64 ymmword ptr [rcx - 32], ymm19
+        vmovdqa64 ymmword ptr [rcx - 64], ymm18
+        vmovdqa64 ymmword ptr [rcx - 96], ymm17
+        vmovdqa64 ymmword ptr [rcx - 128], ymm16
+        add rcx, -128
+    .endr
+    cmp rcx, rax
     ja .Lcopy_ob_loop_evex_0
-.Lcopy_ob_loop_evex_1:
-    vmovdqu64 ymmword ptr [rdi + rdx - 32], ymm20
-    vmovdqu64 ymmword ptr [rdi + 96], ymm21
-    vmovdqu64 ymmword ptr [rdi + 64], ymm22
-    vmovdqu64 ymmword ptr [rdi + 32], ymm23
-    vmovdqu64 ymmword ptr [rdi], ymm24
+    vmovdqu64 ymmword ptr [rdi + rdx - 32], ymm28
+    .irp reg, 27, 26, 25, 24, 23, 22, 21, 20
+        vmovdqu64 ymmword ptr [rdi + (\reg - 20) * 32], ymm\reg
+    .endr
     mov rax, rdi
     ret
 .size copy_ob_loop_evex, . - copy_ob_loop_evex

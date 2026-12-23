@@ -1253,10 +1253,11 @@ static size_t class_draw_len(int family, int cls, uint64_t *rng) {
 }
 
 static uint64_t class_run_arm_body(struct class_mem *cm, const struct lib *lib, int family, int cls, uint64_t bytes_limit, uint64_t seed,
-                                   uint64_t *out_acc) {
+                                   int pair, uint64_t *out_acc) {
     uint64_t rng = seed, bytes = 0, acc = 0, call_idx = 0;
-    size_t win1 = (size_t)(next_random(&rng) % (CLASS_POOL / 2));
-    size_t win2 = (size_t)(next_random(&rng) % (CLASS_POOL / 2));
+    size_t base = pair ? CLASS_POOL / 2 : 0;
+    size_t win1 = base + (size_t)(next_random(&rng) % (CLASS_POOL / 2));
+    size_t win2 = base + (size_t)(next_random(&rng) % (CLASS_POOL / 2));
     size_t seq1 = 0, seq2 = 0;
     struct delay_ring dr;
     memset(&dr, 0, sizeof dr);
@@ -1369,14 +1370,14 @@ static uint64_t class_run_arm_body(struct class_mem *cm, const struct lib *lib, 
     return took;
 }
 
-static uint64_t class_run_arm(struct class_mem *cm, const struct spec *s, uint64_t seed, uint64_t *out_acc) {
+static uint64_t class_run_arm(struct class_mem *cm, const struct spec *s, uint64_t seed, int pair, uint64_t *out_acc) {
     const struct lib *lib = s->lib ? s->lib : ours;
     uint64_t min_bytes = (uint64_t)2 * ((uint64_t)1 << s->cls);
     uint64_t def_bytes = (uint64_t)CLASS_BYTES > min_bytes ? (uint64_t)CLASS_BYTES : min_bytes;
     uint64_t bytes_limit = s->bytes ? s->bytes : def_bytes;
     dispatch_table();
     apply(s);
-    return class_run_arm_body(cm, lib, s->family, s->cls, bytes_limit, seed, out_acc);
+    return class_run_arm_body(cm, lib, s->family, s->cls, bytes_limit, seed, pair, out_acc);
 }
 
 /* ---- the table a run uses ---- */
@@ -1569,7 +1570,7 @@ static uint64_t reach(const struct spec *s) {
         struct class_mem cm;
         memset(&cm, 0, sizeof cm);
         class_mem_reset_colored(&cm, 0);
-        class_run_arm_body(&cm, ours, s->family, s->cls, s->bytes ? s->bytes : (1u << 20), s->seed ? s->seed : 1, 0);
+        class_run_arm_body(&cm, ours, s->family, s->cls, s->bytes ? s->bytes : (1u << 20), s->seed ? s->seed : 1, 0, 0);
         class_mem_close(&cm);
     } else {
         struct trace_mem tm;
@@ -1679,7 +1680,7 @@ static void bg_run(int kind, _Atomic int *ready, _Atomic int *stop, uint64_t see
             }
 
             int cls = lo_cls + (int)(next_random(&rng) % (unsigned)(CLASS_TO - lo_cls + 1));
-            class_run_arm_body(&worker_cm, lib, fam, cls, 4u << 20, next_random(&rng), 0);
+            class_run_arm_body(&worker_cm, lib, fam, cls, 4u << 20, next_random(&rng), 0, 0);
         }
     }
 
@@ -1951,8 +1952,8 @@ static double compare_pair(const char *slot, const char *where, int stage, const
 
     if (a->work == WORK_CLASS) {
         class_mem_prepare(&worker_cm, a->family, &rng);
-        class_run_arm(&worker_cm, a, a->seed ^ 0x123456789abcdef0ull, 0);
-        class_run_arm(&worker_cm, b, a->seed ^ 0x0fedcba987654321ull, 0);
+        class_run_arm(&worker_cm, a, a->seed ^ 0x123456789abcdef0ull, 0, 0);
+        class_run_arm(&worker_cm, b, a->seed ^ 0x0fedcba987654321ull, 0, 0);
     } else {
         trace_mem_reset_colored(&worker_tm, a->big, &rng);
         trace_run_arm(&worker_tm, a, 0);
@@ -1971,8 +1972,8 @@ static double compare_pair(const char *slot, const char *where, int stage, const
                 wa.bytes = 4u << 20;
                 wb.bytes = 4u << 20;
                 class_mem_prepare(&worker_cm, a->family, &rng);
-                class_run_arm(&worker_cm, &wa, a->seed ^ (uint64_t)blocks, 0);
-                class_run_arm(&worker_cm, &wb, a->seed ^ (uint64_t)blocks, 0);
+                class_run_arm(&worker_cm, &wa, a->seed ^ (uint64_t)blocks, 0, 0);
+                class_run_arm(&worker_cm, &wb, a->seed ^ (uint64_t)blocks, 0, 0);
             } else {
                 trace_mem_reset_colored(&worker_tm, a->big, &rng);
                 trace_run_arm(&worker_tm, a, 1);
@@ -1993,8 +1994,8 @@ static double compare_pair(const char *slot, const char *where, int stage, const
             uint64_t one, two;
 
             if (a->work == WORK_CLASS) {
-                one = class_run_arm(&worker_cm, left ? a : b, bseed, 0);
-                two = class_run_arm(&worker_cm, left ? b : a, bseed, 0);
+                one = class_run_arm(&worker_cm, left ? a : b, bseed, pair, 0);
+                two = class_run_arm(&worker_cm, left ? b : a, bseed, pair, 0);
             } else {
                 one = trace_run_arm(&worker_tm, left ? a : b, 0);
                 two = trace_run_arm(&worker_tm, left ? b : a, 0);
@@ -3605,7 +3606,7 @@ static uint64_t class_digest(const struct spec *s) {
     uint64_t acc = 0;
     memset(&cm, 0, sizeof cm);
     class_mem_reset_colored(&cm, 0);
-    class_run_arm(&cm, s, s->seed, &acc);
+    class_run_arm(&cm, s, s->seed, 0, &acc);
     class_mem_close(&cm);
     return acc;
 }
@@ -3777,8 +3778,8 @@ static void run_accept_one(void *ctx, int idx) {
 
     if (is_class) {
         class_mem_prepare(&worker_cm, t->a.family, &rng);
-        class_run_arm(&worker_cm, &t->b, t->a.seed ^ 0x123456789abcdef0ull, 0);
-        class_run_arm(&worker_cm, &t->a, t->a.seed ^ 0x0fedcba987654321ull, 0);
+        class_run_arm(&worker_cm, &t->b, t->a.seed ^ 0x123456789abcdef0ull, 0, 0);
+        class_run_arm(&worker_cm, &t->a, t->a.seed ^ 0x0fedcba987654321ull, 0, 0);
     } else {
         trace_mem_reset_colored(&worker_tm, t->a.big, &rng);
         trace_run_arm(&worker_tm, &t->b, 0);
@@ -3799,8 +3800,8 @@ static void run_accept_one(void *ctx, int idx) {
                 wa.bytes = 4u << 20;
                 wb.bytes = 4u << 20;
                 class_mem_prepare(&worker_cm, t->a.family, &rng);
-                class_run_arm(&worker_cm, &wb, t->a.seed ^ (uint64_t)blocks, 0);
-                class_run_arm(&worker_cm, &wa, t->a.seed ^ (uint64_t)blocks, 0);
+                class_run_arm(&worker_cm, &wb, t->a.seed ^ (uint64_t)blocks, 0, 0);
+                class_run_arm(&worker_cm, &wa, t->a.seed ^ (uint64_t)blocks, 0, 0);
             } else {
                 trace_mem_reset_colored(&worker_tm, t->a.big, &rng);
                 trace_run_arm(&worker_tm, &t->b, 1);
@@ -3826,8 +3827,8 @@ static void run_accept_one(void *ctx, int idx) {
             uint64_t one, two;
 
             if (is_class) {
-                one = class_run_arm(&worker_cm, left ? &t->a : &t->b, bseed, 0);
-                two = class_run_arm(&worker_cm, left ? &t->b : &t->a, bseed, 0);
+                one = class_run_arm(&worker_cm, left ? &t->a : &t->b, bseed, pair, 0);
+                two = class_run_arm(&worker_cm, left ? &t->b : &t->a, bseed, pair, 0);
             } else {
                 one = trace_run_arm(&worker_tm, left ? &t->a : &t->b, 0);
                 two = trace_run_arm(&worker_tm, left ? &t->b : &t->a, 0);

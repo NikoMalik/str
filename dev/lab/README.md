@@ -227,6 +227,11 @@ the slot the two are one code measured twice, and what is left of the
 difference is the slot's. On the grid it is the same, one kernel against
 another over one sequence of calls.
 
+For both kernel search and comparison with glibc, the two pairs in a size
+class use the same lengths, gaps and alignments. The second pair starts
+32 MiB further into each pool to avoid replaying the first pair on data
+it just brought into cache
+
 The first candidate leads; every other runs against the leader in turn, in
 blocks of four runs, LRRL or RLLR at random, each block one run of the leader
 that is not measured and then its four, and the block's value is the mean of

@@ -2293,12 +2293,11 @@ jcc.strcspn_1_evex512:
     mov rax, rdi
     and rax, -64
     vmovdqa64 zmm16, zmmword ptr [rax]
-    vpcmpeqb k0, zmm16, zmm17
-    kmovq rdx, k0
-    vptestnmb k0, zmm16, zmm16
-    kmovq rcx, k0
-    or rdx, rcx
-    shrx rcx, rdx, rdi
+    vptestmb k1, zmm16, zmm16
+    vpcmpneqb k1{k1}, zmm16, zmm17
+    kmovq rcx, k1
+    not rcx
+    shrx rcx, rcx, rdi
     test rcx, rcx
     je .Lstrcspn_1_evex512_1
     mov rax, rdi
@@ -2307,16 +2306,16 @@ jcc.strcspn_1_evex512:
     tzcnt rcx, rcx
     lea rax, [rax + rcx]
     ret
-    .balign 16
+    .balign 32
 .Lstrcspn_1_evex512_1:
     add rax, 64
     vmovdqa64 zmm16, zmmword ptr [rax]
-    vpcmpeqb k0, zmm16, zmm17
-    kmovq rcx, k0
-    vptestnmb k0, zmm16, zmm16
-    kmovq rdx, k0
-    or rcx, rdx
-    je .Lstrcspn_1_evex512_1
+    vptestmb k1, zmm16, zmm16
+    vpcmpneqb k1{k1}, zmm16, zmm17
+    kortestq k1, k1
+    jc .Lstrcspn_1_evex512_1
+    kmovq rcx, k1
+    not rcx
     jmp .Lstrcspn_1_evex512_0
 .size strcspn_1_evex512, . - strcspn_1_evex512
 .size jcc.strcspn_1_evex512, . - jcc.strcspn_1_evex512
@@ -2332,15 +2331,12 @@ jcc.strcspn_2_evex512:
     mov rax, rdi
     and rax, -64
     vmovdqa64 zmm16, zmmword ptr [rax]
-    vpcmpeqb k0, zmm16, zmm18
-    kmovq rdx, k0
-    vpcmpeqb k0, zmm16, zmm17
-    kmovq rcx, k0
-    or rdx, rcx
-    vptestnmb k0, zmm16, zmm16
-    kmovq rcx, k0
-    or rdx, rcx
-    shrx rcx, rdx, rdi
+    vptestmb k1, zmm16, zmm16
+    vpcmpneqb k1{k1}, zmm16, zmm18
+    vpcmpneqb k1{k1}, zmm16, zmm17
+    kmovq rcx, k1
+    not rcx
+    shrx rcx, rcx, rdi
     test rcx, rcx
     je .Lstrcspn_2_evex512_1
     mov rax, rdi
@@ -2353,15 +2349,13 @@ jcc.strcspn_2_evex512:
 .Lstrcspn_2_evex512_1:
     add rax, 64
     vmovdqa64 zmm16, zmmword ptr [rax]
-    vpcmpeqb k0, zmm16, zmm18
-    kmovq rcx, k0
-    vpcmpeqb k0, zmm16, zmm17
-    kmovq rdx, k0
-    or rcx, rdx
-    vptestnmb k0, zmm16, zmm16
-    kmovq rdx, k0
-    or rcx, rdx
-    je .Lstrcspn_2_evex512_1
+    vptestmb k1, zmm16, zmm16
+    vpcmpneqb k1{k1}, zmm16, zmm18
+    vpcmpneqb k1{k1}, zmm16, zmm17
+    kortestq k1, k1
+    jc .Lstrcspn_2_evex512_1
+    kmovq rcx, k1
+    not rcx
     jmp .Lstrcspn_2_evex512_0
 .size strcspn_2_evex512, . - strcspn_2_evex512
 .size jcc.strcspn_2_evex512, . - jcc.strcspn_2_evex512

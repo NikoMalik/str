@@ -1879,13 +1879,10 @@ jcc.strspn_2_evex512:
     mov rax, rdi
     and rax, -64
     vmovdqa64 zmm16, zmmword ptr [rax]
-    vpcmpeqb k0, zmm16, zmm18
-    kmovq rdx, k0
-    vpcmpeqb k0, zmm16, zmm17
-    kmovq rcx, k0
-    or rdx, rcx
-    not rdx
-    shrx rcx, rdx, rdi
+    vpcmpneqb k1, zmm16, zmm18
+    vpcmpneqb k1{k1}, zmm16, zmm17
+    kmovq rcx, k1
+    shrx rcx, rcx, rdi
     test rcx, rcx
     je .Lstrspn_2_evex512_1
     mov rax, rdi
@@ -1894,18 +1891,15 @@ jcc.strspn_2_evex512:
     tzcnt rcx, rcx
     lea rax, [rax + rcx]
     ret
-    .balign 16
+    .balign 32
 .Lstrspn_2_evex512_1:
     add rax, 64
     vmovdqa64 zmm16, zmmword ptr [rax]
-    vpcmpeqb k0, zmm16, zmm18
-    kmovq rcx, k0
-    vpcmpeqb k0, zmm16, zmm17
-    kmovq rdx, k0
-    or rcx, rdx
-    not rcx
-    test rcx, rcx
+    vpcmpneqb k1, zmm16, zmm18
+    vpcmpneqb k1{k1}, zmm16, zmm17
+    kortestq k1, k1
     je .Lstrspn_2_evex512_1
+    kmovq rcx, k1
     jmp .Lstrspn_2_evex512_0
 .size strspn_2_evex512, . - strspn_2_evex512
 .size jcc.strspn_2_evex512, . - jcc.strspn_2_evex512

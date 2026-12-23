@@ -1096,14 +1096,6 @@ evex512.memcpy_evex512:
     mov rax, rdi
     ret
 .Levex512.memcpy_evex512_9:
-    cmp rdx, 1024
-    ja 1f
-    lea ecx, [rdx + 2]
-    test cl, 60
-    jne .Lcopy_evex512_513_1024
-    test dil, 63
-    je .Lcopy_evex512_513_1024
-1:
     cmp rax, rdi
     jne .Lmempcpy_big_evex512
 .Lcopy_evex512_no_overlap:

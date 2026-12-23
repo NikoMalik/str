@@ -1352,29 +1352,6 @@ evex512.memmove_evex512:
     mov rax, rdi
     ret
 .Levex512.memmove_evex512_9:
-    cmp rdx, 1024
-    ja .Lmemmove_evex512_large
-    lea ecx, [rdx + 2]
-    test cl, 60
-    jne 1f
-    test dil, 63
-    jne .Lmemmove_evex512_large
-1:
-    mov rax, rdi
-.Lcopy_evex512_513_1024:
-    .irp reg, 16, 17, 18, 19, 20, 21, 22, 23
-        vmovdqu64 zmm\reg, zmmword ptr [rsi + (\reg - 16) * 64]
-    .endr
-    .irp reg, 24, 25, 26, 27, 28, 29, 30, 31
-        vmovdqu64 zmm\reg, zmmword ptr [rsi + rdx - (32 - \reg) * 64]
-    .endr
-    .irp reg, 16, 17, 18, 19, 20, 21, 22, 23
-        vmovdqu64 zmmword ptr [rdi + (\reg - 16) * 64], zmm\reg
-    .endr
-    .irp reg, 24, 25, 26, 27, 28, 29, 30, 31
-        vmovdqu64 zmmword ptr [rdi + rdx - (32 - \reg) * 64], zmm\reg
-    .endr
-    ret
 .Lmemmove_evex512_large:
     mov rax, rdi
     sub rax, rsi

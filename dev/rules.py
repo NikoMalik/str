@@ -1985,10 +1985,15 @@ def decide(root=ROOT, fleet_dir=None, exclude=(), bootstrap=False, expected_slug
     unknown = excl - set(hosts)
     if unknown:
         raise ValueError('unknown --exclude machine(s): %s' % ', '.join(sorted(unknown)))
+    # The N150 has its own measured copy profile. Keep it for validation
+    # and audits without retuning unrelated CPUs. Explicit fleets use all hosts.
+    if not fleet_dir:
+        excl.add('intel-n150')
     train_machines = sorted(m for m in hosts if m not in excl)
     if not train_machines:
         raise ValueError('cannot exclude every machine in fleet')
     model = fit_model(src, hosts, wls, train_machines)
+    model['train_machines'] = train_machines
     bundles, picker = extract_bundles(src, model)
     return src, hosts, wls, model, bundles, picker
 
@@ -2107,6 +2112,9 @@ def smooth_view(root=ROOT, fleet_dir=None):
         lines.append('\n=== %s (Stage-1 DP smoothed) ===' % fam)
         dp_info = model['dp_smooth'][fam]
         for m in sorted(hosts):
+            if m not in model['train_machines']:
+                lines.append('  %-28s  (validation only)' % m[:28])
+                continue
             if m not in dp_info:
                 lines.append('  %-28s  (canonical non-AVX512)' % m[:28])
                 continue
@@ -2114,7 +2122,7 @@ def smooth_view(root=ROOT, fleet_dir=None):
             h = hosts[m]
             _, gen_lo, cand_ranges = src.family_structure(fam)
             gcands = sorted(c for c, (lo, hi) in cand_ranges.items() if lo <= gen_lo and hi >= 63)
-            tier_choice, _ = resolve_mode_isa_map(fam, gcands, src.base_needs, hosts, wls, sorted(hosts), gen_lo)
+            tier_choice, _ = resolve_mode_isa_map(fam, gcands, src.base_needs, hosts, wls, model['train_machines'], gen_lo)
             tier = isa_tier_of(h['bits'])
             tot_raw, tot_lcb, n_k = 0.0, 0.0, 0
             parts = []
@@ -2188,6 +2196,9 @@ def why(root=ROOT, fleet_dir=None):
             m, h['l1d_kb'], h['l2_kb'], h['l3_kb'], h['l3_share_kb'], ','.join(sorted(h['bits']))
         ) for m, h in hosts.items()),
     ))
+    held_out = sorted(set(hosts) - set(model['train_machines']))
+    if held_out:
+        say('validation only: ' + ', '.join(held_out))
     say('reachable entry bundles (%d): %s' % (len(bundles), ', '.join(b['name'] for b in bundles)))
     say('')
     say('=== BUNDLE PICKER ===')
@@ -2212,16 +2223,16 @@ def why(root=ROOT, fleet_dir=None):
     for p in src.params:
         say('  %-15s (%d leaves): %s' % (p, model['param'][p].n_leaves(), model['param'][p].dump_why('').replace('\n', ' ; ')))
     say('')
-    say('=== IN-SAMPLE REGRET (vs per-machine WLS oracle) ===')
+    say('=== FLEET REGRET (vs per-machine WLS oracle) ===')
     for m, h in hosts.items():
         sr, cr = _eval_model_on_host(src, model, h, wls[m])
         sm = 100.0 * sum(r for _, _, r in sr) / max(1, len(sr))
         fs = '  '.join('%s=%.2f%%' % (f, 100.0 * sum(r for _, _, r in cr[f]) / max(1, len(cr[f]))) for f in FAMILIES)
         say('  %-30s: scalar=%.2f%% | %s' % (m, sm, fs))
-    if len(hosts) >= 2:
+    if len(model['train_machines']) >= 2:
         say('')
         say('=== LEAVE-ONE-MACHINE-OUT (LOMO-CV) GENERALIZATION ===')
-        all_m = sorted(hosts.keys())
+        all_m = model['train_machines']
         for test_m in all_m:
             train_m = [m for m in all_m if m != test_m]
             lm = fit_model(src, hosts, wls, train_m)

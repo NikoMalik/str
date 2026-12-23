@@ -20,6 +20,15 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(rules.make_pick_asm(), (rules.ROOT / 'asm/pick_rules.S').read_text(),
                          'run python3 dev/rules.py --asm asm/pick_rules.S')
 
+    def test_n150_validation_only_in_default_fleet(self):
+        with patch.object(rules, 'fit_model', side_effect=lambda *args: {}) as fit, \
+                patch.object(rules, 'extract_bundles', return_value=([], None)):
+            _, hosts, wls, _, _, _ = rules.decide()
+            self.assertIn('intel-n150', wls)
+            self.assertEqual(set(fit.call_args.args[3]), set(hosts) - {'intel-n150'})
+            rules.decide(fleet_dir=DEV / 'lab/fleet')
+            self.assertEqual(set(fit.call_args.args[3]), set(hosts))
+
     def test_share_only_equal_tables(self):
         src = SimpleNamespace(slots=['fn'], params=['threshold'], unit={'f': 'sse2', 'f_jcc': 'sse2'}, bits={})
         model = {'scalar': {'fn': rules.Node(choice='f')}, 'param': {'threshold': rules.Node(choice='32')}}

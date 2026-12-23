@@ -16,7 +16,7 @@ pick_rules_copy_no:
     RULE STR_ZMM|STR_ERMS|STR_FSRM|STR_L3_INCL, F_L2, -7, F_NONE, 0, .Lpick_copy_no_2
     RULE STR_ZMM|STR_ERMS|STR_FSRM|STR_L3_INCL, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_3
     RULE STR_ZMM|STR_ERMS|STR_FSRM|LARGE_L3_SHARE, F_L3_SHARE, 2, F_NONE, 0, .Lpick_copy_no_7
-    RULE STR_ZMM|STR_ERMS|STR_FSRM|LARGE_L3_SHARE, F_L2, -8, F_NONE, 0, .Lpick_copy_no_2
+    RULE STR_ZMM|STR_ERMS|STR_FSRM|LARGE_L3_SHARE, F_L2, -9, F_NONE, 0, .Lpick_copy_no_2
     RULE STR_ZMM|STR_ERMS|STR_FSRM|LARGE_L3_SHARE, F_NONE, 0, F_NONE, 0, .Lpick_copy_no_3
     RULE STR_ZMM|STR_ERMS|LARGE_L3_SHARE, F_L3_SHARE, 0, F_NONE, 0, .Lpick_copy_no_7
     RULE STR_ZMM|STR_ERMS|LARGE_L3_SHARE, F_L2, -8, F_NONE, 0, .Lpick_copy_no_2
@@ -186,7 +186,7 @@ pick_rules_copy_ob:
 .balign 8
 pick_rules_fill:
     RULE STR_ZMM|STR_ERMS|STR_FSRM|STR_L3_INCL, F_L3, -2, F_NONE, 0, .Lpick_fill_0
-    RULE STR_ERMS|STR_AMD|STR_FSRM, F_L2, 0, F_NONE, 12, .Lpick_fill_1
+    RULE STR_ERMS|STR_AMD|STR_FSRM|STR_FAST_REP, F_L2, 0, F_NONE, 12, .Lpick_fill_1
     RULE STR_ERMS|STR_AMD|STR_FSRM, F_NONE, 12, F_NONE, 0, .Lpick_fill_2
     RULE STR_ERMS|STR_FSRM, F_NONE, 12, F_NONE, 0, .Lpick_fill_1
     RULE STR_ERMS|STR_FSRM, F_NONE, 0, F_NONE, 0, .Lpick_fill_2
@@ -234,6 +234,10 @@ pick_rules_fill:
 .balign 8
 pick_rules_chr:
     RULE STR_ZMM|STR_ERMS|STR_FSRM|STR_L3_INCL, F_NONE, 0, F_NONE, 0, .Lpick_chr_0
+    RULE STR_AVX512|STR_AMD|STR_FAST_REP, F_L3, -1, F_NONE, 0, .Lpick_chr_1
+    RULE STR_AVX512|STR_AMD|STR_FAST_REP, F_NONE, 0, F_NONE, 0, .Lpick_chr_0
+    RULE STR_AVX512|STR_AMD, F_NONE, 21, F_NONE, 0, .Lpick_chr_1
+    RULE STR_AVX512|STR_AMD, F_NONE, 0, F_NONE, 0, .Lpick_chr_0
     RULE STR_AVX512, F_L3, -1, F_NONE, 0, .Lpick_chr_1
     RULE STR_AVX512, F_NONE, 0, F_NONE, 0, .Lpick_chr_0
     RULE 0, F_NONE, 0, F_NONE, 0, .Lpick_chr_2

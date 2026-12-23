@@ -413,8 +413,9 @@ class LabTest(unittest.TestCase):
 
         for flags, nt in (({'FSRM'}, 27), ({'FSRS', 'FZRM'}, 25), ({'FSRM', 'FSRS', 'FZRM'}, 27)):
             host = {'bits': (bits - {'L3_INCL', 'FSRM'}) | flags, 'l2_log2': 21, 'l3_share_log2': 25}
-            self.assertEqual(copy.predict(host, 12), 'copy_of_loop_evex512')
-            self.assertEqual(copy.predict(host, 13), 'copy_no_rep_avx2')
+            rep = 12 if 'FSRM' in flags else 13
+            self.assertEqual(copy.predict(host, rep - 1), 'copy_of_loop_evex512')
+            self.assertEqual(copy.predict(host, rep), 'copy_no_rep_avx2')
             self.assertEqual(copy.predict(host, nt - 1), 'copy_no_rep_avx2')
             self.assertEqual(copy.predict(host, nt), 'copy_no_nt2_evex512')
             self.assertEqual(forward.predict(host, 11), 'copy_of_loop_evex512')
@@ -435,7 +436,10 @@ class LabTest(unittest.TestCase):
         amd = (bits - {'L3_INCL'}) | {'AMD', 'FAST_REP'}
         forward = trees['copy_of']
         zen4 = amd - {'FAST_REP'}
-        zen4_host = {'bits': zen4, 'l2_log2': 20, 'l3_share_log2': 21}
+        zen4_host = {'bits': zen4, 'l2_log2': 20, 'l3_share_log2': 21, 'l3_log2': 25}
+        self.assertEqual(trees['chr'].predict(zen4_host, 20), 'chr_loop_evex512')
+        self.assertEqual(trees['chr'].predict(zen4_host, 21), 'chr_loop_evex')
+        self.assertEqual(trees['chr'].predict(dict(zen4_host, bits=amd), 21), 'chr_loop_evex512')
         self.assertNotIn('rep', trees['copy_no'].predict(zen4_host, 16))
         self.assertNotIn('rep', trees['copy_of'].predict(zen4_host, 16))
         for flags in (zen4, zen4 - {'AVX512', 'ZMM'}):
@@ -463,9 +467,13 @@ class LabTest(unittest.TestCase):
         model = rules.fit_model(rules.Sources(DEV.parent), {'zen': host}, {'zen': samples}, ['zen'])
         fill = model['class']['fill']
         for flags, l2, isa in ((bits, 19, 'avx2'), (bits | {'AVX512', 'ZMM'}, 20, 'evex512')):
-            fns, cuts = rules.compress_regimes(fill, dict(host, bits=flags, l2_log2=l2), 9)
+            fns, cuts = rules.compress_regimes(fill, dict(host, bits=flags | {'FAST_REP'}, l2_log2=l2), 9)
             self.assertEqual(cuts, [4096, 1 << l2])
             self.assertEqual(fns, ['fill_rep', f'fill_loop_{isa}', 'fill_rep'])
+            fns, cuts = rules.compress_regimes(fill, dict(host, bits=flags, l2_log2=l2), 9)
+            self.assertEqual(cuts[0], 4096)
+            self.assertEqual(fns[:2], ['fill_rep', f'fill_loop_{isa}'])
+            self.assertEqual(fill.predict(dict(host, bits=flags, l2_log2=l2), 26), f'fill_loop_{isa}')
         for flag in ('AMD', 'FSRM'):
             self.assertEqual(fill.predict(dict(host, bits=bits - {flag}), 12), 'fill_rep')
 

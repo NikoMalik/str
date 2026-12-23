@@ -1430,7 +1430,8 @@ def fit_model(src, hosts, wls, train_machines):
             pred=('cache_ge', 'l2_log2', -7), yes=no_mode['rep'], no=no_loop))
         large_loop = Node(pred=('cache_ge', 'l2_log2', -8), yes=no_mode['rep'], no=no_loop)
         large_copy = Node(pred=('bit', 'FSRM'), yes=Node(
-            pred=('cache_ge', 'l3_share_log2', 2), yes=no_mode['nt2'], no=large_loop), no=Node(
+            pred=('cache_ge', 'l3_share_log2', 2), yes=no_mode['nt2'], no=Node(
+                pred=('cache_ge', 'l2_log2', -9), yes=no_mode['rep'], no=no_loop)), no=Node(
                 pred=('cache_ge', 'l3_share_log2', 0), yes=no_mode['nt2'], no=large_loop))
         jcc_evex = Node(pred=('all', ('bit', 'AVX512'), ('bit', 'JCC')), yes=Node(
             pred=('cache_ge', 'l3_share_log2', 0), yes=no_mode['nt2'], no=Node(
@@ -1475,7 +1476,11 @@ def fit_model(src, hosts, wls, train_machines):
             class_trees['copy_of'] = Node(pred=amd_wide_l3, yes=amd_forward, no=class_trees['copy_of'])
     if 'chr_loop_evex512' in src.base_needs:
         scan = Node(choice='chr_loop_evex512', known_bits={'AVX512'})
-        class_trees['chr'] = Node(pred=wide, yes=scan, no=class_trees['chr'])
+        amd_scan = Node(pred=('k_ge', 21),
+                        yes=Node(choice='chr_loop_evex', known_bits={'AVX512'}), no=scan)
+        amd = ('all', ('bit', 'AVX512'), ('bit', 'AMD'))
+        amd_chr = Node(pred=('bit', 'FAST_REP'), yes=class_trees['chr'], no=amd_scan)
+        class_trees['chr'] = Node(pred=wide, yes=scan, no=Node(pred=amd, yes=amd_chr, no=class_trees['chr']))
     if 'copy_ob_loop_evex512' in src.base_needs:
         backward = Node(choice='copy_ob_loop_evex512', known_bits={'ZMM'})
         class_trees['copy_ob'] = Node(pred=('bit', 'AMD'), yes=Node(
@@ -1494,7 +1499,7 @@ def fit_model(src, hosts, wls, train_machines):
         fzrm = ('all', ('bit', 'ERMS'), ('bit', 'FZRM'))
         fitted = Node(pred=fsrm, yes=class_trees['fill'], no=Node(pred=fzrm, yes=zero_fill, no=class_trees['fill']))
         amd = (*fsrm, ('bit', 'AMD'), ('k_ge', 12))
-        amd_fill = Node(pred=('cache_ge', 'l2_log2', 0), yes=fill_mode['rep'], no=fill_mode['loop'])
+        amd_fill = Node(pred=('all', ('bit', 'FAST_REP'), ('cache_ge', 'l2_log2', 0)), yes=fill_mode['rep'], no=fill_mode['loop'])
         class_trees['fill'] = Node(pred=large, yes=stream, no=Node(pred=amd, yes=amd_fill, no=fitted))
 
     return {

@@ -1,0 +1,79 @@
+name: Proof stage
+
+on:
+  workflow_call:
+    inputs:
+      stage:
+        type: string
+        required: true
+      shards:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  prove:
+    name: Shard ${{ strategy.job-index }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        targets: ${{ fromJSON(inputs.shards) }}
+    env:
+      BUILD_CACHE_DIR: ${{ github.workspace }}/.proof-cache
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install solvers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld z3
+          curl --fail --location --retry 3 --silent --show-error \
+            https://github.com/bitwuzla/bitwuzla/releases/download/0.9.1/Bitwuzla-Linux-x86_64-static.zip \
+            -o "$RUNNER_TEMP/bitwuzla.zip"
+          echo "057f1546ae2068df57beb178f3eeab1678f0e5f0c378787a05b7bb294617c9c6  $RUNNER_TEMP/bitwuzla.zip" | sha256sum --check
+          unzip -p "$RUNNER_TEMP/bitwuzla.zip" '*/bin/bitwuzla' > "$RUNNER_TEMP/bitwuzla"
+          chmod +x "$RUNNER_TEMP/bitwuzla"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Restore proofs of earlier runs
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.BUILD_CACHE_DIR }}
+          key: proof-${{ github.sha }}
+          restore-keys: proof-
+
+      - name: Fetch proofs of earlier stages
+        if: inputs.stage != '0'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: proof-cache-*
+          path: ${{ env.BUILD_CACHE_DIR }}
+          merge-multiple: true
+
+      - name: Prove
+        timeout-minutes: 340
+        run: |
+          mkdir -p "$BUILD_CACHE_DIR"
+          touch "$RUNNER_TEMP/start"
+          ./build -j"$(nproc)" -k ${{ matrix.targets }}
+
+      - name: Collect new proofs
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/new"
+          cd "$BUILD_CACHE_DIR" || exit 0
+          find cas uid -type f -newer "$RUNNER_TEMP/start" -exec cp --parents {} "$RUNNER_TEMP/new" \; || true
+
+      - name: Keep the proofs for later stages
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-cache-s${{ inputs.stage }}-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/new
+          retention-days: 3
+          if-no-files-found: ignore

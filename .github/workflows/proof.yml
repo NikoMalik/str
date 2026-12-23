@@ -1,0 +1,109 @@
+name: Proof
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: proof-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    outputs:
+      s0: ${{ steps.plan.outputs.s0 }}
+      s1: ${{ steps.plan.outputs.s1 }}
+      s2: ${{ steps.plan.outputs.s2 }}
+      s3: ${{ steps.plan.outputs.s3 }}
+      s4: ${{ steps.plan.outputs.s4 }}
+      s5: ${{ steps.plan.outputs.s5 }}
+      s6: ${{ steps.plan.outputs.s6 }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - id: plan
+        name: Split the proofs into stages
+        run: python3 dev/proof/stages.py --stages 7 --shards 16 | tee -a "$GITHUB_OUTPUT"
+
+  s0:
+    needs: plan
+    uses: ./.github/workflows/proof-stage.yml
+    with:
+      stage: '0'
+      shards: ${{ needs.plan.outputs.s0 }}
+
+  s1:
+    needs: [plan, s0]
+    uses: ./.github/workflows/proof-stage.yml
+    with:
+      stage: '1'
+      shards: ${{ needs.plan.outputs.s1 }}
+
+  s2:
+    needs: [plan, s1]
+    uses: ./.github/workflows/proof-stage.yml
+    with:
+      stage: '2'
+      shards: ${{ needs.plan.outputs.s2 }}
+
+  s3:
+    needs: [plan, s2]
+    uses: ./.github/workflows/proof-stage.yml
+    with:
+      stage: '3'
+      shards: ${{ needs.plan.outputs.s3 }}
+
+  s4:
+    needs: [plan, s3]
+    uses: ./.github/workflows/proof-stage.yml
+    with:
+      stage: '4'
+      shards: ${{ needs.plan.outputs.s4 }}
+
+  s5:
+    needs: [plan, s4]
+    uses: ./.github/workflows/proof-stage.yml
+    with:
+      stage: '5'
+      shards: ${{ needs.plan.outputs.s5 }}
+
+  s6:
+    needs: [plan, s5]
+    uses: ./.github/workflows/proof-stage.yml
+    with:
+      stage: '6'
+      shards: ${{ needs.plan.outputs.s6 }}
+
+  save:
+    name: Save proofs for later runs
+    needs: [plan, s0, s1, s2, s3, s4, s5, s6]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Restore proofs of earlier runs
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/.proof-cache
+          key: proof-${{ github.sha }}
+          restore-keys: proof-
+
+      - name: Add the proofs of this run
+        uses: actions/download-artifact@v4
+        with:
+          pattern: proof-cache-*
+          path: ${{ github.workspace }}/.proof-cache
+          merge-multiple: true
+
+      - name: Save
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.proof-cache
+          key: proof-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}

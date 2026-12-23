@@ -201,6 +201,16 @@ proof_elf = command(
     color="cyan",
 )
 
+configs = command(
+    name="configs",
+    inputs=[*RULES_SOURCES, "$(S)/asm/pick_rules.S"],
+    outputs=["$(B)/pick_rules.S"],
+    cmd=["sh", "-c", 'python3 "$0" --asm "$1" && cmp "$1" "$2"', "$(S)/dev/rules.py",
+         "$(B)/pick_rules.S", "$(S)/asm/pick_rules.S"],
+    descr="CK",
+    color="light-green",
+)
+
 proof_model = command(
     name="proof_model",
     inputs=RULES_SOURCES,

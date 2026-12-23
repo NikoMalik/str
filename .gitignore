@@ -1,6 +1,7 @@
 /.build*/
 /.lab/
 /arch_pkg_*
+/configs
 /lab
 /lab_*
 /libstr

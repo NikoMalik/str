@@ -93,6 +93,12 @@ CPUs are written by hand on top of the learned trees in `fit_model`. After
 either change run `python3 dev/rules.py --asm asm/pick_rules.S` and compare
 the new table with `lab.py compare`
 
+The default model validates and audits the Intel N150 run but excludes
+it from training the shared rules. Its copy profile comes from the N150
+tournament and A/B measurements. To see the effect of training on every
+host, run `python3 dev/rules.py --fleet dev/lab/fleet --asm` and compare
+the output with `asm/pick_rules.S`.
+
 Remote hosts live in `.lab/hosts.json`, which is not tracked. Each key is a
 host name for `--hosts`, `ssh` is the ssh destination, `cpu` is the measured
 core and `slug` names its fleet file. An entry named `local` replaces the

@@ -293,6 +293,7 @@ class Node:
         return (
             'AMD' not in self.known_bits
             and 'ZMM' not in self.known_bits
+            and 'JCC' not in self.forbidden_isa
             and 'AVX2' not in self.forbidden_isa
             and 'SSE42' not in self.forbidden_isa
         )
@@ -310,10 +311,16 @@ class Node:
         ])
 
 
+N150_BITS = frozenset({'SSE42', 'AVX2', 'ERMS', 'FSRM'})
+
+
 def eval_pred(pred, host, k=None):
     kind = pred[0]
     if kind == 'all':
         return all(eval_pred(term, host, k) for term in pred[1:])
+    if kind == 'n150':
+        return (host['bits'] == N150_BITS and host['l3_share_log2'] == host['l2_log2']
+                and host['l3_log2'] == host['l2_log2'] + 2)
     if kind == 'bit':
         return pred[1] in host['bits']
     if kind == 'k_ge':
@@ -329,6 +336,8 @@ def fmt_pred_why(pred):
     kind = pred[0]
     if kind == 'all':
         return ' and '.join(fmt_pred_why(term) for term in pred[1:])
+    if kind == 'n150':
+        return 'N150_PROFILE'
     if kind == 'bit':
         return pred[1]
     if kind == 'k_ge':
@@ -344,6 +353,9 @@ def fmt_pred_c(pred):
     kind = pred[0]
     if kind == 'all':
         return ' && '.join('(' + fmt_pred_c(term) + ')' for term in pred[1:])
+    if kind == 'n150':
+        flags = ' | '.join('STR_' + b for b in sorted(N150_BITS))
+        return f'f->bits == ({flags}) && f->l3_share_log2 == f->l2_log2 && f->l3_log2 == f->l2_log2 + 2'
     if kind == 'bit':
         return 'f->bits & STR_%s' % pred[1]
     if kind == 'k_ge':
@@ -408,6 +420,8 @@ def pick_rows(node, bits=frozenset(), conds=()):
     for term in pick_terms(node.pred):
         if term[0] == 'bit':
             yes_bits.add('STR_' + term[1])
+        elif term == ('n150',):
+            yes_bits.add('N150_PROFILE')
         elif term == ('cache_diff_ge', 'l3_share_log2', 'l2_log2', 3):
             yes_bits.add('LARGE_L3_SHARE')
         elif term[0] in ('cache_ge', 'k_ge'):
@@ -433,6 +447,7 @@ def pick_reachable(rows):
 def make_pick_asm(root=ROOT, fleet_dir=None):
     _, _, _, model, _, _ = decide(root, fleet_dir)
     order = {'STR_' + b: v for b, v in Sources(root).bits.items()}
+    order['N150_PROFILE'] = 1 << 30
     order['LARGE_L3_SHARE'] = 1 << 31
     text = ['.pushsection .data.rel.ro.str_pick, "aw", @progbits']
     for fam in PICK_FAMILIES:
@@ -1419,6 +1434,14 @@ def fit_model(src, hosts, wls, train_machines):
     fsrm = ('all', ('bit', 'ERMS'), ('bit', 'FSRM'))
     fsrm_bits = frozenset({'ERMS', 'FSRM'})
 
+    def n150_kernel(name):
+        return Node(choice=name, known_bits=N150_BITS, forbidden_isa={'JCC'})
+
+    def n150_move(fam):
+        return Node(pred=stream_at, yes=n150_kernel(fam + '_nt_avx2'), no=n150_kernel(fam + '_loop_sse2'))
+
+    n150 = ('n150',)
+    stream_at = ('cache_ge', 'l3_share_log2', 0)
     if {'copy_no', 'copy_of'} <= isa_by_fam.keys():
         no_loop = compose_mode_and_isa(Node(choice='loop'), isa_by_fam['copy_no'], known_bits=fsrm_bits)
         if 'copy_of_loop_evex512' in src.base_needs:
@@ -1436,7 +1459,11 @@ def fit_model(src, hosts, wls, train_machines):
         jcc_evex = Node(pred=('all', ('bit', 'AVX512'), ('bit', 'JCC')), yes=Node(
             pred=('cache_ge', 'l3_share_log2', 0), yes=no_mode['nt2'], no=Node(
                 pred=('cache_ge', 'l2_log2', -3), yes=no_mode['rep'], no=no_loop)), no=class_trees['copy_no'])
-        other_copy = Node(pred=wide_l3, yes=large_copy, no=Node(pred=fsrm, yes=other_copy, no=jcc_evex))
+        # On the N150 all three families switch to streaming above the L3 share.
+        # Keep the existing loop/rep split for disjoint cached copies.
+        other_copy = Node(pred=fsrm, yes=other_copy, no=jcc_evex)
+        other_copy = Node(pred=('all', n150, stream_at), yes=n150_kernel('copy_no_nt_avx2'), no=other_copy)
+        other_copy = Node(pred=wide_l3, yes=large_copy, no=other_copy)
         amd_zmm = ('all', ('bit', 'ERMS'), ('bit', 'AMD'), ('bit', 'FAST_REP'), ('bit', 'ZMM'))
         amd_copy = Node(pred=('cache_ge', 'l2_log2', -6), yes=no_mode['rep'], no=no_loop)
         amd_cached = Node(pred=('cache_ge', 'l3_share_log2', 2), yes=Node(choice='nt'), no=Node(choice='loop'))
@@ -1457,8 +1484,9 @@ def fit_model(src, hosts, wls, train_machines):
         large_forward = Node(pred=('cache_ge', 'l2_log2', -9), yes=rep, no=loop)
         stream = Node(choice='copy_of_nt_evex512', known_bits={'ZMM'})
         wide_forward = Node(pred=('cache_ge', 'l3_log2', -1), yes=stream, no=forward_ranges(-3, 1))
+        forward = Node(pred=fsrm, yes=forward_ranges(-4, 3), no=class_trees['copy_of'])
         forward = Node(pred=wide, yes=wide_forward, no=Node(pred=wide_l3, yes=large_forward, no=Node(
-            pred=fsrm, yes=forward_ranges(-4, 3), no=class_trees['copy_of'])))
+            pred=n150, yes=n150_move('copy_of'), no=forward)))
         amd_forward = Node(pred=('cache_ge', 'l2_log2', -5), yes=rep, no=loop)
         class_trees['copy_of'] = Node(pred=amd_zmm, yes=amd_forward, no=Node(
             pred=('bit', 'AMD'), yes=class_trees['copy_of'], no=forward))
@@ -1486,7 +1514,8 @@ def fit_model(src, hosts, wls, train_machines):
         class_trees['copy_ob'] = Node(pred=('bit', 'AMD'), yes=Node(
             pred=('all', ('bit', 'FAST_REP'), ('bit', 'ZMM')), yes=backward, no=class_trees['copy_ob']), no=Node(
             pred=(*wide, ('cache_ge', 'l3_log2', -2)), yes=Node(choice='copy_ob_nt_evex512', known_bits={'ZMM'}), no=Node(
-                pred=('bit', 'ZMM'), yes=backward, no=class_trees['copy_ob'])))
+                pred=n150, yes=n150_move('copy_ob'), no=Node(
+                    pred=('bit', 'ZMM'), yes=backward, no=class_trees['copy_ob']))))
     if 'fill_nt_evex512' in src.base_needs:
         stream = Node(choice='fill_nt_evex512', known_bits={'ZMM'})
         large = (*wide, ('cache_ge', 'l3_log2', -2))
@@ -1600,6 +1629,8 @@ def pred_depends_on_k(pred):
 
 def pred_for_bits(pred, bits):
     """Return None if the CPU flags alone cannot decide the predicate."""
+    if pred[0] == 'n150':
+        return None if bits == N150_BITS else False
     if pred[0] == 'bit':
         return pred[1] in bits
     if pred[0] == 'all':
@@ -1954,10 +1985,15 @@ def decide(root=ROOT, fleet_dir=None, exclude=(), bootstrap=False, expected_slug
     unknown = excl - set(hosts)
     if unknown:
         raise ValueError('unknown --exclude machine(s): %s' % ', '.join(sorted(unknown)))
+    # The N150 has its own measured copy profile. Keep it for validation
+    # and audits without retuning unrelated CPUs. Explicit fleets use all hosts.
+    if not fleet_dir:
+        excl.add('intel-n150')
     train_machines = sorted(m for m in hosts if m not in excl)
     if not train_machines:
         raise ValueError('cannot exclude every machine in fleet')
     model = fit_model(src, hosts, wls, train_machines)
+    model['train_machines'] = train_machines
     bundles, picker = extract_bundles(src, model)
     return src, hosts, wls, model, bundles, picker
 
@@ -2076,6 +2112,9 @@ def smooth_view(root=ROOT, fleet_dir=None):
         lines.append('\n=== %s (Stage-1 DP smoothed) ===' % fam)
         dp_info = model['dp_smooth'][fam]
         for m in sorted(hosts):
+            if m not in model['train_machines']:
+                lines.append('  %-28s  (validation only)' % m[:28])
+                continue
             if m not in dp_info:
                 lines.append('  %-28s  (canonical non-AVX512)' % m[:28])
                 continue
@@ -2083,7 +2122,7 @@ def smooth_view(root=ROOT, fleet_dir=None):
             h = hosts[m]
             _, gen_lo, cand_ranges = src.family_structure(fam)
             gcands = sorted(c for c, (lo, hi) in cand_ranges.items() if lo <= gen_lo and hi >= 63)
-            tier_choice, _ = resolve_mode_isa_map(fam, gcands, src.base_needs, hosts, wls, sorted(hosts), gen_lo)
+            tier_choice, _ = resolve_mode_isa_map(fam, gcands, src.base_needs, hosts, wls, model['train_machines'], gen_lo)
             tier = isa_tier_of(h['bits'])
             tot_raw, tot_lcb, n_k = 0.0, 0.0, 0
             parts = []
@@ -2157,6 +2196,9 @@ def why(root=ROOT, fleet_dir=None):
             m, h['l1d_kb'], h['l2_kb'], h['l3_kb'], h['l3_share_kb'], ','.join(sorted(h['bits']))
         ) for m, h in hosts.items()),
     ))
+    held_out = sorted(set(hosts) - set(model['train_machines']))
+    if held_out:
+        say('validation only: ' + ', '.join(held_out))
     say('reachable entry bundles (%d): %s' % (len(bundles), ', '.join(b['name'] for b in bundles)))
     say('')
     say('=== BUNDLE PICKER ===')
@@ -2181,16 +2223,16 @@ def why(root=ROOT, fleet_dir=None):
     for p in src.params:
         say('  %-15s (%d leaves): %s' % (p, model['param'][p].n_leaves(), model['param'][p].dump_why('').replace('\n', ' ; ')))
     say('')
-    say('=== IN-SAMPLE REGRET (vs per-machine WLS oracle) ===')
+    say('=== FLEET REGRET (vs per-machine WLS oracle) ===')
     for m, h in hosts.items():
         sr, cr = _eval_model_on_host(src, model, h, wls[m])
         sm = 100.0 * sum(r for _, _, r in sr) / max(1, len(sr))
         fs = '  '.join('%s=%.2f%%' % (f, 100.0 * sum(r for _, _, r in cr[f]) / max(1, len(cr[f]))) for f in FAMILIES)
         say('  %-30s: scalar=%.2f%% | %s' % (m, sm, fs))
-    if len(hosts) >= 2:
+    if len(model['train_machines']) >= 2:
         say('')
         say('=== LEAVE-ONE-MACHINE-OUT (LOMO-CV) GENERALIZATION ===')
-        all_m = sorted(hosts.keys())
+        all_m = model['train_machines']
         for test_m in all_m:
             train_m = [m for m in all_m if m != test_m]
             lm = fit_model(src, hosts, wls, train_m)

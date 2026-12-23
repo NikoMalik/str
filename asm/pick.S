@@ -15,6 +15,10 @@
    flags as the 9800X3D, but a smaller L3 share relative to L2. */
 .set LARGE_L3_SHARE, 1 << 31
 
+/* Match the N150's exact flags and rounded cache ratios. AVX2 and
+   FSRM alone would also match CPUs with wider vectors or a larger LLC. */
+.set N150_PROFILE, 1 << 30
+
 .set F_NONE, -1
 .set F_L1, 4
 .set F_L2, 8
@@ -33,6 +37,16 @@
 pick_walk:
     mov r8d, dword ptr [rdi]
     mov eax, dword ptr [rdi + F_L2]
+    cmp r8d, STR_SSE42|STR_AVX2|STR_ERMS|STR_FSRM
+    jne .Lpick_large_l3
+    cmp dword ptr [rdi + F_L3_SHARE], eax
+    jne .Lpick_large_l3
+    add eax, 2
+    cmp dword ptr [rdi + F_L3], eax
+    jne .Lpick_try
+    or r8d, N150_PROFILE
+    jmp .Lpick_try
+.Lpick_large_l3:
     add eax, 3
     cmp dword ptr [rdi + F_L3_SHARE], eax
     jb .Lpick_try

@@ -71,8 +71,9 @@ python3 dev/lab/import_fleet.py .lab/inbox .lab/imported
 ## GitHub Fleet
 
 The manual `Fleet` workflow in `.github/workflows/fleet.yml` builds the
-static bench once and runs `--validate --trace --accept` on 20 GitHub
-runners, 10 on Ubuntu 24.04 and 10 on 22.04. The runners land on
+static bench once and runs `--validate --trace --accept` on GitHub
+runners, `slots` on Ubuntu 24.04 and as many on 22.04, 20 each by
+default and at most 128. The runners land on
 different CPUs, for example AMD EPYC 7763, 9V74 and 9V45 and Intel Xeon
 6975P and Platinum 8573C. Start it from the Actions tab with Run workflow.
 The `fleet-probes` artifact holds one `SLUG-gha.SLOT.txt.xz` per runner

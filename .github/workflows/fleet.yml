@@ -7,6 +7,10 @@ on:
         description: Build the portable bench without running the fleet
         type: boolean
         default: false
+      slots:
+        description: Runners per Ubuntu version
+        type: number
+        default: 20
 
 permissions:
   contents: read
@@ -41,6 +45,16 @@ jobs:
           compression-level: 0
           retention-days: 30
 
+      - name: List probe slots
+        id: slots
+        env:
+          SLOTS: ${{ inputs.slots }}
+        run: |
+          python3 -c 'import json, os; n = max(1, min(int(os.environ["SLOTS"] or 20), 128)); print("list=" + json.dumps(["s%02d" % i for i in range(1, n + 1)]))' >> "$GITHUB_OUTPUT"
+
+    outputs:
+      slots: ${{ steps.slots.outputs.list }}
+
   probe:
     name: Probe ${{ matrix.slot }} (${{ matrix.os }})
     needs: build
@@ -50,7 +64,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        slot: [s01, s02, s03, s04, s05, s06, s07, s08, s09, s10]
+        slot: ${{ fromJSON(needs.build.outputs.slots) }}
         os: [ubuntu-24.04, ubuntu-22.04]
     steps:
       - name: Download bench

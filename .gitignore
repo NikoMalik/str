@@ -7,3 +7,6 @@
 /libstr
 /proof_*
 __pycache__/
+/str-probe/
+/.str-probe.*/
+/*.txt.xz

@@ -73,6 +73,14 @@ Python 3.14 or newer to unpack the pinned Arch packages, Clang and LLD to
 link the static bench against glibc 2.43, and GNU tar and xz to package it.
 Use the same archive for all machines in a run
 
+With Nix and a clone of the repository, nothing else has to be installed.
+This builds the archive in the dev shell, downloads the pinned packages
+and runs the bench, the result lands in the clone
+
+```fish
+nix develop --command sh -c './build lab_probe && tar -xf .build/lab/str-probe.tar.xz && ./str-probe/run-fleet'
+```
+
 Put returned files in `.lab/inbox` and import them into an empty directory
 for review before changing the training set
 

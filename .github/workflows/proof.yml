@@ -31,7 +31,7 @@ jobs:
 
       - id: plan
         name: Split the proofs into stages
-        run: python3 dev/proof/stages.py --stages 7 --shards 16 | tee -a "$GITHUB_OUTPUT"
+        run: python3 dev/proof/stages.py --stages 7 --shards 32 | tee -a "$GITHUB_OUTPUT"
 
   s0:
     needs: plan
@@ -101,6 +101,13 @@ jobs:
           pattern: proof-cache-*
           path: ${{ github.workspace }}/.proof-cache
           merge-multiple: true
+
+      - name: Merge the solver answers
+        run: |
+          cd "$GITHUB_WORKSPACE/.proof-cache/answers" || exit 0
+          { cat ./*.txt 2>/dev/null || true; } | sort -u > "$RUNNER_TEMP/all.txt"
+          rm -f ./*.txt
+          mv "$RUNNER_TEMP/all.txt" all.txt
 
       - name: Save
         uses: actions/cache/save@v4

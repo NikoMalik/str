@@ -58,14 +58,16 @@ jobs:
       - name: Prove
         timeout-minutes: 340
         run: |
-          mkdir -p "$BUILD_CACHE_DIR"
+          mkdir -p "$BUILD_CACHE_DIR/answers" ~/proof-cache
+          { cat "$BUILD_CACHE_DIR"/answers/*.txt 2>/dev/null || true; } | sort -u > ~/proof-cache/answers.txt
           touch "$RUNNER_TEMP/start"
           ./build -j"$(nproc)" -k ${{ matrix.targets }}
 
       - name: Collect new proofs
         if: always()
         run: |
-          mkdir -p "$RUNNER_TEMP/new"
+          mkdir -p "$RUNNER_TEMP/new/answers"
+          cp ~/proof-cache/answers.txt "$RUNNER_TEMP/new/answers/s${{ inputs.stage }}-${{ strategy.job-index }}.txt" || true
           cd "$BUILD_CACHE_DIR" || exit 0
           find cas uid -type f -newer "$RUNNER_TEMP/start" -exec cp --parents {} "$RUNNER_TEMP/new" \; || true
 

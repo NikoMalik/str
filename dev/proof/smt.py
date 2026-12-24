@@ -714,7 +714,7 @@ def select(m, addr):
             return ite(eq(a, addr), v, select(base, addr))
         break
     if m.op in ('win', 'fill'):
-        inside = and_(ule(m.args[1], addr), ult(addr, m.args[2]))
+        inside = within_win(m, addr)
         return ite(inside, select(m.args[3], addr) if m.op == 'win' else m.args[3], select(m.args[0], addr))
     return _mk('select', 8, (m, addr))
 
@@ -748,6 +748,17 @@ def exists_(x, body):
 
 
 BINDERS = ('lam', 'forall', 'exists')
+
+
+def to_end(m):
+    lo, hi = m.args[1], m.args[2]
+    return is_const(hi) and hi.val == 0 and is_const(lo) and lo.val != 0
+
+
+def within_win(m, addr):
+    if to_end(m):
+        return ule(m.args[1], addr)
+    return and_(ule(m.args[1], addr), ult(addr, m.args[2]))
 
 
 def win(m, lo, hi, h):
@@ -1099,10 +1110,10 @@ class Solver:
             return '(select %s %s)' % (n(a[0]), n(a[1]))
         if t.op == 'store':
             return '(store %s %s %s)' % (n(a[0]), n(a[1]), n(a[2]))
-        if t.op == 'fill':
-            return '(lambda ((x (_ BitVec 64))) (ite (and (bvule %s x) (bvult x %s)) %s (select %s x)))' % (n(a[1]), n(a[2]), n(a[3]), n(a[0]))
-        if t.op == 'win':
-            return '(lambda ((x (_ BitVec 64))) (ite (and (bvule %s x) (bvult x %s)) (select %s x) (select %s x)))' % (n(a[1]), n(a[2]), n(a[3]), n(a[0]))
+        if t.op in ('fill', 'win'):
+            inside = '(bvule %s x)' % n(a[1]) if to_end(t) else '(and (bvule %s x) (bvult x %s))' % (n(a[1]), n(a[2]))
+            value = n(a[3]) if t.op == 'fill' else '(select %s x)' % n(a[3])
+            return '(lambda ((x (_ BitVec 64))) (ite %s %s (select %s x)))' % (inside, value, n(a[0]))
         raise ValueError(t.op)
 
     def check(self, *conds, keep=False, timeout=None, bare=False, loose=False, qtimeout=QTIMEOUT, abstract=None):

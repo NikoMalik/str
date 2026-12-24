@@ -1820,7 +1820,7 @@ class SpanLong(Span):
             if not S.is_const(m2.args[1]):
                 vals.add(m2.args[2])
             m2 = m2.args[0]
-        v = next(iter(vals)) if len(vals) == 1 and S.is_const(next(iter(vals))) and next(iter(vals)).val else None
+        v = next(iter(vals)) if len(vals) == 1 and S.is_const(next(iter(vals))) else None
         for kind, c in sorted(set(forms)):
             if kind == 'byte' and v is not None:
                 self.table_v[(kind, c)] = v
@@ -1846,7 +1846,7 @@ class SpanLong(Span):
     def table_is(self, mem, kind, c, x, want):
         v = self.table_v.get((kind, c))
         if v is not None:
-            return S.eq(S.select(mem, S.add(const(64, c), S.zext(x, 64))), S.ite(want, v, const(8, 0)))
+            return S.eq(S.select(mem, S.add(const(64, c), S.zext(x, 64))), S.ite(want, v, const(8, int(not v.val))))
         return S.eq(self.table_bit(mem, kind, c, x), want)
 
     def table_bit(self, mem, kind, c, x):

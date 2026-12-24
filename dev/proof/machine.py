@@ -430,7 +430,7 @@ def window_load(m, st, addr, n):
         if deep.op == 'store':
             more.append(S.eq(deep.args[1], x))
         else:
-            more.append(S.and_(S.ule(deep.args[1], x), S.ult(x, deep.args[2])))
+            more.append(S.within_win(deep, x))
         deep = deep.args[0]
     if deep is not arr:
         ways.insert(0, (deep, more))

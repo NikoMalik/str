@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -7,6 +8,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import layout
@@ -117,6 +119,22 @@ def complete(r):
             and (r.get('classes') == 1 or 'align' not in r))
 
 
+def prover_digest():
+    h = hashlib.sha256()
+    for p in sorted(HERE.glob('*.py')) + [HERE.parent / n for n in ('x86.py', 'elf.py', 'layout.py')]:
+        h.update(str(p.relative_to(ROOT)).encode() + b'\0' + p.read_bytes() + b'\0')
+    return h.hexdigest()
+
+
+def cert_path(img, args, lo):
+    if os.environ.get('STR_PROOF_CACHE', '1') == '0':
+        return None
+    import run
+    key = [run.proof_key(img, args.spec, args.func), args.classes or 1, args.align, args.setmax, lo, prover_digest()]
+    key = hashlib.sha256(json.dumps(key, default=str).encode()).hexdigest()
+    return Path(os.environ.get('STR_PROOF_CERTS') or Path.home() / 'proof-cache' / 'certs') / key[:2] / (key + '.json')
+
+
 def write(out, r, text=''):
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     Path(out).write_text(text + 'RESULT ' + json.dumps(r) + '\n')
@@ -182,6 +200,14 @@ def main():
                          'seconds': round(sum(r['seconds'] for r in rs), 1)})
         return
 
+    lo = targets.KERNEL_LO.get(args.func.removeprefix('jcc.'))
+    cert = cert_path(img, args, lo)
+    if cert is not None and cert.is_file():
+        r = {**json.loads(cert.read_text()), 'func': args.func}
+        write(args.out, r, 'the certificate %s, proved with the same code\n' % cert.stem[:16])
+        print('%s %s class %s/%s: %s (certificate)' % (args.spec, args.func, args.align, args.classes or 1, r['result']), flush=True)
+        return
+
     env = dict(os.environ, PROVE_TIMEOUT=os.environ.get('STR_PROOF_TIMEOUT', '1800'), PROVE_MEMORY=os.environ.get('STR_PROOF_MEMORY', '3000'))
     status = Path.home() / 'proof-status'
     try:
@@ -203,7 +229,6 @@ def main():
     cmd = [sys.executable, str(HERE / 'prove.py'), '--elf', args.elf, '--func', args.func, '--spec', args.spec, '--induct',
            '--classes', str(args.classes or 1), '--align', str(args.align), '--workers', os.environ.get('STR_PROOF_WORKERS', '1')] + \
         (['--setmax', str(args.setmax)] if args.setmax else [])
-    lo = targets.KERNEL_LO.get(args.func.removeprefix('jcc.'))
     if lo is not None:
         cmd += ['--class-lo', str(lo)]
     limit = int(os.environ.get('STR_PROOF_NODE_TIMEOUT') or 0) or None
@@ -220,6 +245,14 @@ def main():
         r = {'func': args.func, 'spec': args.spec, 'classes': args.classes or 1, 'align': args.align, 'result': 'error',
              'detail': (lines[-1] if lines else 'rc=%d' % p.returncode)}
     write(args.out, r, tail)
+    if cert is not None and r['result'] == 'proved':
+        try:
+            cert.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cert.with_name('.%s.%d' % (cert.name, os.getpid()))
+            tmp.write_text(json.dumps(r) + '\n')
+            os.replace(tmp, cert)
+        except OSError:
+            pass
     print('%s %s class %s/%s: %s' % (args.spec, args.func, args.align, args.classes or 1, r['result']), flush=True)
     if r['result'] != 'proved':
         sys.exit('%s %s class %s/%s: %s' % (args.spec, args.func, args.align, args.classes or 1, r.get('detail', '')[:300]))

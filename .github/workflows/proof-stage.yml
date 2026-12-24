@@ -24,6 +24,7 @@ jobs:
         targets: ${{ fromJSON(inputs.shards) }}
     env:
       BUILD_CACHE_DIR: ${{ github.workspace }}/.proof-cache
+      STR_PROOF_CERTS: ${{ github.workspace }}/.proof-cache/certs
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -69,7 +70,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/new/answers"
           cp ~/proof-cache/answers.txt "$RUNNER_TEMP/new/answers/s${{ inputs.stage }}-${{ strategy.job-index }}.txt" || true
           cd "$BUILD_CACHE_DIR" || exit 0
-          find cas uid -type f -newer "$RUNNER_TEMP/start" -exec cp --parents {} "$RUNNER_TEMP/new" \; || true
+          find cas uid certs -type f -newer "$RUNNER_TEMP/start" -exec cp --parents {} "$RUNNER_TEMP/new" \; || true
 
       - name: Keep the proofs for later stages
         if: always()

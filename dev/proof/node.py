@@ -165,14 +165,14 @@ def main():
         if missing:
             sys.exit('%s: callees without a proof among the dependencies: %s' % (args.func, ', '.join(missing)))
     elif not args.of or args.same_as:
-        proved = {}
+        proved = set()
         for o in args.callee:
             r = result_of(o)
-            if complete(r):
-                proved[r['func']] = r
+            if complete(r) and r['func'] in img.symbols:
+                proved.add(img.symbols[r['func']])
         names = {a: n for n, a in img.symbols.items()}
         need = prove.contract_callees(args.spec, img, img.symbols[args.func])
-        missing = [names.get(t, hex(t)) for t in need if names.get(t) not in proved]
+        missing = [names.get(t, hex(t)) for t in need if t not in proved]
         if missing:
             sys.exit('%s: callees without a proof among the dependencies: %s' % (args.func, ', '.join(missing)))
 

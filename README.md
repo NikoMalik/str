@@ -64,25 +64,27 @@ and `tables.S` contains the dispatch table, bundles and constants.
 Numbered assembler subsections keep the measured function order across
 source files. Padding preserves entry alignment and the JCC workaround
 
-`memcpy` handles up to 7 bytes first. It skips memory accesses for zero,
-copies one byte for length 1 and uses a word and the last byte for lengths
-2 and 3. For lengths 4 through 7 it copies the first and last 4 bytes,
-lengths 8 through 15 use the first and last 8 bytes
+`memcpy` handles up to 8 bytes before checking the vector ranges. It
+skips memory accesses for zero, copies one byte for length 1 and uses
+a word and the last byte for lengths 2 and 3. Lengths 4 through 8 use
+the first and last 4 bytes, so at 8 bytes the two stores are adjacent.
+Lengths 9 through 15 use the first and last 8 bytes, and lengths 16
+through 32 use the first and last 16 bytes
 
-For lengths 33 through 64, `memcpy` uses two YMM loads and stores on EVEX
-and EVEX512. Other bundles and calls before dispatch use the SSE2 block
-with four XMM loads and stores
+EVEX512 `memmove` copies the first and last byte separately for lengths
+1 through 32 and uses a masked YMM load and store for the middle. For
+one or two bytes the mask is empty. A zero length returns without
+touching either buffer. Before dispatch and on other bundles `memmove`
+uses the same scalar and XMM code as `memcpy` for these lengths
 
-The EVEX512 bundle uses a masked load and store for `mempcpy` and `bcopy`
-up to 32 bytes. For 33 to 64 bytes it loads both ends before writing
-either one, so `bcopy` also handles overlapping ranges
+For 33 to 64 bytes, `memcpy` and `memmove` share a block that loads both
+ends before writing either one. EVEX and EVEX512 use two YMM registers.
+Other bundles and calls before dispatch use four XMM registers. This
+order preserves the source bytes for either direction of overlap.
+Above 64 bytes each entry jumps to its own dispatch slot
 
-For 513 to 1024 bytes, EVEX512 `memcpy`, `mempcpy` and `memmove` share a
-block that loads the first and last 512 bytes into 16 ZMM registers before
-writing either half. Each entry sets its own return pointer. The load
-order lets `memmove` handle overlap in both directions. When the
-destination is not 64-byte aligned and the length modulo 64 is 62, 63,
-0 or 1, `memcpy` and `memmove` take the selected loop instead
+EVEX512 `mempcpy` and `bcopy` use a masked load and store up to 32 bytes
+and two YMM loads followed by two stores for 33 to 64 bytes
 
 EVEX512 `memset` returns immediately for zero bytes and fills 32 bytes
 with one YMM store. For other lengths up to 64 bytes it fills the middle

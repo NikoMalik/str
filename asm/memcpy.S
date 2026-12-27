@@ -4,8 +4,8 @@
 str_memcpy:
 .Llocal_str_memcpy:
     cmp rdx, 8
-    jae .Lstr_memcpy_over8
-    cmp rdx, 4
+    ja .Lstr_memcpy_over8
+    cmp edx, 4
     jae .Lstr_memcpy_dword
     cmp rdx, 2
     jb .Lstr_memcpy_one
@@ -43,7 +43,7 @@ str_memcpy:
     ret
 .Lstr_memcpy_over32:
     cmp rdx, 64
-    jbe .Lstr_memcpy_pair
+    jbe .Lcopy_33_64
     jmp qword ptr [rip + .Lslot_memcpy]
 .Lstr_memcpy_qword:
     mov rax, qword ptr [rsi]
@@ -52,9 +52,9 @@ str_memcpy:
     mov qword ptr [rdi + rdx - 8], rcx
     mov rax, rdi
     ret
-.Lstr_memcpy_pair:
+.Lcopy_33_64:
     test byte ptr [rip + chosen_cfg + 8], OFFSET STR_AVX512
-    jz .Lstr_memcpy_pair_sse2
+    jz .Lcopy_33_64_sse2
     vmovdqu64 ymm17, ymmword ptr [rsi]
     vmovdqu64 ymm16, ymmword ptr [rsi + rdx - 32]
     vmovdqu64 ymmword ptr [rdi], ymm17
@@ -84,7 +84,7 @@ base.memcpy_sse2:
 .Lbase.memcpy_sse2_0:
     cmp rdx, 64
     ja .Lbase.memcpy_sse2_3
-.Lstr_memcpy_pair_sse2:
+.Lcopy_33_64_sse2:
     movdqu xmm3, xmmword ptr [rsi]
     movdqu xmm2, xmmword ptr [rsi + 16]
     movdqu xmm1, xmmword ptr [rsi + rdx - 32]

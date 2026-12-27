@@ -45,69 +45,30 @@
 .type str_memmove, @function
 str_memmove:
 .Llocal_str_memmove:
-    cmp rdx, 32
-    ja .Lstr_memmove_0
-    cmp rdx, 8
-    jb .Lstr_memmove_1
-    cmp rdx, 16
-    jb .Lstr_memmove_2
-    movdqu xmm1, xmmword ptr [rsi]
-    movdqu xmm0, xmmword ptr [rsi + rdx - 16]
-    movdqu xmmword ptr [rdi], xmm1
-    movdqu xmmword ptr [rdi + rdx - 16], xmm0
-    mov rax, rdi
-    ret
-.Lstr_memmove_0:
     cmp rdx, 64
-    jbe .Lstr_memmove_pair
+    ja .Lstr_memmove_large
+    cmp edx, 32
+    ja .Lcopy_33_64
+    test edx, edx
+    jz .Lstr_memmove_done
+    lea rax, [rip + evex512.memmove_evex512]
+    cmp qword ptr [rip + .Lslot_memmove], rax
+    jne .Llocal_str_memcpy
+    movzx r8d, byte ptr [rsi]
+    movzx r9d, byte ptr [rsi + rdx - 1]
+    mov ecx, -1
+    bzhi ecx, ecx, edx
+    shr ecx, 2
+    kmovd k1, ecx
+    vmovdqu8 ymm16{k1}{z}, ymmword ptr [rsi + 1]
+    vmovdqu8 ymmword ptr [rdi + 1]{k1}, ymm16
+    mov byte ptr [rdi], r8b
+    mov byte ptr [rdi + rdx - 1], r9b
+.Lstr_memmove_done:
+    mov rax, rdi
+    ret
+.Lstr_memmove_large:
     jmp qword ptr [rip + .Lslot_memmove]
-.Lstr_memmove_1:
-    cmp rdx, 4
-    jb .Lstr_memmove_3
-    mov eax, dword ptr [rsi]
-    mov ecx, dword ptr [rsi + rdx - 4]
-    mov dword ptr [rdi], eax
-    mov dword ptr [rdi + rdx - 4], ecx
-    mov rax, rdi
-    ret
-.Lstr_memmove_2:
-    mov rax, qword ptr [rsi]
-    mov rcx, qword ptr [rsi + rdx - 8]
-    mov qword ptr [rdi], rax
-    mov qword ptr [rdi + rdx - 8], rcx
-    mov rax, rdi
-    ret
-.Lstr_memmove_3:
-    .balign 32
-    cmp rdx, 2
-    jb .Lstr_memmove_4
-    movzx eax, word ptr [rsi]
-    movzx ecx, byte ptr [rsi + rdx - 1]
-    mov word ptr [rdi], ax
-    mov byte ptr [rdi + rdx - 1], cl
-    mov rax, rdi
-    ret
-.Lstr_memmove_4:
-    test rdx, rdx
-    je .Lstr_memmove_5
-    movzx eax, byte ptr [rsi]
-    mov byte ptr [rdi], al
-    mov rax, rdi
-    ret
-.Lstr_memmove_5:
-    mov rax, rdi
-    ret
-.Lstr_memmove_pair:
-    movdqu xmm3, xmmword ptr [rsi]
-    movdqu xmm2, xmmword ptr [rsi + 16]
-    movdqu xmm1, xmmword ptr [rsi + rdx - 32]
-    movdqu xmm0, xmmword ptr [rsi + rdx - 16]
-    movdqu xmmword ptr [rdi], xmm3
-    movdqu xmmword ptr [rdi + 16], xmm2
-    movdqu xmmword ptr [rdi + rdx - 32], xmm1
-    movdqu xmmword ptr [rdi + rdx - 16], xmm0
-    mov rax, rdi
-    ret
 .size str_memmove, . - str_memmove
 
 .subsection 19

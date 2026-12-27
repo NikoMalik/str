@@ -274,6 +274,10 @@ static void check_copy_edges(u8 *src_end, u8 *dst_end) {
 
         check_copy(d, s, n);
 
+        if (n <= 64) {
+            check_copy(d, src_end - size, n);
+        }
+
         if (n <= 65 || n > 512) {
             for (size_t gap = 1; gap < 64; gap++) {
                 check_copy(d - gap, s - (64 - gap), n);

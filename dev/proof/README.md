@@ -55,22 +55,26 @@ cases include bounded checks, individual alignments and unbounded proofs
 by induction. See `targets.py` for the precise scope of each case.
 
 The `entry_memcpy` and `entry_memmove` proofs check reads against the source
-range for lengths up to 64 bytes, including zero. For longer copies the
-public entries must pass the original pointers and length to their own
-dispatch slots. For `memcpy` the prover leaves the low byte of
-`chosen_cfg.needs` symbolic so both the SSE2 and EVEX paths for 33 through
-64 bytes are checked. `dev/lab/check_dispatch.py` checks the AVX512 flag
-of each selected bundle against the input CPU flags
+range for lengths up to 64 bytes, including zero. For `memmove` the symbolic
+dispatch slot covers both the fallback path and the EVEX512 copy with
+scalar ends and a masked middle. For 33 through 64 bytes both proofs leave
+the low byte of `chosen_cfg.needs` symbolic to check the shared SSE2 and
+EVEX paths, including overlap for `memmove`. Above 64 bytes each entry must
+pass the original pointers and length to its own dispatch slot
+
+The page test copies 0 through 64 bytes from the first byte after a
+protected page to a range ending just before another protected page
+
+`dev/lab/check_dispatch.py` checks the AVX512 flag of each selected
+bundle against the input CPU flags
 
 The `derived_mempcpy` and `derived_bcopy` proofs explore
 the initial `mempcpy` slot and each distinct target in the seven linked
 dispatch entries. They check the active bytes of masked reads against
 the source range
 
-The EVEX512 checks for `memcpy`, `mempcpy` and `memmove` follow the shared
-16-register copy for 513 through 1024 bytes and check each return pointer.
-For larger disjoint copies the checks follow both inline `rep movsb`
-paths, including the saved first cache line for unaligned destinations.
+For disjoint copies above 512 bytes the EVEX512 checks follow both inline
+`rep movsb` paths, including the saved first cache line for unaligned destinations.
 A direct branch to `copy_ob_loop_evex512` requires disjoint buffers and
 more than 512 bytes. The `copy_no_back_evex512` proof checks the loop
 under those conditions for every alignment and length.

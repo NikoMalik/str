@@ -84,9 +84,11 @@ order lets `memmove` handle overlap in both directions. When the
 destination is not 64-byte aligned and the length modulo 64 is 62, 63,
 0 or 1, `memcpy` and `memmove` take the selected loop instead
 
-For lengths up to 64 bytes, EVEX512 `memset` checks for 0 and 32 together.
-It returns immediately for 0, uses one unmasked YMM store for 32 and
-uses a masked ZMM store for the remaining lengths
+EVEX512 `memset` returns immediately for zero bytes and fills 32 bytes
+with one YMM store. For other lengths up to 64 bytes it fills the middle
+with a masked ZMM store and writes both ends with scalar stores. When
+fewer than 64 bytes remain in the page, it uses one masked store ending
+at the end of the requested range
 
 For 65 to 512 bytes, EVEX512 `memset` fills the tail before the head.
 For 513 to 1024 bytes it uses 17 ZMM stores, and for 1025 to 2048
@@ -94,8 +96,13 @@ it uses 33. The head starts at the destination and continues at the
 next cache line. The tail starts at the last 512 or 1024 bytes,
 rounded down to a cache line. When that is the cache line the
 destination starts in, the head already covers the tail and it is
-skipped. One final store covers the last 64 bytes. Larger fills use the
-selected loop
+skipped. One final store covers the last 64 bytes
+
+Above 2048 bytes, if the first dispatch range selects `fill_rep`,
+EVEX512 `memset` writes the last 64 bytes first. It rounds the end
+address down to a cache line boundary and uses `rep stosb` from the
+original destination to that boundary. Other ranges and kernels keep
+their usual dispatch path
 
 On CPUs with ZMM, ERMS, FSRM and an inclusive L3 cache, backward
 overlapping moves above 512 bytes use 64-byte vectors. With a 512 KiB L2

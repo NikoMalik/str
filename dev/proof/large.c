@@ -64,10 +64,10 @@ static void check_chr_edges(u8 *end) {
 }
 
 static void check_edges(u8 *end) {
-    assert(block > 2049 + 64);
+    assert(block > 4097 + 64);
 
-    for (size_t n = 0; n <= 2049; n++) {
-        size_t padding = n > 512 && n <= 2048 ? 64 : 0;
+    for (size_t n = 0; n <= 4097; n++) {
+        size_t padding = n > 512 ? 64 : 0;
 
         for (size_t gap = 0; gap <= padding; gap++) {
             u8 *d = end - n - gap;

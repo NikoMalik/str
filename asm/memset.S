@@ -737,10 +737,13 @@ evex512.memset_evex512:
     and eax, 4095
     cmp eax, 4032
     ja .Levex512.memset_evex512_2
-    mov rax, -1
-    bzhi rax, rax, rdx
-    kmovq k1, rax
-    vmovdqu8 zmmword ptr [rdi]{k1}, zmm16
+    mov rcx, -1
+    bzhi rcx, rcx, rdx
+    shr rcx, 2
+    kmovq k1, rcx
+    vmovdqu8 zmmword ptr [rdi + 1]{k1}, zmm16
+    mov byte ptr [rdi], sil
+    mov byte ptr [rdi + rdx - 1], sil
     mov rax, rdi
     ret
 .Levex512.memset_evex512_0:
@@ -804,6 +807,21 @@ evex512.memset_evex512:
 .Lfill_evex512_large:
     cmp rdx, qword ptr [rip + .Lslot_fill_cut_0]
     ja .Levex512.memset_evex512_6
+    lea rax, [rip + fill_rep]
+    cmp qword ptr [rip + .Lslot_fill_0], rax
+    jne .Lfill_evex512_other
+    vpbroadcastb zmm16, esi
+    mov r8, rdi
+    mov rcx, rdx
+    mov eax, esi
+    lea r9, [rdi + rdx]
+    and r9d, 63
+    sub rcx, r9
+    vmovdqu64 zmmword ptr [r8 + rdx - 64], zmm16
+    rep stosb
+    mov rax, r8
+    ret
+.Lfill_evex512_other:
     jmp qword ptr [rip + .Lslot_fill_0]
 .Levex512.memset_evex512_6:
     cmp rdx, qword ptr [rip + .Lslot_fill_cut_1]

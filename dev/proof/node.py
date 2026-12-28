@@ -49,10 +49,11 @@ def entry_slot(img, addr):
         return k
     # Short-prologue entry points (e.g. str_memcpy <= 32B) handle the small
     # baseline SSE2 case inline and tail-jump through one str_table slot.
+    entries = {img.symbols.get('str_' + s) for s in table_slots()} - {addr}
     seen, found, todo = set(), set(), [addr]
     while todo and len(seen) < 128:
         pc = todo.pop()
-        if pc in seen:
+        if pc in seen or pc in entries:
             continue
         seen.add(pc)
         k = _slot_at(img, pc)

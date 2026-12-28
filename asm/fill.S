@@ -275,14 +275,10 @@ fill_loop_evex512:
     vpbroadcastb zmm16, esi
     lea rdx, [rdi + rdx]
     lea rcx, [rdx - 256]
-    lea rax, [rdi + 256]
+    lea rax, [rdi + 64]
     and rax, -64
+    and rcx, -64
     vmovdqu64 zmmword ptr [rdi], zmm16
-    vmovdqu64 zmmword ptr [rdi + 64], zmm16
-    vmovdqu64 zmmword ptr [rdi + 128], zmm16
-    vmovdqu64 zmmword ptr [rdi + 192], zmm16
-    cmp rax, rcx
-    jae .Lfill_loop_evex512_1
     .balign 32
 .Lfill_loop_evex512_0:
     vmovdqa64 zmmword ptr [rax], zmm16
@@ -292,10 +288,10 @@ fill_loop_evex512:
     add rax, 256
     cmp rax, rcx
     jb .Lfill_loop_evex512_0
-.Lfill_loop_evex512_1:
     vmovdqu64 zmmword ptr [rcx], zmm16
-    vmovdqu64 zmmword ptr [rdx - 192], zmm16
-    vmovdqu64 zmmword ptr [rdx - 128], zmm16
+    vmovdqu64 zmmword ptr [rcx + 64], zmm16
+    vmovdqu64 zmmword ptr [rcx + 128], zmm16
+    vmovdqu64 zmmword ptr [rcx + 192], zmm16
     vmovdqu64 zmmword ptr [rdx - 64], zmm16
     mov rax, rdi
     ret

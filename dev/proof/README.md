@@ -283,7 +283,7 @@ NUL in [s, a); the table said s <= a, no caller passes a = s, and the
 loop's frontier past s is what the proof has), memchr_large (no match in
 [s, A), n > A - s, A s's 16-byte block plus 32: what sse2's first blocks
 give, from 18 bytes on; the table said n > 32 and 32 bytes, which they do
-not), fill_large (n > 128), copy_large (n > 64, any overlap: memmove's spec;
+not), fill_large (n > 512), copy_large (n > 64, any overlap: memmove's spec;
 memmove writes nothing before it), memcmp_large (n > 128, the first 64
 bytes equal). The first blocks are then one class of seconds to minutes
 (memchr avx2: 64 classes of an hour each, now 202 s), the kernels one of

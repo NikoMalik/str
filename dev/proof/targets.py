@@ -155,6 +155,7 @@ SMOKE = (
     ('copy_no_back_evex512', 'copy_ob_loop_evex512', 'copy_no', ('--induct', '--class-lo', '9', '--classes', '1')),
     ('fill_nt_evex512', 'fill_nt_evex512', 'fill_large', ('--induct', '--class-lo', '9', '--align', '0')),
     ('fill_loop_evex', 'fill_loop_evex', 'fill_large', ('--induct', '--class-lo', '9', '--align', '0')),
+    ('fill_loop_evex512', 'fill_loop_evex512', 'fill_large', ('--induct', '--class-lo', '9', '--classes', '1')),
     ('entry_memcpy', 'str_memcpy', 'memcpy_entry', ('--induct', '--classes', '1')),
     ('entry_memmove', 'str_memmove', 'memmove_entry', ('--induct', '--classes', '1')),
     ('derived_bcmp', 'str_bcmp', 'bcmp', ('--induct', '--classes', '1')),

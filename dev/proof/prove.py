@@ -756,7 +756,7 @@ class Fill(Writer):
         out = [('fill_large is given d', [S.not_(S.eq(st.gpr['rdi'], self.d))]),
                ('fill_large is given c', [S.not_(S.eq(S.extract(st.gpr['rsi'], 7, 0), S.extract(self.c, 7, 0)))]),
                ('fill_large is given n', [S.not_(S.eq(st.gpr['rdx'], self.n))]),
-               ('fill_large\'s n past 128', [S.ule(self.n, const(64, 128))])]
+               ('fill_large\'s n past 512', [S.ule(self.n, const(64, 512))])]
         return tail_call(self, prover, st, out)
 
     def movs_wrong(self, idx, count, src, arr, off):
@@ -773,7 +773,7 @@ class FillLarge(Fill):
 
     def setup(self, a, align):
         params, assume = Fill.setup(self, a, align)
-        return params, assume + [S.ult(const(64, 128), self.n)]
+        return params, assume + [S.ult(const(64, 512), self.n)]
 
     def contracts(self, img, entry):
         return {}

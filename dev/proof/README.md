@@ -143,6 +143,12 @@ For disjoint copies above 512 bytes the EVEX512 checks follow both inline
 A direct branch to `copy_ob_loop_evex512` requires disjoint buffers and
 more than 512 bytes. The `copy_no_back_evex512` proof checks the loop
 under those conditions for every alignment and length.
+
+The EVEX512 memmove entry can tail-call the EVEX512 memcpy entry.
+Its proof checks that the original arguments are preserved, both
+ranges are disjoint, the length exceeds 512 and no stores preceded
+the call. The extended graph requires the matching memcpy proof.
+
 The smoke suite checks `copy_no_ntb_evex512` up to 640 bytes. The extended graph covers
 all four variants and the EVEX512 comparison loop
 

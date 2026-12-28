@@ -1163,11 +1163,11 @@ evex512.memcpy_evex512:
     ja .Lcopy_evex512_extended
     test cl, 63
     jnz copy_ob_loop_evex512
-    cmp rdx, 262144
-    jae .Lcopy_evex512_rep
+    cmp rdx, 98304
+    jae .Lcopy_8k
     test ecx, 4095
     jnz .Lcopy_evex512_first
-    /* With matching page offsets, copy the tail, middle and head in
+    /* Below 96 KiB at matching page offsets, copy the tail, middle and head in
        that order. Copy the first 24 KiB last to keep the start of
        the destination hot for an immediate forward read. */
     mov rax, rdi
@@ -1228,28 +1228,23 @@ evex512.memcpy_evex512:
     pop rax
     ret
 
-.macro copy_evex512_step prefetch
-    .irp reg, 16, 17, 18, 19, 20, 21, 22, 23
-        vmovdqa64 zmmword ptr [rdi + (\reg - 16) * 64], zmm\reg
-        .if \prefetch
-            prefetcht0 byte ptr [rsi + 5120 + (\reg - 16) * 64]
-        .endif
-        vmovdqu64 zmm\reg, zmmword ptr [rsi + (\reg - 8) * 64]
-    .endr
-    add rdi, 512
-    add rsi, 512
+.macro copy_evex512_line offset, outgoing, incoming
+    vmovdqa64 zmmword ptr [rdi + \offset], zmm\outgoing
+    prefetcht0 byte ptr [rsi + 3072 + \offset]
+    vmovdqu64 zmm\incoming, zmmword ptr [rsi + 512 + \offset]
 .endm
 
     /* When (dst - src) mod 4096 is below 512, keep loads one block
        ahead of stores to avoid false aliases. Enter with one block
-       in registers. For n >= 8192 even the first 5 KiB lookahead
-       and all eight prefetch addresses fit after alignment. */
+       in registers. The main loop processes two 512-byte blocks,
+       alternating between zmm16..23 and zmm24..31. The source
+       limit accounts for both blocks and the prefetch distance. */
     .balign 16, 0xcc
 .Lcopy_evex512_pipe:
     mov rax, rdi
     vmovdqu64 zmm31, zmmword ptr [rsi]
     lea r9, [rdi + rdx - 1024]
-    lea r10, [rsi + rdx - (5120 + 512)]
+    lea r10, [rsi + rdx - (3072 + 1024)]
     vmovdqu64 zmm30, zmmword ptr [rsi + rdx - 64]
     lea rcx, [rdi + rdx - 448]
     and rcx, -64
@@ -1265,7 +1260,24 @@ evex512.memcpy_evex512:
     .endr
     .balign 32
 .Lcopy_evex512_pipe_next:
-    copy_evex512_step 1
+    copy_evex512_line 0, 16, 24
+    copy_evex512_line 64, 17, 25
+    copy_evex512_line 384, 22, 30
+    copy_evex512_line 448, 23, 31
+    copy_evex512_line 128, 18, 26
+    copy_evex512_line 192, 19, 27
+    copy_evex512_line 256, 20, 28
+    copy_evex512_line 320, 21, 29
+    copy_evex512_line 512, 24, 16
+    copy_evex512_line 576, 25, 17
+    copy_evex512_line 896, 30, 22
+    copy_evex512_line 960, 31, 23
+    copy_evex512_line 640, 26, 18
+    copy_evex512_line 704, 27, 19
+    copy_evex512_line 768, 28, 20
+    copy_evex512_line 832, 29, 21
+    add rdi, 1024
+    add rsi, 1024
     cmp rsi, r10
     jbe .Lcopy_evex512_pipe_next
 
@@ -1279,17 +1291,76 @@ evex512.memcpy_evex512:
         vmovdqa64 zmmword ptr [rcx + (\reg - 24) * 64], zmm\reg
     .endr
 
-    /* Finish the last 5 KiB without issuing out-of-range hints.
+    /* Finish the remaining blocks without prefetch hints.
        Each iteration stores the current block and loads the next. */
     .balign 16
 .Lcopy_evex512_pipe_cached:
-    copy_evex512_step 0
+    .irp reg, 16, 17, 18, 19, 20, 21, 22, 23
+        vmovdqa64 zmmword ptr [rdi + (\reg - 16) * 64], zmm\reg
+        vmovdqu64 zmm\reg, zmmword ptr [rsi + (\reg - 8) * 64]
+    .endr
+    add rdi, 512
+    add rsi, 512
     cmp rdi, r9
     jbe .Lcopy_evex512_pipe_cached
     .irp reg, 16, 17, 18, 19, 20, 21, 22, 23
         vmovdqa64 zmmword ptr [rdi + (\reg - 16) * 64], zmm\reg
     .endr
     ret
+
+.balign 64, 0xcc
+.Lcopy_8k:
+    test ecx, 4095
+    jnz .Lcopy_8k_other
+    /* The disjoint buffers have matching page offsets. Leave an
+       8 KiB prefix plus up to 63 bytes to align both pointers.
+       Copy the partial suffix first. Work back by 8 KiB at a
+       time and finish with the prefix for forward readers. */
+    mov rax, rdi
+    mov r8, rsi
+    mov r9d, edi
+    neg r9d
+    and r9d, 63
+    add r9, 8192
+    mov r10, rdx
+    sub r10, r9
+    and r10, -8192
+    add r10, r9
+    mov rcx, rdx
+    sub rcx, r10
+    lea rdi, [rax + r10]
+    lea rsi, [r8 + r10]
+    rep movsb
+    .balign 64
+.Lcopy_8k_next:
+    sub r10, 8192
+    lea rdi, [rax + r10]
+    lea rsi, [r8 + r10]
+    .irp page, 0, 4096
+        /* Visit all four 1 KiB regions in nonsequential order. */
+        .irp chunk, 2048, 1024, 0, 3072
+            .irp part, 256, 0, 768, 512
+                .irp reg, 16, 17, 18, 19
+                    vmovdqa64 zmm\reg, zmmword ptr [rsi + \page + \chunk + \part + (\reg - 16) * 64]
+                .endr
+                .irp reg, 16, 17, 18, 19
+                    vmovdqa64 zmmword ptr [rdi + \page + \chunk + \part + (\reg - 16) * 64], zmm\reg
+                .endr
+            .endr
+        .endr
+    .endr
+    cmp r10, r9
+    ja .Lcopy_8k_next
+    mov rdi, rax
+    mov rsi, r8
+    mov rcx, r9
+    rep movsb
+    ret
+
+.Lcopy_8k_other:
+    cmp rdx, 262144
+    jb .Lcopy_evex512_first
+    jmp .Lcopy_evex512_rep
 .size evex512.memcpy_evex512, . - evex512.memcpy_evex512
 
 .pushsection .data.str_mempcpy, "aw", @progbits

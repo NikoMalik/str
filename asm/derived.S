@@ -123,11 +123,29 @@ str_strncat:
     lea r11, [rbx + rax]
     mov rdi, r9
     mov rsi, r10
+    /* R10 is free once RSI holds the limit. Fetch the masked
+       copy width while strnlen scans the source. */
+    movzx r10d, byte ptr [rip + chosen_cfg + 12]
     call .Llocal_str_strnlen
+    /* The source may have no NUL within the limit. Copy exactly
+       the bytes counted by strnlen, including an empty mask for zero. */
     mov rdi, r11
     mov rsi, r9
+    cmp rax, 64
+    ja .Lstrncat_copy
+    cmp r10d, 64
+    jne .Lstrncat_copy
+    mov rcx, -1
+    bzhi rcx, rcx, rax
+    kmovq k1, rcx
+    vmovdqu8 zmm16{k1}{z}, zmmword ptr [rsi]
+    vmovdqu8 zmmword ptr [rdi]{k1}, zmm16
+    mov byte ptr [rdi + rax], 0
+    mov rax, rbx
+    pop rbx
+    ret
+.Lstrncat_copy:
     mov rdx, rax
-    /* The source may have no NUL within the limit. */
     mov byte ptr [rdi + rax], 0
     call .Llocal_str_memcpy
     mov rax, rbx
@@ -154,6 +172,28 @@ str_strncat:
     je .Lstrl_done\@
     mov rdi, r11
     mov rsi, r10
+    lea rdx, [r9 - 1]
+    cmp rax, r9
+    cmovb rdx, rax
+    cmp rdx, 64
+    ja .Lstrl_old\@
+    cmp byte ptr [rip + chosen_cfg + 12], 64
+    jne .Lstrl_old\@
+    /* The source is NUL-terminated, so even an empty string
+       has a readable first byte. Copy it separately and write
+       the terminator last, replacing that byte if RDX is zero. */
+    mov rcx, -2
+    bzhi rcx, rcx, rdx
+    movzx r8d, byte ptr [rsi]
+    kmovq k1, rcx
+    vmovdqu8 zmm16{k1}{z}, zmmword ptr [rsi]
+    vmovdqu8 zmmword ptr [rdi]{k1}, zmm16
+    mov byte ptr [rdi], r8b
+    mov byte ptr [rdi + rdx], 0
+    mov rax, rbx
+    pop rbx
+    ret
+.Lstrl_old\@:
     lea rdx, [rax + 1]
     cmp rax, r9
     jb .Lstrl_copy\@
@@ -169,8 +209,7 @@ str_strncat:
 .endm
 
 .subsection 223
-.balign 64, 0xcc
-.space 32, 0xcc
+.balign 32, 0xcc
 .globl str_strlcpy
 .type str_strlcpy, @function
 str_strlcpy:

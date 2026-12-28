@@ -219,12 +219,15 @@ avx2_jcc.strcmp_avx2_jcc:
 evex_entry strcmp
 .type evex512.strcmp_evex512, @function
 evex512.strcmp_evex512:
-    mov ecx, edi
-    or ecx, esi
-    /* Shift the page offsets into the high bits for both unsigned
-       comparisons. This keeps the first CMP/JA within 32 bytes. */
-    shl ecx, 20
-    cmp ecx, 4064 << 20
+    /* Use the larger page offset for both bounds and the exact
+       mask on a partial first block. */
+    mov eax, edi
+    mov ecx, esi
+    and eax, 4095
+    and ecx, 4095
+    cmp ecx, eax
+    cmovb ecx, eax
+    cmp ecx, 4064
     ja .Levex512.strcmp_evex512_1
     vmovdqu64 ymm16, ymmword ptr [rdi]
     vptestmb k1, ymm16, ymm16
@@ -239,35 +242,26 @@ evex512.strcmp_evex512:
     sub eax, ecx
     ret
 .Levex512.strcmp_evex512_1:
-    mov eax, edi
-    and eax, 4095
-    mov ecx, 4096
-    mov rdx, rcx
-    sub rdx, rax
-    mov eax, esi
-    and eax, 4095
-    sub rcx, rax
-    cmp rdx, rcx
-    cmovb rcx, rdx
-    mov eax, 32
-    cmp rcx, 32
-    cmovb rax, rcx
-    mov ecx, 0xffffffff
-    bzhi ecx, ecx, eax
-    kmovd k2, ecx
+    /* Only the final 1 to 31 bytes remain in the shorter window.
+       Reuse the maximum offset to bound both loads. */
+    mov eax, 4096
+    sub eax, ecx
+    mov edx, -1
+    bzhi edx, edx, eax
+    kmovd k2, edx
     vmovdqu8 ymm17{k2}{z}, ymmword ptr [rdi]
     vptestmb k1, ymm17, ymm17
     vmovdqu8 ymm16{k2}{z}, ymmword ptr [rsi]
     vpcmpeqb k0{k1}, ymm17, ymm16
     kmovd ecx, k0
-    inc ecx
+    /* Drop inactive lanes and keep only mismatches and terminators. */
+    xor ecx, edx
     je .Levex512.strcmp_evex512_3
     tzcnt ecx, ecx
-    cmp rcx, rax
-    jae .Levex512.strcmp_evex512_3
     jmp .Levex512.strcmp_evex512_0
+    .balign 64, 0xcc
 .Levex512.strcmp_evex512_2:
-    cmp ecx, 3872 << 20
+    cmp ecx, 3872
     ja .Levex512.strcmp_evex512_4
     vmovdqu64 zmm16, zmmword ptr [rdi + 32]
     vptestmb k1, zmm16, zmm16

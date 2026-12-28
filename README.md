@@ -93,7 +93,11 @@ move selects the start of the string or, in the last cache line of the
 page, the start of that line. A shift discards matches before the
 string. A single bit scan on the combined mask gives the length for
 short strings. The carry flag from `tzcnt` indicates an empty mask.
-The same bundles use this window in `strnlen`.
+After a miss, EVEX `strlen` checks the next two aligned cache lines
+together. If the second line would start a new page, the first line
+is checked twice. The search then checks up to five more lines
+individually before entering the long string loop.
+All five bundles use the same initial window in `strnlen`.
 They skip all loads for a zero limit, clamp a match to the limit
 and check the remaining length before reading another cache line
 
@@ -103,21 +107,26 @@ boundary. Subtracting the skipped prefix from the window size keeps the
 length comparison safe even for `SIZE_MAX`
 
 `strlcpy` and `strlcat` share a macro that measures the full source with
-`strlen` and copies through the terminator when it fits. On truncation
+`strlen` and copies as many bytes as will fit. On truncation
 it reserves the last byte for the NUL. The destination length from
 `strnlen` gives `strlcat` both the append address and the remaining space.
-Both functions return the full length even when no space remains
+EVEX512 copies up to 64 bytes with a scalar first byte and a
+masked remainder, then adds a NUL. Both functions return the full
+length even when no space remains
 
 `strncat` finds the end of the destination with `strlen` and the number
-of bytes to append with `strnlen`. It writes the NUL at the new end
-and copies the preceding bytes with `memcpy`. The source can end at
-the limit without a terminator
+of bytes to append with `strnlen`. On EVEX512 a single masked load
+and store copy up to 64 bytes, followed by a scalar NUL. For longer
+copies and other profiles the function writes the NUL first and
+calls `memcpy`. The source can end at the limit without a terminator
 
 On SSE2, SSE4.2, AVX2 and AVX2_JCC, `strcmp` and short `memcmp` check
 the larger of the two page offsets before reading the first 32 bytes.
 This avoids unnecessary slow paths when the two offsets have different
 high bits. AVX2 and AVX2_JCC `strcmp` reuse this maximum for the 128-byte
-check before continuing with the tail
+check before continuing with the tail. The three EVEX bundles reuse
+the maximum in `strcmp` for the 224-byte check and for masking a
+partial first window at the page boundary
 
 On AVX2 and AVX2_JCC, the short `memcmp` path keeps the first `n - 1`
 bits of the equality mask for lengths 1 through 32. EVEX, EVEX_JCC
@@ -291,17 +300,26 @@ Other CPUs use rules from the GitHub runner measurements
   disjoint copies of 8 to under 64 KiB keep loads 512 bytes ahead of
   stores when `(dst - src) mod 4096` is below 512. This avoids false
   dependencies between loads and stores with similar page offsets.
-  The loop prefetches eight source lines 5 KiB ahead while the full
-  512-byte window fits in the source. It then copies seven aligned
+  The loop alternates two banks of eight ZMM registers and prefetches
+  16 lines 3 KiB ahead while the full 1 KiB window fits in the
+  source. It then copies seven aligned
   destination lines before the end and finishes the remaining full
   blocks without prefetching. The final 64 bytes are already in place.
   Disjoint copies of 64 through 512 KiB use the backward loop when the
   source and destination have different offsets within a cache line.
-  At matching page offsets, copies of 64 to under 256 KiB use
+  At matching page offsets, copies of 64 to under 96 KiB use
   `rep movsb` for the last 24 KiB, then the middle and finally the
-  first 24 KiB. This keeps the start of the destination in L1 for
-  immediate use. At matching cache line offsets, copies of 256 through
-  512 KiB use `rep movsb` after aligning the destination.
+  first 24 KiB. From 96 through 512 KiB, the first 8 KiB plus up to
+  63 bytes are reserved to align the middle to cache lines. A short
+  suffix is copied first. The ZMM loop walks the middle backwards in
+  8 KiB blocks. Each block copies two 4 KiB chunks in ascending order.
+  Within each chunk it copies the four 1 KiB regions in order
+  2, 1, 0, 3 and the four 256-byte groups in each region in order
+  1, 0, 3, 2. This order keeps the beginning of the destination hot
+  for immediate forward reads. The reserved prefix is copied last
+  with `rep movsb`. At matching cache line offsets but different
+  page offsets, copies of 256 through 512 KiB use `rep movsb` after
+  aligning the destination.
   For disjoint copies above 512 KiB through 2 MiB, the ZMM loop
   handles `(dst - src) mod 4096` below 64. Other offsets use
   `rep movsb` after aligning the destination.

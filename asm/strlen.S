@@ -149,35 +149,41 @@ evex512.strlen_evex512:
 .Levex512.strlen_evex512_more:
     mov rax, rdi
     and rax, -64
+    /* The next line is accessible. If another probe would enter
+       a new page, repeat that line and resume after the last probe. */
+    lea rcx, [rax + 64]
+    lea esi, [rdi + 128]
     vpcmpeqb k0, zmm17, zmmword ptr [rax + 64]
+    test si, 4032
+    cmovz rcx, rax
+    vpcmpeqb k1, zmm17, zmmword ptr [rcx + 64]
+    kortestq k0, k1
+    jz .Llength_after
+    kmovq rsi, k1
     kmovq rcx, k0
-    test rcx, rcx
-    jnz .Levex512.strlen_evex512_3
-    vpcmpeqb k0, zmm17, zmmword ptr [rax + 128]
-    kmovq rcx, k0
-    test rcx, rcx
-    jnz .Levex512.strlen_evex512_5
-    vpcmpeqb k0, zmm17, zmmword ptr [rax + 192]
-    kmovq rcx, k0
-    test rcx, rcx
-    jnz .Levex512.strlen_evex512_6
-    mov rsi, rdi
-    lea rdi, [rax + 256]
-    jmp strlen_tail_evex512
-.Levex512.strlen_evex512_3:
+    tzcnt rsi, rsi
+    add esi, 64
     tzcnt rcx, rcx
+    cmovc ecx, esi
     sub rax, rdi
     lea rax, [rax + rcx + 64]
     ret
-.Levex512.strlen_evex512_5:
-    tzcnt rcx, rcx
-    sub rax, rdi
-    lea rax, [rax + rcx + 128]
-    ret
-.Levex512.strlen_evex512_6:
-    tzcnt rcx, rcx
-    sub rax, rdi
-    lea rax, [rax + rcx + 192]
+.Llength_after:
+    /* Each successive line is safe only after the previous miss. */
+    .irp offset, 128, 192, 256, 320, 384
+        lea rsi, [rcx + \offset]
+        vpcmpeqb k0, zmm17, zmmword ptr [rcx + \offset]
+        kortestq k0, k0
+        jnz .Llength_last
+    .endr
+    mov rsi, rdi
+    lea rdi, [rcx + 448]
+    jmp strlen_tail_evex512
+.Llength_last:
+    kmovq rax, k0
+    tzcnt rax, rax
+    sub rsi, rdi
+    add rax, rsi
     ret
 .size evex512.strlen_evex512, . - evex512.strlen_evex512
 

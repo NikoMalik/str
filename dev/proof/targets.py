@@ -176,6 +176,8 @@ SMOKE = (
 
 
 def deps(spec, config):
+    if spec == 'memmove' and config == 'evex512':
+        return ('copy_no', 'memcpy')
     if spec == 'strcat' and config in ('avx2', 'avx2_jcc'):
         return ('strlen_tail', 'strcpy', 'strcpy_long')
     if spec == 'strspn' and config in TRUFFLE:

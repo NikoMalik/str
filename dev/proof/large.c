@@ -291,7 +291,7 @@ static void check_cmp_edges(u8 *a_end, u8 *b_end) {
 }
 
 static void check_copy_edges(u8 *src_end, u8 *dst_end) {
-    const size_t cuts[] = {4096, 8192, 16384, 65536, 262144, 524288, 1 << 20, 2 << 20, 4 << 20};
+    const size_t cuts[] = {4096, 8192, 9216, 16384, 65536, 98304, 262144, 524288, 1 << 20, 2 << 20, 4 << 20};
 
     for (size_t c = 0; c < sizeof cuts / sizeof *cuts; c++) {
         for (size_t n = cuts[c] - 1; n <= cuts[c] + 1; n++) {
@@ -319,7 +319,7 @@ static void check_copy_edges(u8 *src_end, u8 *dst_end) {
 
     /* Keep matching page offsets while varying the end of the last
      * cache line. Check the bytes between the copy and the guard. */
-    const size_t tails[] = {8192, 65535};
+    const size_t tails[] = {8192, 65535, 98304, 98305, 524288};
 
     for (size_t i = 0; i < sizeof tails / sizeof *tails; i++) {
         size_t n = tails[i];
@@ -558,6 +558,17 @@ static void check_bounded_edges(u8 *src_end, u8 *dst_end) {
 
 static void check_string_edges(u8 *src_end, u8 *dst_end) {
     check_bounded_edges(src_end, dst_end);
+
+    /* Put the NUL at the guard while varying the start across the
+       paired EVEX probes, the individual lines and the tail entry. */
+
+    for (size_t n = 129; n < 576; n++) {
+        char *s = (char *)src_end - n - 1;
+        s[-1] = 0;
+        str_memset(s, 'q', n);
+        s[n] = 0;
+        assert(str_strlen(s) == n);
+    }
 
     for (size_t n = 0; n <= 128; n++) {
         for (size_t gap = 0; gap <= 64; gap++) {

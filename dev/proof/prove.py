@@ -805,10 +805,10 @@ class Copy(Writer):
             for t in named_targets(img, entry, (slot + '_',)):
                 out[t] = (lambda s: lambda prover, st: self.c_large(prover, st, s))(slot)
         if img.symbols.get('copy_ob_loop_evex512') in out:
-            out[img.symbols['copy_ob_loop_evex512']] = self.c_disjoint_backward
+            out[img.symbols['copy_ob_loop_evex512']] = self.c_disjoint
         return out
 
-    def c_disjoint_backward(self, prover, st):
+    def c_disjoint(self, prover, st):
         return self.c_large(prover, st, 'copy_no')
 
     def c_large(self, prover, st, slot=None):
@@ -846,6 +846,12 @@ class Copy(Writer):
 class Move(Copy):
     window = True
     table_slots = ('copy_no', 'copy_of', 'copy_ob')
+
+    def contracts(self, img, entry):
+        out = super().contracts(img, entry)
+        for t in named_targets(img, entry, ('memcpy_evex512',)):
+            out[t] = self.c_disjoint
+        return out
 
     def setup(self, a, align):
         self.base, self.d, arr = aligned_pointer('d', a, align)
@@ -2368,7 +2374,7 @@ class OverMempcpy(CopyWrapper, Copy):
     def contracts(self, img, entry):
         out = {t: self.c_large for t in named_targets(img, img.symbols['mempcpy_large'], ('str_memcpy',))}
         if 'copy_ob_loop_evex512' in img.symbols:
-            out[img.symbols['copy_ob_loop_evex512']] = self.c_disjoint_backward
+            out[img.symbols['copy_ob_loop_evex512']] = self.c_disjoint
         return out
 
     def c_large(self, prover, st, slot=None):

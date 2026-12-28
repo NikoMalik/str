@@ -231,6 +231,19 @@ class ProofTest(unittest.TestCase):
                 self.assertEqual(prove.contract_callees('strcspn', img, 0), {10})
                 self.assertEqual(prove.contract_callees('truffle_scan32', img, 10), {20})
 
+    def test_disjoint_move_requires_the_copy_proof(self):
+        from proof import prove, targets
+
+        def decode(addr):
+            if addr == 0:
+                return dict(mnemonic='jmp', branch_target=10)
+            return dict(mnemonic='ret')
+
+        img = SimpleNamespace(symbols={'evex512.memcpy_evex512': 10}, decode=decode)
+        self.assertEqual(prove.contract_callees('memmove', img, 0), {10})
+        self.assertIn('memcpy', targets.deps('memmove', 'evex512'))
+        self.assertNotIn('memcpy', targets.deps('memmove', 'avx2'))
+
     def test_contract_dependencies_match_both_ways(self):
         from proof import check_targets
 

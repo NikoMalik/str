@@ -1248,7 +1248,7 @@ evex512.memmove_evex512:
 .Levex512.memmove_evex512_10:
     neg rax
     cmp rax, rdx
-    jae .Lcopy_evex512_no_overlap
+    jae evex512.memcpy_evex512
     cmp rdx, qword ptr [rip + .Lslot_copy_of_cut_0]
     ja .Levex512.memmove_evex512_13
     jmp qword ptr [rip + .Lslot_copy_of_0]

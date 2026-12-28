@@ -5,7 +5,8 @@ from pathlib import Path
 
 PICKERS = ('pick_copy_no', 'pick_copy_of', 'pick_copy_ob', 'pick_fill', 'pick_chr')
 SLOTS = ('chosen_cfg', 'init_copy_no', 'copy_no_slot_3', 'copy_no_cut_2', 'init_copy_ob',
-         'init_copy_of', 'copy_of_slot_3', 'copy_of_cut_2', 'copy_of_slot_4', 'copy_of_cut_3')
+         'init_copy_of', 'copy_of_slot_3', 'copy_of_cut_2', 'copy_of_slot_4', 'copy_of_cut_3',
+         'init_fill', 'fill_slot_3', 'fill_cut_2', 'init_chr')
 HERE = Path(__file__).resolve().parent
 
 

@@ -756,7 +756,7 @@ class Fill(Writer):
         out = [('fill_large is given d', [S.not_(S.eq(st.gpr['rdi'], self.d))]),
                ('fill_large is given c', [S.not_(S.eq(S.extract(st.gpr['rsi'], 7, 0), S.extract(self.c, 7, 0)))]),
                ('fill_large is given n', [S.not_(S.eq(st.gpr['rdx'], self.n))]),
-               ('fill_large\'s n past 128', [S.ule(self.n, const(64, 128))])]
+               ('fill kernel length above 512', [S.ule(self.n, const(64, 512))])]
         return tail_call(self, prover, st, out)
 
     def movs_wrong(self, idx, count, src, arr, off):
@@ -809,16 +809,18 @@ class Copy(Writer):
         return out
 
     def c_disjoint_backward(self, prover, st):
-        prover.prove(st, [('backward disjoint copy above 512', [S.ule(self.n, const(64, 512))])], self.show())
         return self.c_large(prover, st, 'copy_no')
 
     def c_large(self, prover, st, slot=None):
         if getattr(self, 'window', False) and st.stores:
             raise Failure('stores before copy_large: the source it copies may have changed')
+        # Public wrappers dispatch after 64 bytes. The first size class
+        # of each copy kernel starts at 513, including direct loop jumps.
+        threshold = 512 if slot is not None else 64
         out = [('copy_large is given d', [S.not_(S.eq(st.gpr['rdi'], self.d))]),
                ('copy_large is given s', [S.not_(S.eq(st.gpr['rsi'], self.s))]),
                ('copy_large is given n', [S.not_(S.eq(st.gpr['rdx'], self.n))]),
-               ('copy_large\'s n past 64', [S.ule(self.n, const(64, 64))])]
+               (f'{slot or "copy_large"} length above {threshold}', [S.ule(self.n, const(64, threshold))])]
         if getattr(self, 'window', False):
             if slot == 'copy_ob':
                 out.append(('copy_ob\'s d - s < n', [S.not_(S.ult(S.sub(self.d, self.s), self.n))]))
@@ -987,6 +989,9 @@ class Compare:
             raise Failure('an answer not from one byte of a: %d of its bytes' % len(sa))
         return S.sub(next(iter(sa.values())).args[1], S.sub(self.a, self.base))
 
+    def equal_at(self, st, idx, ends):
+        return pinned(self, st, idx, lambda j: S.not_(self.differ(j)), ends)
+
     def obligations(self, st):
         lo = S.sub(st.front_lo, self.a) if st.front_lo is not None else const(64, 0)
         r = S.extract(st.gpr['rax'], 31, 0)
@@ -997,7 +1002,7 @@ class Compare:
         else:
             ends = [(lo, None), (None, self.n)]
             right = lambda j: S.eq(r, S.sub(S.zext(self.at(self.A, self.base, self.a, j), 32), S.zext(self.at(self.B, self.bbase, self.b, j), 32)))
-            same = pinned(self, st, idx, lambda j: S.not_(self.differ(j)), ends)
+            same = self.equal_at(st, idx, ends)
             out = [('the answer the difference of the bytes at its index', pinned_not_alt(self, st, idx, right, ends)),
                    ('the index within n', [S.not_(S.ult(idx, self.n))]),
                    ('no difference before the index', self.some_diff(lo, idx, st, down=True, anchor=self.n)),
@@ -1038,6 +1043,46 @@ class MemcmpLarge(Compare):
 
     def contracts(self, img, entry):
         return {}
+
+    def answer_cases(self, st, depth=8):
+        # A chain of CMOVs chooses a vector before the final two byte
+        # loads. Check both outcomes of each choice under its condition.
+        # The depth limit only bounds splitting. At the limit the solver
+        # checks the remaining expression intact.
+        idx = self.answer_index(S.extract(st.gpr['rax'], 31, 0))
+        if idx is not None and depth:
+            for term in S.linear(idx)[0]:
+                if term.op != 'ite' or S.is_const(term.args[1]):
+                    continue
+                cond, yes, no = term.args
+                for guard, value in ((cond, yes), (S.not_(cond), no)):
+                    part = st.copy()
+                    part.pc.append(guard)
+                    terms = [st.gpr['rax']] + [load[0] for load in st.loads]
+                    result, *addrs = S.replace(terms, {term.id: value})
+                    part.gpr['rax'] = result
+                    part.loads = [(a, *load[1:]) for a, load in zip(addrs, st.loads)]
+                    yield from self.answer_cases(part, depth - 1)
+                return
+        yield st
+
+    def equal_at(self, st, idx, ends):
+        # Distribute the byte comparison over TZCNT's conditional
+        # constants. Each leaf checks a fixed offset in the vector.
+        # Include the final leaf for a mask with no set bits.
+        for term, scale in S.linear(idx)[0].items():
+            if scale != 1 or term.op != 'ite' or not S.is_const(term.args[1]):
+                continue
+            base = S.sub(idx, term)
+            tests, rest, guard = [], term, S.TRUE
+            while rest.op == 'ite' and S.is_const(rest.args[1]):
+                cond, offset, rest = rest.args
+                tests.append(S.and_(guard, cond, S.not_(self.differ(S.add(base, offset)))))
+                guard = S.and_(guard, S.not_(cond))
+            if S.is_const(rest):
+                tests.append(S.and_(guard, S.not_(self.differ(S.add(base, rest)))))
+                return [S.or_(*tests)]
+        return super().equal_at(st, idx, ends)
 
 
 def accepts_copied_prefix(kernel):
@@ -1229,7 +1274,19 @@ def contract_targets(img, entry):
     return out
 
 
-def named_targets(img, entry, fns):
+def span_call_entry(img, addr):
+    # A call through the exact slot used by a one-jump entry has the
+    # same return address and callee contract as a call to that entry.
+    import node
+    k = node.slot_at(img, addr, 'call')
+    slots = node.table_slots()
+    if k is None or not 0 <= k < len(slots) or slots[k] not in ('strspn', 'strcspn'):
+        return None
+    target = img.symbols['str_' + slots[k]]
+    return target if node.slot_at(img, target) == k else None
+
+
+def named_targets(img, entry, fns, slot_calls=None):
     names = {a: n for n, a in img.symbols.items()}
     out, seen, todo = {}, set(), [entry]
     while todo:
@@ -1240,6 +1297,10 @@ def named_targets(img, entry, fns):
             if j['mnemonic'] == 'int3':
                 break
             tgt = j.get('branch_target')
+            if slot_calls is not None and j['mnemonic'] == 'call' and tgt is None:
+                tgt = span_call_entry(img, a)
+                if tgt is not None:
+                    slot_calls[a] = tgt
             if tgt is not None:
                 fn = names.get(tgt, '').split('.', 1)[-1].removesuffix('_jcc')
                 if tgt != entry and (fn in fns or any(fn.startswith(x) for x in fns if x.endswith('_'))):
@@ -2075,7 +2136,9 @@ class Over:
 
 
     def contracts(self, img, entry):
-        return {t: getattr(self, 'c_' + n.replace('str_', '', 1)) for t, n in named_targets(img, entry, DERIVED_ENTRIES).items()}
+        self.slot_calls = {}
+        targets = named_targets(img, entry, DERIVED_ENTRIES, self.slot_calls)
+        return {t: getattr(self, 'c_' + n.replace('str_', '', 1)) for t, n in targets.items()}
 
     def log(self, st, *entry):
         st.log = getattr(st, 'log', ()) + (entry,)
@@ -2149,10 +2212,11 @@ class Over:
     def span_call(self, prover, st, name, stops):
         p, setp = st.gpr['rdi'], st.gpr['rsi']
         o, off = self.owner_of(p)
-        if o is None or o.stop is None or o.n is not None or self.tail(st):
-            raise Failure('%s of no string, or as a tail call: %r' % (name, p))
+        if o is not self.s or self.tail(st):
+            raise Failure('%s must scan the input string in a returning call: %r' % (name, p))
         self.untouched(st, o, name)
-        prover.prove(st, [('%s is given %s at or before its NUL' % (name, o.name), [S.not_(S.ule(off, o.stop))]),
+        prover.prove(st, [('%s is given a non-null input string' % name, [S.is_zero(o.base)]),
+                          ('%s is given %s at or before its NUL' % (name, o.name), [S.not_(S.ule(off, o.stop))]),
                           ('%s is given the set' % name, [S.not_(S.eq(setp, self.set.base))])], self.show())
         r = var('span%d' % (self.calls + 1), 64)
         st.pc += [S.ule(r, S.sub(o.stop, off)), stops(S.select(o.arr, S.add(off, r)))]
@@ -2249,6 +2313,8 @@ class OverTail(Over):
 
 class OverBcmp(OverTail):
     callee = 'memcmp'
+    table_slots = ('memcmp',)
+    c_large = Over.c_memcmp
 
 
 class CopyWrapper:
@@ -2263,9 +2329,8 @@ class CopyWrapper:
                 for name, reg, arg in (('d', 'rdi', self.d), ('s', 'rsi', self.s), ('n', 'rdx', self.n))]
 
 
-class MemcpyEntry(Copy):
+class MemcpyEntry(CopyWrapper, Copy):
     table_slots = ('memcpy',)
-    early = CopyWrapper.early
 
 
 class MemmoveEntry(CopyWrapper, Move):
@@ -2326,12 +2391,13 @@ class OverStrncat(Over):
         return [self.d.base, self.s.base, self.n]
 
     def obligations(self, st):
-        L = self.one(st, 'strlen')[3]
+        _, _, off, L = self.one(st, 'strlen')
         _, _, f, r = self.one(st, 'strnlen')
         k = S.ite(f, r, self.n)
         want = lambda x: S.ite(X.within(x, L, k), S.select(self.s.arr, S.sub(x, L)),
                                S.ite(S.eq(x, S.add(L, k)), const(8, 0), S.select(self.d.arr, x)))
-        return (self.answer(st, self.d.base, 'the answer d') + self.memory_is(st, self.d, want, 'd: s\'s k bytes at its NUL and a NUL, nothing else')
+        return ([('strlen starts at the destination', [S.not_(S.is_zero(off))])]
+                + self.answer(st, self.d.base, 'the answer d') + self.memory_is(st, self.d, want, 'd: s\'s k bytes at its NUL and a NUL, nothing else')
                 + self.unchanged(st, self.d)), self.show()
 
 
@@ -2340,23 +2406,15 @@ class OverStrlcpy(Over):
     def objects(self, a):
         self.n = var('n', 64)
         self.d, self.s = self.buffer('d', self.n), self.string('s')
-        for i in range(16):
-            pos = const(64, i)
-            self.assume.append(S.or_(S.ule(self.s.stop, pos), S.not_(S.is_zero(S.select(self.s.arr, pos)))))
         return [self.d.base, self.s.base, self.n]
-
-    def early(self, a, n):
-        if a is self.s.base and n == 16:
-            return S.and_(super().early(a, n), S.not_(S.eq(page(a), page(S.add(a, const(64, 15))))))
-        return super().early(a, n)
 
     def c_strlen(self, prover, st):
         obj, off = self.owner_of(st.gpr['rdi'])
         if obj is not self.s or self.tail(st):
-            raise Failure('expected strlen on the source suffix')
+            raise Failure('expected strlen on the source')
         self.untouched(st, obj, 'strlen')
-        prover.prove(st, [('strlen starts at or before the first NUL', [S.ult(obj.stop, off)])], self.show())
-        self.returns(prover, st, S.sub(obj.stop, off))
+        prover.prove(st, [('strlen starts at the source', [S.not_(S.is_zero(off))])], self.show())
+        self.returns(prover, st, obj.stop)
 
     def obligations(self, st):
         L = self.s.stop
@@ -2377,12 +2435,13 @@ class OverStrlcat(Over):
 
     def obligations(self, st):
         _, _, f, r = self.one(st, 'strnlen')
-        L = self.one(st, 'strlen')[3]
+        _, _, off, L = self.one(st, 'strlen')
         room = S.sub(S.sub(self.n, r), const(64, 1))
         k = S.ite(S.ult(L, room), L, room)
         want = lambda x: S.ite(f, S.ite(X.within(x, r, k), S.select(self.s.arr, S.sub(x, r)),
                                         S.ite(S.eq(x, S.add(r, k)), const(8, 0), S.select(self.d.arr, x))), S.select(self.d.arr, x))
-        return (self.answer(st, S.add(S.ite(f, r, self.n), L), 'the answer d\'s length (n at most) and s\'s')
+        return ([('strlen starts at the source', [S.not_(S.is_zero(off))])]
+                + self.answer(st, S.add(S.ite(f, r, self.n), L), 'the answer d\'s length (n at most) and s\'s')
                 + self.memory_is(st, self.d, want, 'd: s\'s first k bytes and a NUL at its NUL, nothing else') + self.unchanged(st, self.d)), self.show()
 
 
@@ -2393,10 +2452,11 @@ class OverStrpbrk(Over):
         return [self.s.base, self.set.base]
 
     def obligations(self, st):
-        r = self.one(st, 'strcspn')[3]
+        _, _, off, r = self.one(st, 'strcspn')
         at = S.select(self.s.arr, r)
-        return self.answer(st, S.ite(S.is_zero(at), const(64, 0), S.add(self.s.base, r)), 'the answer the first byte in the set, or null') + \
-            self.unchanged(st), self.show()
+        out = [('strcspn from the start of the string', [S.not_(S.is_zero(off))])]
+        want = S.ite(S.is_zero(at), const(64, 0), S.add(self.s.base, r))
+        return out + self.answer(st, want, 'the answer the first byte in the set, or null') + self.unchanged(st), self.show()
 
 
 class TokenSpec(Over):
@@ -3092,6 +3152,10 @@ class Prover:
                 if not steps and not front:
                     steps, down = [-d for d in moved.values() if d < 0], True
                 acc = [e[0] for e in s2.loads[len(s1.loads):] + s2.stores[len(s1.stores):] if inside(e[0])]
+                if not acc and isinstance(self.spec, (CopyOf, CopyOb)):
+                    # Aligning the source makes destination addresses depend on s too.
+                    # Try the lowest store. The induction step still checks its window and coverage.
+                    acc = [e[0] for e in s2.stores[len(s1.stores):]]
                 low = [x for x in acc if all(S.is_const(S.sub(y, x)) and S.signed(S.sub(y, x)) >= 0 for y in acc)]
                 if not steps or not low:
                     raise Failure('loop at %#x: no frontier (registers %s, %d accesses into the object, none the lowest)' % (s1.rip, front, len(acc)))
@@ -3413,6 +3477,7 @@ class Prover:
         self.lost = {}
         self.unroll = getattr(self.spec, 'unroll', 1)
         self.contracts = self.spec.contracts(self.mach.image, entry) if hasattr(self.spec, 'contracts') else {}
+        self.mach.slot_calls = getattr(self.spec, 'slot_calls', {})
         st = X.fresh_state(entry, params, self.spec.regions, getattr(self.spec, 'aliases', ()))
         if hasattr(self.spec, 'memory'):
             st.mem = self.spec.memory(st.mem)
@@ -3552,7 +3617,7 @@ class Prover:
             return None
         if not hasattr(self, '_table_ranges'):
             self._table_ranges = {fn: [(tbase + foff, tbase + foff + size)] for fn, foff, size, _, _ in layout.TABLE}
-            for family, slot in (('copy_no', 3), ('copy_of', 3), ('copy_of', 4)):
+            for family, slot in (('copy_no', 3), ('copy_of', 3), ('copy_of', 4), ('fill', 3)):
                 extra = self.mach.image.symbols.get(f'{family}_slot_{slot}')
                 if extra is not None:
                     self._table_ranges[family].append((extra, extra + 8))
@@ -3702,8 +3767,10 @@ class Prover:
             if closed or self.stabilizing:
                 continue
             check_abi(st, self.solver)
-            obligations, show = self.spec.obligations(st)
-            self.later(self.prove, st, obligations, show)
+            cases = self.spec.answer_cases(st) if isinstance(self.spec, MemcmpLarge) else (st,)
+            for case in cases:
+                obligations, show = self.spec.obligations(case)
+                self.later(self.prove, case, obligations, show)
         self.works.pop()
 
 

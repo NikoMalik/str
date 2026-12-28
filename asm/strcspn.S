@@ -58,11 +58,11 @@ sse42.strcspn_sse42:
     movdqu xmm0, xmmword ptr [rdi]
     mov edx, 16
 .Lsse42.strcspn_sse42_2:
+    /* PCMPISTRI sets CF for a match and ZF for a terminator. MOV leaves
+       both intact. Only a terminator without a match needs a second scan. */
     pcmpistri xmm3, xmm0, 0
     mov eax, ecx
-    cmp eax, 16
-    jne .Lsse42.strcspn_sse42_3
-    pcmpistri xmm3, xmm0, 0
+    jb .Lsse42.strcspn_sse42_3
     jne .Lsse42.strcspn_sse42_3
     pcmpeqb xmm0, xmm4
     pmovmskb eax, xmm0
@@ -260,9 +260,7 @@ sse42.strcspn_sse42:
     movdqa xmm0, xmmword ptr [rax]
     pcmpistri xmm3, xmm0, 0
     mov edx, ecx
-    cmp edx, 16
-    jne .Lsse42.strcspn_sse42_26
-    pcmpistri xmm3, xmm0, 0
+    jb .Lsse42.strcspn_sse42_26
     jne .Lsse42.strcspn_sse42_26
     pcmpeqb xmm0, xmm4
     pmovmskb ecx, xmm0
@@ -1026,9 +1024,7 @@ evex.strcspn_evex:
 .Levex.strcspn_evex_2:
     vpcmpistri xmm0, xmm1, 0
     mov eax, ecx
-    cmp eax, 16
-    jne .Levex.strcspn_evex_3
-    vpcmpistri xmm0, xmm1, 0
+    jb .Levex.strcspn_evex_3
     jne .Levex.strcspn_evex_3
     vpcmpeqb xmm1, xmm1, xmm3
     vpmovmskb eax, xmm1
@@ -1314,7 +1310,6 @@ evex.strcspn_evex:
     add r9, 48
     {disp32} jmp .Levex.strcspn_evex_27
 .Levex.strcspn_evex_35:
-    vpcmpistri xmm0, xmm1, 0
     sub r9, rdi
     cmp ecx, 16
     {disp32} jb .Levex.strcspn_evex_28
@@ -1361,10 +1356,8 @@ evex_jcc.strcspn_evex_jcc:
 .Levex_jcc.strcspn_evex_jcc_2:
     vpcmpistri xmm0, xmm1, 0
     mov eax, ecx
-    cmp eax, 16
-    jne .Levex_jcc.strcspn_evex_jcc_3
-    vpcmpistri xmm0, xmm1, 0
-    jne .Levex_jcc.strcspn_evex_jcc_3
+    {disp32} jb .Levex_jcc.strcspn_evex_jcc_3
+    {disp32} jne .Levex_jcc.strcspn_evex_jcc_3
     vpcmpeqb xmm1, xmm1, xmm3
     vpmovmskb eax, xmm1
     tzcnt eax, eax
@@ -1581,11 +1574,10 @@ evex_jcc.strcspn_evex_jcc:
     mov ecx, 1
     lea rdi, [r9 + 64]
     jmp evex_jcc.truffle_scan32_jcc
-    .balign 16
+    .balign 32, 0xcc
 .Levex_jcc.strcspn_evex_jcc_24:
     vmovdqa xmm1, xmmword ptr [rax]
     vpcmpistri xmm0, xmm1, 0
-    .balign 32
     jbe .Levex_jcc.strcspn_evex_jcc_35
     dec rdx
     lea rax, [rax + 16]
@@ -1656,10 +1648,9 @@ evex_jcc.strcspn_evex_jcc:
 .Levex_jcc.strcspn_evex_jcc_34:
     add r9, 48
     {disp32} jmp .Levex_jcc.strcspn_evex_jcc_27
+    .balign 32, 0xcc
 .Levex_jcc.strcspn_evex_jcc_35:
-    vpcmpistri xmm0, xmm1, 0
     sub r9, rdi
-    .balign 32
     cmp ecx, 16
     jb .Levex_jcc.strcspn_evex_jcc_28
     vpcmpeqb xmm0, xmm1, xmm3
@@ -1679,6 +1670,17 @@ evex_jcc.strcspn_evex_jcc:
 .size evex_jcc.strcspn_evex_jcc, . - evex_jcc.strcspn_evex_jcc
 
 .subsection 90
+/* K1 marks every byte that matches a delimiter or NUL. */
+.macro strcspn_short_mask
+    vptestnmb k1, zmm17, zmm17
+    vpcmpeqb k2, zmm17, zmm16
+    vpcmpeqb k3, zmm17, zmm18
+    vpcmpeqb k4, zmm17, zmm19
+    korq k1, k1, k2
+    korq k3, k3, k4
+    korq k1, k1, k3
+.endm
+
 .balign 64, 0xcc
 .space 32, 0xcc
 .type evex512.strcspn_evex, @function
@@ -1704,16 +1706,13 @@ evex512.strcspn_evex:
     vmovdqu xmm1, xmmword ptr [rdi]
     mov edx, 16
 .Levex512.strcspn_evex_2:
-    vpcmpistri xmm0, xmm1, 0
-    mov eax, ecx
-    cmp eax, 16
-    jne .Levex512.strcspn_evex_3
-    vpcmpistri xmm0, xmm1, 0
-    jne .Levex512.strcspn_evex_3
-    vpcmpeqb xmm1, xmm1, xmm3
-    vpmovmskb eax, xmm1
+    /* Find the NUL in parallel with the set lookup. A set match
+       precedes the NUL. With neither, TZCNT gives 32, past RDX. */
+    vpcmpeqb xmm4, xmm1, xmm3
+    vpmovmskb eax, xmm4
     tzcnt eax, eax
-.Levex512.strcspn_evex_3:
+    vpcmpistri xmm0, xmm1, 0
+    cmovb eax, ecx
     cmp rax, rdx
     jae .Levex512.strcspn_evex_12
     ret
@@ -1800,6 +1799,48 @@ evex512.strcspn_evex:
     lea rax, [rdi + 16]
     and rax, -16
 .Levex512.strcspn_evex_13:
+    /* R8D has a bit for each NUL in the nonempty set. For one to
+       three delimiters, switch to wide comparisons after the first
+       block. Keep the 16-byte scan in the last cache line of a page. */
+    test r8d, 14
+    jz .Lscan_other
+    mov r9, rax
+    lea ecx, [rax + 64]
+    test ecx, 4032
+    jz .Lscan_other
+    vmovdqu64 zmm17, zmmword ptr [r9]
+    vpbroadcastb zmm16, xmm0
+    vmovd eax, xmm0
+    movzx edx, ah
+    shr eax, 16
+    /* If the second byte is NUL, ignore the byte following it. */
+    test edx, edx
+    cmovz eax, edx
+    vpbroadcastb zmm18, edx
+    vpbroadcastb zmm19, eax
+    strcspn_short_mask
+    kmovq rax, k1
+    tzcnt rax, rax
+    jc .Lshortset_continue
+    sub r9, rdi
+    add rax, r9
+    ret
+.Lshortset_continue:
+    /* Align the next load, revisiting only bytes already checked. */
+    mov rax, r9
+    and rax, -64
+.Lshortset_loop:
+    add rax, 64
+    vmovdqa64 zmm17, zmmword ptr [rax]
+    strcspn_short_mask
+    kortestq k1, k1
+    je .Lshortset_loop
+    kmovq rcx, k1
+    tzcnt rcx, rcx
+    sub rax, rdi
+    add rax, rcx
+    ret
+.Lscan_other:
     mov r9, rax
     mov rdx, 0xfffffffffffffff
     test r8d, 6
@@ -1994,7 +2035,6 @@ evex512.strcspn_evex:
     add r9, 48
     {disp32} jmp .Levex512.strcspn_evex_27
 .Levex512.strcspn_evex_35:
-    vpcmpistri xmm0, xmm1, 0
     sub r9, rdi
     cmp ecx, 16
     {disp32} jb .Levex512.strcspn_evex_28

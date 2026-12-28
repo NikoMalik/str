@@ -122,7 +122,8 @@ SMOKE = (
     ('strlen_avx2', 'avx2.strlen_avx2', 'strlen', ('--induct', '--classes', '1')),
     ('strlen_evex512', 'evex512.strlen_evex512', 'strlen', ('--induct', '--classes', '1')),
     ('strlen_tail_avx2', 'strlen_tail_avx2', 'strlen_tail', ('--induct', '--align', '0')),
-    # 63 bytes to the page end plus five full vectors before strnlen_large.
+    # A partial initial window and the handoff to the aligned loop.
+    ('strnlen_avx2', 'avx2.strnlen_avx2', 'strnlen', ('--induct', '--classes', '4096', '--align', '4033,4095')),
     ('strnlen_evex512', 'evex512.strnlen_evex512', 'strnlen', ('--induct', '--classes', '4096', '--align', '4033')),
     # At the last byte of a page, strcat can call strlen_tail directly.
     ('strcat_avx2', 'avx2.strcat_avx2', 'strcat', ('--induct', '--classes', '4096', '--align', '4095')),
@@ -139,6 +140,7 @@ SMOKE = (
     ('memset_evex_jcc', 'evex_jcc.memset_evex_jcc', 'memset', ('--induct', '--classes', '1')),
     ('memset_evex512', 'evex512.memset_evex512', 'memset', ('--induct', '--classes', '1')),
     ('memcmp_avx2', 'avx2.memcmp_avx2', 'memcmp', ('--induct', '--classes', '1')),
+    ('memcmp_evex512', 'evex512.memcmp_evex512', 'memcmp', ('--induct', '--classes', '1')),
     ('memchr_avx2', 'avx2.memchr_avx2', 'memchr', ('--induct', '--classes', '1')),
     ('memchr_evex512', 'evex512.memchr_evex512', 'memchr', ('--induct', '--classes', '4096', '--align', '191,4033')),
     # The alignment loop can test a pointer beyond the end before exiting.
@@ -146,21 +148,29 @@ SMOKE = (
     ('truffle_scan32_avx2_jcc', 'avx2_jcc.truffle_scan32_jcc', 'truffle_scan32', ('--induct', '--classes', '1')),
     ('copy_no_loop_sse2', 'copy_no_loop_sse2', 'copy_no', ('--induct', '--class-lo', '9', '--align', '0')),
     ('copy_no_loop_avx2', 'copy_no_loop_avx2', 'copy_no', ('--induct', '--class-lo', '9', '--align', '0')),
+    ('copy_of_loop_evex512', 'copy_of_loop_evex512', 'copy_of', ('--induct', '--class-lo', '9', '--classes', '1')),
     ('copy_ob_loop_avx2', 'copy_ob_loop_avx2', 'copy_ob', ('--max', '1024', '--class-lo', '9', '--align', '0')),
     ('copy_ob_loop_evex', 'copy_ob_loop_evex', 'copy_ob', ('--max', '1024', '--class-lo', '9', '--align', '0')),
-    ('copy_ob_loop_evex512', 'copy_ob_loop_evex512', 'copy_ob', ('--max', '640', '--class-lo', '9', '--align', '0')),
+    ('copy_ob_loop_evex512', 'copy_ob_loop_evex512', 'copy_ob', ('--induct', '--class-lo', '9', '--classes', '1')),
     ('copy_of_nt_evex512', 'copy_of_nt_evex512', 'copy_of', ('--max', '640', '--class-lo', '9', '--align', '0')),
     ('copy_ob_nt_evex512', 'copy_ob_nt_evex512', 'copy_ob', ('--max', '640', '--class-lo', '9', '--align', '0')),
     ('copy_no_ntb_evex512', 'copy_no_ntb_evex512', 'copy_no', ('--max', '640', '--class-lo', '9', '--align', '0')),
     ('copy_no_back_evex512', 'copy_ob_loop_evex512', 'copy_no', ('--induct', '--class-lo', '9', '--classes', '1')),
     ('fill_nt_evex512', 'fill_nt_evex512', 'fill_large', ('--induct', '--class-lo', '9', '--align', '0')),
     ('fill_loop_evex', 'fill_loop_evex', 'fill_large', ('--induct', '--class-lo', '9', '--align', '0')),
+    ('fill_loop_evex512', 'fill_loop_evex512', 'fill_large', ('--induct', '--class-lo', '9', '--classes', '1')),
     ('entry_memcpy', 'str_memcpy', 'memcpy_entry', ('--induct', '--classes', '1')),
     ('entry_memmove', 'str_memmove', 'memmove_entry', ('--induct', '--classes', '1')),
     ('derived_bcmp', 'str_bcmp', 'bcmp', ('--induct', '--classes', '1')),
     ('derived_bcopy', 'str_bcopy', 'bcopy', ('--induct', '--classes', '1')),
     ('derived_mempcpy', 'str_mempcpy', 'mempcpy', ('--induct', '--classes', '1')),
+    ('derived_strpbrk', 'str_strpbrk', 'strpbrk', ('--induct', '--classes', '1')),
+    ('derived_strsep', 'str_strsep', 'strsep', ('--induct', '--classes', '1')),
+    ('derived_strtok', 'str_strtok', 'strtok', ('--induct', '--classes', '2')),
+    ('derived_strtok_r', 'str_strtok_r', 'strtok_r', ('--induct', '--classes', '2')),
+    ('derived_strncat', 'str_strncat', 'strncat', ('--induct', '--classes', '1')),
     ('derived_strlcpy', 'str_strlcpy', 'strlcpy', ('--induct', '--classes', '1')),
+    ('derived_strlcat', 'str_strlcat', 'strlcat', ('--induct', '--classes', '1')),
     ('derived_bzero', 'str_bzero', 'bzero', ('--induct', '--classes', '1')),
 )
 

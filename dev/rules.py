@@ -1582,6 +1582,14 @@ def fit_model(src, hosts, wls, train_machines, group_only=GROUP_ONLY):
         amd = (*fsrm, ('bit', 'AMD'), ('k_ge', 12))
         amd_fill = Node(pred=('all', ('bit', 'FAST_REP'), ('cache_ge', 'l2_log2', 0)), yes=fill_mode['rep'], no=fill_mode['loop'])
         class_trees['fill'] = Node(pred=large, yes=stream, no=Node(pred=amd, yes=amd_fill, no=fitted))
+        if {'fill_loop_evex512', 'fill_loop_evex', 'fill_rep'} <= src.base_needs.keys():
+            # Zen 5 REP stores lose cache locality at 4 MiB. Keep writes cached
+            # while the destination fits within twice the large L3 share.
+            rep = Node(choice='fill_rep', known_bits={'ERMS'})
+            cached = Node(pred=('cache_ge', 'l3_share_log2', 1), yes=rep, no=Node(
+                pred=('k_ge', 22), yes=Node(choice='fill_loop_evex', known_bits={'AVX512'}), no=Node(
+                    pred=('cache_ge', 'l2_log2', -6), yes=rep, no=Node(choice='fill_loop_evex512', known_bits={'ZMM'}))))
+            class_trees['fill'] = Node(pred=amd_wide_l3, yes=cached, no=class_trees['fill'])
 
     return {
         'scalar': scalar_trees,
@@ -1745,7 +1753,7 @@ def predict_regimes(src, model, host):
     out = {}
     for fam in FAMILIES:
         _, gen_lo, _ = model['family_meta'][fam]
-        out[fam] = compress_regimes(model['class'][fam], host, gen_lo, jcc=jcc, spill={'copy_no': 1, 'copy_of': 2}.get(fam, 0))
+        out[fam] = compress_regimes(model['class'][fam], host, gen_lo, jcc=jcc, spill={'copy_no': 1, 'copy_of': 2, 'fill': 1}.get(fam, 0))
     return out
 
 

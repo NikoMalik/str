@@ -309,105 +309,121 @@ pick_rules_copy_ob:
     .quad copy_ob_loop_sse2, copy_ob_loop_sse2
 .balign 8
 pick_rules_fill:
-    RULE STR_ZMM|STR_ERMS|STR_FSRM|STR_L3_INCL, F_L3, -2, F_NONE, 0, .Lpick_fill_0
-    RULE STR_ERMS|STR_AMD|STR_FSRM|STR_FAST_REP, F_L2, 0, F_NONE, 12, .Lpick_fill_1
-    RULE STR_ERMS|STR_AMD|STR_FSRM, F_NONE, 12, F_NONE, 0, .Lpick_fill_2
-    RULE STR_ERMS|STR_AMD|STR_FSRM, F_L3, -1, F_NONE, 0, .Lpick_fill_3
-    RULE STR_ERMS|STR_AMD|STR_FSRM, F_NONE, 0, F_NONE, 0, .Lpick_fill_2
-    RULE STR_AVX512|STR_ERMS|STR_FSRM, F_L3_SHARE, 2, F_NONE, 0, .Lpick_fill_4
-    RULE STR_AVX512|STR_ERMS|STR_FSRM, F_L3_SHARE, -2, F_NONE, 0, .Lpick_fill_1
-    RULE STR_AVX512|STR_ERMS|STR_FSRM, F_NONE, 0, F_NONE, 0, .Lpick_fill_1
-    RULE STR_ERMS|STR_FSRM, F_L2, -5, F_NONE, 22, .Lpick_fill_5
-    RULE STR_ERMS|STR_FSRM, F_L2, -5, F_NONE, 0, .Lpick_fill_1
-    RULE STR_ERMS|STR_FSRM, F_NONE, 0, F_NONE, 0, .Lpick_fill_6
-    RULE STR_ERMS|STR_AMD|STR_FZRM, F_L3_SHARE, 2, F_NONE, 0, .Lpick_fill_7
-    RULE STR_ERMS|STR_FZRM, F_L3_SHARE, 2, F_NONE, 0, .Lpick_fill_8
-    RULE STR_ERMS|STR_FZRM, F_L3_SHARE, -2, F_NONE, 0, .Lpick_fill_1
-    RULE STR_ERMS|STR_AMD|STR_FZRM, F_L2, -3, F_NONE, 0, .Lpick_fill_2
-    RULE STR_ERMS|STR_FZRM, F_L2, -3, F_NONE, 0, .Lpick_fill_9
-    RULE STR_ERMS|STR_FZRM, F_NONE, 12, F_NONE, 0, .Lpick_fill_1
-    RULE STR_ERMS|STR_AMD|STR_FZRM, F_L3, -1, F_NONE, 0, .Lpick_fill_3
-    RULE STR_ERMS|STR_AMD|STR_FZRM, F_NONE, 0, F_NONE, 0, .Lpick_fill_2
-    RULE STR_AVX512|STR_ERMS|STR_FZRM, F_NONE, 0, F_NONE, 0, .Lpick_fill_10
-    RULE STR_ERMS|STR_FZRM, F_L2, -5, F_NONE, 0, .Lpick_fill_1
-    RULE STR_ERMS|STR_FZRM, F_NONE, 0, F_NONE, 0, .Lpick_fill_6
-    RULE STR_ERMS|STR_AMD, F_L3, -1, F_NONE, 0, .Lpick_fill_3
-    RULE STR_AMD, F_L3, -1, F_NONE, 0, .Lpick_fill_2
-    RULE STR_AMD, F_NONE, 0, F_NONE, 0, .Lpick_fill_2
-    RULE STR_AVX512|STR_ERMS, F_L3_SHARE, 2, F_NONE, 0, .Lpick_fill_4
-    RULE STR_AVX512|STR_ERMS, F_L3_SHARE, -2, F_NONE, 0, .Lpick_fill_1
-    RULE STR_AVX512|STR_ERMS, F_NONE, 0, F_NONE, 0, .Lpick_fill_10
-    RULE STR_AVX512|STR_L3_INCL, F_L3_SHARE, 2, F_NONE, 0, .Lpick_fill_4
-    RULE STR_AVX512|STR_L3_INCL, F_L3_SHARE, 0, F_NONE, 0, .Lpick_fill_10
-    RULE STR_AVX512, F_L3_SHARE, 0, F_NONE, 0, .Lpick_fill_4
-    RULE STR_AVX512, F_NONE, 0, F_NONE, 0, .Lpick_fill_10
-    RULE STR_ERMS, F_L2, -5, F_NONE, 22, .Lpick_fill_5
-    RULE STR_ERMS, F_L2, -5, F_NONE, 0, .Lpick_fill_1
-    RULE STR_ERMS, F_NONE, 0, F_NONE, 0, .Lpick_fill_6
-    RULE 0, F_L1, 3, F_L3_SHARE, 1, .Lpick_fill_5
-    RULE 0, F_L1, 3, F_NONE, 0, .Lpick_fill_6
-    RULE 0, F_NONE, 0, F_NONE, 0, .Lpick_fill_6
+    RULE STR_ZMM|STR_ERMS|STR_AMD|STR_FSRM|STR_FAST_REP|LARGE_L3_SHARE, F_L3_SHARE, 1, F_NONE, 0, .Lpick_fill_0
+    RULE STR_ZMM|STR_ERMS|STR_AMD|STR_FSRM|STR_FAST_REP|LARGE_L3_SHARE, F_NONE, 22, F_NONE, 0, .Lpick_fill_1
+    RULE STR_ZMM|STR_ERMS|STR_AMD|STR_FSRM|STR_FAST_REP|LARGE_L3_SHARE, F_L2, -6, F_NONE, 0, .Lpick_fill_0
+    RULE STR_ZMM|STR_ERMS|STR_AMD|STR_FSRM|STR_FAST_REP|LARGE_L3_SHARE, F_NONE, 0, F_NONE, 0, .Lpick_fill_2
+    RULE STR_ZMM|STR_ERMS|STR_FSRM|STR_L3_INCL, F_L3, -2, F_NONE, 0, .Lpick_fill_3
+    RULE STR_ERMS|STR_AMD|STR_FSRM|STR_FAST_REP, F_L2, 0, F_NONE, 12, .Lpick_fill_0
+    RULE STR_ERMS|STR_AMD|STR_FSRM, F_NONE, 12, F_NONE, 0, .Lpick_fill_4
+    RULE STR_ERMS|STR_AMD|STR_FSRM, F_L3, -1, F_NONE, 0, .Lpick_fill_5
+    RULE STR_ERMS|STR_AMD|STR_FSRM, F_NONE, 0, F_NONE, 0, .Lpick_fill_4
+    RULE STR_AVX512|STR_ERMS|STR_FSRM, F_L3_SHARE, 2, F_NONE, 0, .Lpick_fill_6
+    RULE STR_AVX512|STR_ERMS|STR_FSRM, F_L3_SHARE, -2, F_NONE, 0, .Lpick_fill_0
+    RULE STR_AVX512|STR_ERMS|STR_FSRM, F_NONE, 0, F_NONE, 0, .Lpick_fill_0
+    RULE STR_ERMS|STR_FSRM, F_L2, -5, F_NONE, 22, .Lpick_fill_7
+    RULE STR_ERMS|STR_FSRM, F_L2, -5, F_NONE, 0, .Lpick_fill_0
+    RULE STR_ERMS|STR_FSRM, F_NONE, 0, F_NONE, 0, .Lpick_fill_8
+    RULE STR_ERMS|STR_AMD|STR_FZRM, F_L3_SHARE, 2, F_NONE, 0, .Lpick_fill_9
+    RULE STR_ERMS|STR_FZRM, F_L3_SHARE, 2, F_NONE, 0, .Lpick_fill_10
+    RULE STR_ERMS|STR_FZRM, F_L3_SHARE, -2, F_NONE, 0, .Lpick_fill_0
+    RULE STR_ERMS|STR_AMD|STR_FZRM, F_L2, -3, F_NONE, 0, .Lpick_fill_4
+    RULE STR_ERMS|STR_FZRM, F_L2, -3, F_NONE, 0, .Lpick_fill_11
+    RULE STR_ERMS|STR_FZRM, F_NONE, 12, F_NONE, 0, .Lpick_fill_0
+    RULE STR_ERMS|STR_AMD|STR_FZRM, F_L3, -1, F_NONE, 0, .Lpick_fill_5
+    RULE STR_ERMS|STR_AMD|STR_FZRM, F_NONE, 0, F_NONE, 0, .Lpick_fill_4
+    RULE STR_AVX512|STR_ERMS|STR_FZRM, F_NONE, 0, F_NONE, 0, .Lpick_fill_12
+    RULE STR_ERMS|STR_FZRM, F_L2, -5, F_NONE, 0, .Lpick_fill_0
+    RULE STR_ERMS|STR_FZRM, F_NONE, 0, F_NONE, 0, .Lpick_fill_8
+    RULE STR_ERMS|STR_AMD, F_L3, -1, F_NONE, 0, .Lpick_fill_5
+    RULE STR_AMD, F_L3, -1, F_NONE, 0, .Lpick_fill_4
+    RULE STR_AMD, F_NONE, 0, F_NONE, 0, .Lpick_fill_4
+    RULE STR_AVX512|STR_ERMS, F_L3_SHARE, 2, F_NONE, 0, .Lpick_fill_6
+    RULE STR_AVX512|STR_ERMS, F_L3_SHARE, -2, F_NONE, 0, .Lpick_fill_0
+    RULE STR_AVX512|STR_ERMS, F_NONE, 0, F_NONE, 0, .Lpick_fill_12
+    RULE STR_AVX512|STR_L3_INCL, F_L3_SHARE, 2, F_NONE, 0, .Lpick_fill_6
+    RULE STR_AVX512|STR_L3_INCL, F_L3_SHARE, 0, F_NONE, 0, .Lpick_fill_12
+    RULE STR_AVX512, F_L3_SHARE, 0, F_NONE, 0, .Lpick_fill_6
+    RULE STR_AVX512, F_NONE, 0, F_NONE, 0, .Lpick_fill_12
+    RULE STR_ERMS, F_L2, -5, F_NONE, 22, .Lpick_fill_7
+    RULE STR_ERMS, F_L2, -5, F_NONE, 0, .Lpick_fill_0
+    RULE STR_ERMS, F_NONE, 0, F_NONE, 0, .Lpick_fill_8
+    RULE 0, F_L1, 3, F_L3_SHARE, 1, .Lpick_fill_7
+    RULE 0, F_L1, 3, F_NONE, 0, .Lpick_fill_8
+    RULE 0, F_NONE, 0, F_NONE, 0, .Lpick_fill_8
 .Lpick_fill_0:
-    .quad fill_nt_evex512, fill_nt_evex512
-    .quad fill_nt_evex512, fill_nt_evex512
-    .quad fill_nt_evex512, fill_nt_evex512
-    .quad fill_nt_evex512, fill_nt_evex512
-    .quad fill_nt_evex512, fill_nt_evex512
+    .quad fill_rep, jcc.fill_rep
+    .quad fill_rep, jcc.fill_rep
+    .quad fill_rep, jcc.fill_rep
+    .quad fill_rep, jcc.fill_rep
+    .quad fill_rep, jcc.fill_rep
 .Lpick_fill_1:
-    .quad fill_rep, jcc.fill_rep
-    .quad fill_rep, jcc.fill_rep
-    .quad fill_rep, jcc.fill_rep
-    .quad fill_rep, jcc.fill_rep
-    .quad fill_rep, jcc.fill_rep
+    .quad fill_loop_evex, jcc.fill_loop_evex
+    .quad fill_loop_evex, jcc.fill_loop_evex
+    .quad fill_loop_evex, jcc.fill_loop_evex
+    .quad fill_loop_evex, jcc.fill_loop_evex
+    .quad fill_loop_evex, jcc.fill_loop_evex
 .Lpick_fill_2:
+    .quad fill_loop_evex512, fill_loop_evex512
+    .quad fill_loop_evex512, fill_loop_evex512
+    .quad fill_loop_evex512, fill_loop_evex512
+    .quad fill_loop_evex512, fill_loop_evex512
+    .quad fill_loop_evex512, fill_loop_evex512
+.Lpick_fill_3:
+    .quad fill_nt_evex512, fill_nt_evex512
+    .quad fill_nt_evex512, fill_nt_evex512
+    .quad fill_nt_evex512, fill_nt_evex512
+    .quad fill_nt_evex512, fill_nt_evex512
+    .quad fill_nt_evex512, fill_nt_evex512
+.Lpick_fill_4:
     .quad fill_loop_evex512, fill_loop_evex512
     .quad fill_loop_evex, fill_loop_evex
     .quad fill_loop_avx2, fill_loop_avx2
     .quad fill_loop_sse42, fill_loop_sse42
     .quad fill_loop_sse2, fill_loop_sse2
-.Lpick_fill_3:
-    .quad fill_rep, fill_rep
-    .quad fill_rep, fill_rep
-    .quad fill_rep, fill_rep
-    .quad fill_rep, fill_rep
-    .quad fill_rep, fill_rep
-.Lpick_fill_4:
-    .quad fill_nt_evex512, jcc.fill_nt_evex512
-    .quad fill_nt_evex512, jcc.fill_nt_evex512
-    .quad fill_nt_evex512, jcc.fill_nt_evex512
-    .quad fill_nt_evex512, jcc.fill_nt_evex512
-    .quad fill_nt_evex512, jcc.fill_nt_evex512
 .Lpick_fill_5:
+    .quad fill_rep, fill_rep
+    .quad fill_rep, fill_rep
+    .quad fill_rep, fill_rep
+    .quad fill_rep, fill_rep
+    .quad fill_rep, fill_rep
+.Lpick_fill_6:
+    .quad fill_nt_evex512, jcc.fill_nt_evex512
+    .quad fill_nt_evex512, jcc.fill_nt_evex512
+    .quad fill_nt_evex512, jcc.fill_nt_evex512
+    .quad fill_nt_evex512, jcc.fill_nt_evex512
+    .quad fill_nt_evex512, jcc.fill_nt_evex512
+.Lpick_fill_7:
     .quad fill_nt_avx2, jcc.fill_nt_avx2
     .quad fill_nt_avx2, jcc.fill_nt_avx2
     .quad fill_nt_avx2, jcc.fill_nt_avx2
     .quad fill_nt_sse42, fill_nt_sse42
     .quad fill_nt_sse2, fill_nt_sse2
-.Lpick_fill_6:
+.Lpick_fill_8:
     .quad fill_loop_avx2, jcc.fill_loop_avx2
     .quad fill_loop_avx2, jcc.fill_loop_avx2
     .quad fill_loop_avx2, jcc.fill_loop_avx2
     .quad fill_loop_sse42, fill_loop_sse42
     .quad fill_loop_sse2, fill_loop_sse2
-.Lpick_fill_7:
+.Lpick_fill_9:
     .quad fill_nt_evex512, fill_nt_evex512
     .quad fill_nt_evex512, fill_nt_evex512
     .quad fill_nt_avx2, fill_nt_avx2
     .quad fill_nt_sse42, fill_nt_sse42
     .quad fill_nt_sse2, fill_nt_sse2
-.Lpick_fill_8:
+.Lpick_fill_10:
     .quad fill_nt_evex512, jcc.fill_nt_evex512
     .quad fill_nt_evex512, jcc.fill_nt_evex512
     .quad fill_nt_avx2, jcc.fill_nt_avx2
     .quad fill_nt_sse42, fill_nt_sse42
     .quad fill_nt_sse2, fill_nt_sse2
-.Lpick_fill_9:
+.Lpick_fill_11:
     .quad fill_loop_evex512, fill_loop_evex512
     .quad fill_loop_evex, jcc.fill_loop_evex
     .quad fill_loop_avx2, jcc.fill_loop_avx2
     .quad fill_loop_sse42, fill_loop_sse42
     .quad fill_loop_sse2, fill_loop_sse2
-.Lpick_fill_10:
+.Lpick_fill_12:
     .quad fill_loop_evex512, fill_loop_evex512
     .quad fill_loop_evex, jcc.fill_loop_evex
     .quad fill_loop_evex, jcc.fill_loop_evex

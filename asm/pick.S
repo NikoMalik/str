@@ -11,7 +11,7 @@
 .set STR_L3_INCL, 1024
 .set STR_FAST_REP, 2048
 
-/* Local to pick_walk. The AMD machines in the fleet have the same ISA
+/* Local to the picker. The AMD machines in the fleet have the same ISA
    flags as the 9800X3D, but a smaller L3 share relative to L2. */
 .set LARGE_L3_SHARE, 1 << 31
 
@@ -31,80 +31,93 @@
     .quad \kernels
 .endm
 
+/* Twice the kernel row, indexed by SSE42, AVX2, AVX512 and ZMM.
+   ZMM only selects the wide row in conjunction with AVX512.
+   The low bit of the final index selects the JCC alternative. */
+.pushsection .rodata
+.balign 16
+.Lkernel_index:
+    .byte 8, 6, 4, 4, 2, 2, 2, 2
+    .byte 8, 6, 4, 4, 0, 0, 0, 0
+.popsection
+
 .subsection 211
 .balign 64, 0xcc
-.type pick_walk, @function
-pick_walk:
-    mov r8d, dword ptr [rdi]
+.type pick_prepare, @function
+pick_prepare:
+    mov r9d, dword ptr [rdi]
+    mov eax, r9d
+    and eax, 15
+    lea rcx, [rip + .Lkernel_index]
+    movzx r10d, byte ptr [rcx + rax]
+    bt r9d, 6
+    adc r10d, 0
     mov eax, dword ptr [rdi + F_L2]
-    cmp r8d, STR_SSE42|STR_AVX2|STR_ERMS|STR_FSRM
-    jne .Lpick_large_l3
-    cmp dword ptr [rdi + F_L3_SHARE], eax
-    jne .Lpick_large_l3
+    mov ecx, dword ptr [rdi + F_L3_SHARE]
+    sub ecx, eax
+    cmp ecx, 3
+    jl .Lpick_small
+    or r9d, LARGE_L3_SHARE
+.Lpick_done:
+    /* A rule is eligible if none of its required flags are missing. */
+    not r9d
+    ret
+.Lpick_small:
+    test ecx, ecx
+    jne .Lpick_done
+    cmp r9d, STR_SSE42|STR_AVX2|STR_ERMS|STR_FSRM
+    jne .Lpick_done
     add eax, 2
     cmp dword ptr [rdi + F_L3], eax
-    jne .Lpick_try
-    or r8d, N150_PROFILE
-    jmp .Lpick_try
-.Lpick_large_l3:
-    add eax, 3
-    cmp dword ptr [rdi + F_L3_SHARE], eax
-    jb .Lpick_try
-    or r8d, LARGE_L3_SHARE
-    jmp .Lpick_try
-.Lpick_next:
-    add rdx, 16
-.Lpick_try:
-    mov eax, r8d
-    and eax, dword ptr [rdx]
-    cmp eax, dword ptr [rdx]
+    jne .Lpick_done
+    or r9d, N150_PROFILE
+    jmp .Lpick_done
+.size pick_prepare, . - pick_prepare
+
+/* R9D holds missing flags and R10D the kernel index for all families.
+   Matching rules stay eligible as the class increases. Earlier rules
+   with the right flags can only take priority once a failed lower bound
+   is reached. Return the earliest such class in EDX, or 64 at the end. */
+.balign 16
+.type pick_walk, @function
+pick_walk:
+    mov edx, 64
+.Lpick_rule:
+    test dword ptr [r11], r9d
     jne .Lpick_next
-    movsx ecx, byte ptr [rdx + 4]
-    movsx eax, byte ptr [rdx + 5]
+    movsx ecx, byte ptr [r11 + 4]
+    movsx eax, byte ptr [r11 + 5]
     test ecx, ecx
     js 1f
     add eax, dword ptr [rdi + rcx]
 1:
     cmp esi, eax
-    jl .Lpick_next
-    movsx ecx, byte ptr [rdx + 6]
-    movsx eax, byte ptr [rdx + 7]
+    jl .Lpick_later
+    movsx ecx, byte ptr [r11 + 6]
+    movsx eax, byte ptr [r11 + 7]
     test ecx, ecx
     js 2f
     add eax, dword ptr [rdi + rcx]
 2:
     cmp esi, eax
-    jl .Lpick_next
-    mov rdx, qword ptr [rdx + 8]
-    mov eax, 4
-    mov ecx, 3
-    test r8d, STR_SSE42
-    cmovnz eax, ecx
-    mov ecx, 2
-    test r8d, STR_AVX2
-    cmovnz eax, ecx
-    test r8d, STR_AVX512
-    jz 3f
-    mov eax, 1
-    test r8d, STR_ZMM
-    jz 3f
-    xor eax, eax
-3:
-    shr r8d, 6
-    and r8d, 1
-    lea eax, [r8 + rax*2]
-    mov rax, qword ptr [rdx + rax*8]
-    pop r8
-    pop rdx
+    jl .Lpick_later
+    mov rax, qword ptr [r11 + 8]
+    mov rax, qword ptr [rax + r10*8]
     ret
+.Lpick_later:
+    cmp eax, edx
+    cmovl edx, eax
+.Lpick_next:
+    add r11, 16
+    jmp .Lpick_rule
 .size pick_walk, . - pick_walk
 
+/* Standalone pickers take the same facts and class as the C model. */
 .irp fam, copy_no, copy_of, copy_ob, fill, chr
 .type pick_\fam, @function
 pick_\fam:
-    push rdx
-    push r8
-    lea rdx, [rip + pick_rules_\fam]
+    call pick_prepare
+    lea r11, [rip + pick_rules_\fam]
     jmp pick_walk
 .size pick_\fam, . - pick_\fam
 .endr

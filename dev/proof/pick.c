@@ -9,9 +9,11 @@ extern reference ref_pick_copy_no, ref_pick_copy_of, ref_pick_copy_ob, ref_pick_
 extern void init_copy_no(const struct str_facts *);
 extern void init_copy_of(const struct str_facts *);
 extern void init_copy_ob(const struct str_facts *);
+extern void init_fill(const struct str_facts *);
+extern void init_chr(const struct str_facts *);
 extern struct str_config chosen_cfg;
-extern uintptr_t copy_no_slot_3, copy_of_slot_3, copy_of_slot_4;
-extern size_t copy_no_cut_2, copy_of_cut_2, copy_of_cut_3;
+extern uintptr_t copy_no_slot_3, copy_of_slot_3, copy_of_slot_4, fill_slot_3;
+extern size_t copy_no_cut_2, copy_of_cut_2, copy_of_cut_3, fill_cut_2;
 
 static const struct {
     const char *name;
@@ -79,8 +81,16 @@ static const char *name_of(uintptr_t kernel) {
     return "?";
 }
 
-static uintptr_t copy_kernel(picker *pick, size_t n) {
+static uintptr_t range_kernel(picker *pick, size_t n) {
     const struct str_table *t = &chosen_cfg.table;
+
+    if (pick == pick_chr) {
+        return (uintptr_t)t->chr[(n > t->chr_cut[0]) + (n > t->chr_cut[1])];
+    }
+
+    if (pick == pick_fill) {
+        return n > fill_cut_2 ? fill_slot_3 : (uintptr_t)t->fill[(n > t->fill_cut[0]) + (n > t->fill_cut[1])];
+    }
 
     if (pick == pick_copy_ob) {
         return (uintptr_t)t->copy_ob[(n > t->copy_ob_cut[0]) + (n > t->copy_ob_cut[1])];
@@ -113,17 +123,34 @@ static int check(const struct str_facts *f) {
     init_copy_no(f);
     init_copy_of(f);
     init_copy_ob(f);
+    init_fill(f);
+    init_chr(f);
+
+    uintptr_t fill = 0;
+    unsigned fill_ranges = 0;
 
     for (unsigned k = 0; k < 64; k++) {
         for (size_t i = 0; i < sizeof families / sizeof families[0]; i++) {
             uintptr_t kernel = families[i].actual(f, k);
             const char *want = families[i].reference(f, k);
 
-            if (k >= 9 && (families[i].actual == pick_copy_of || families[i].actual == pick_copy_no || families[i].actual == pick_copy_ob)) {
+            if (k >= (families[i].actual == pick_chr ? 4u : 9u)) {
                 size_t lo = ((size_t)1 << k) + 1;
                 size_t hi = k == 63 ? SIZE_MAX : (size_t)2 << k;
 
-                if (copy_kernel(families[i].actual, lo) != kernel || copy_kernel(families[i].actual, hi) != kernel) {
+                uintptr_t expected = kernel;
+
+                /* Without FSRM dispatch retains the first three fill ranges. */
+                if (families[i].actual == pick_fill && !(f->bits & STR_FSRM)) {
+                    if (kernel != fill && fill_ranges < STR_REGIMES) {
+                        fill = kernel;
+                        fill_ranges++;
+                    }
+
+                    expected = fill;
+                }
+
+                if (range_kernel(families[i].actual, lo) != expected || range_kernel(families[i].actual, hi) != expected) {
                     fprintf(stderr, "%s slots bits=%#x l2=%u share=%u k=%u\n", families[i].name, f->bits, f->l2_log2, f->l3_share_log2, k);
                     return 1;
                 }

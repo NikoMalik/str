@@ -61,50 +61,194 @@ live in `derived.S`
 `dispatch.S` selects the CPU bundle, `pick.S` selects size-dependent loops
 with the rule tables that `dev/rules.py` generates into `pick_rules.S`,
 and `tables.S` contains the dispatch table, bundles and constants.
+The dispatcher computes the ISA index, cache profile and missing flags once for all
+five families. Each rule has only lower bounds on the size class.
+When a rule matches, it stays eligible for all larger sizes. The picker
+also returns the earliest failed bound of any higher-priority rule
+with matching CPU flags. The dispatcher can skip straight to that
+class when building the next range.
 Numbered assembler subsections keep the measured function order across
-source files. Padding preserves entry alignment and the JCC workaround
+source files. The copy implementations start on 256-byte boundaries to
+limit padding between bundles. The JCC variants keep their local alignment
 
-`memcpy` handles up to 8 bytes before checking the vector ranges. It
-skips memory accesses for zero, copies one byte for length 1 and uses
-a word and the last byte for lengths 2 and 3. Lengths 4 through 8 use
-the first and last 4 bytes, so at 8 bytes the two stores are adjacent.
-Lengths 9 through 15 use the first and last 8 bytes, and lengths 16
-through 32 use the first and last 16 bytes
+EVEX, EVEX_JCC and EVEX512 share the implementations of `strlen`, `strnlen`,
+`strcmp` and `memchr`. Their public entries check the selected pointer and
+fall through to the shared code on a match. The jump through the slot for
+other bundles and calls before dispatch sits just before the aligned entry.
+The shared code keeps the JCC alignment and uses the same aligned tails
+for long strings
 
-EVEX512 `memmove` copies the first and last byte separately for lengths
-1 through 32 and uses a masked YMM load and store for the middle. For
-one or two bytes the mask is empty. A zero length returns without
-touching either buffer. Before dispatch and on other bundles `memmove`
-uses the same scalar and XMM code as `memcpy` for these lengths
+The public entry points follow the System V ABI. The dispatch slots
+are internal. A wrapper can keep arguments in caller-saved registers
+across a call to a known implementation. For example, `strlcpy` keeps
+arguments in R9 through R11 across `strlen`, and EVEX `strcat` keeps
+its source in RDX. A replacement for such a slot must preserve those
+registers too. Use `str_dispatch()` to select the complete configuration
+including the short copy width
 
-For 33 to 64 bytes, `memcpy` and `memmove` share a block that loads both
-ends before writing either one. EVEX and EVEX512 use two YMM registers.
-Other bundles and calls before dispatch use four XMM registers. This
-order preserves the source bytes for either direction of overlap.
+SSE2 and SSE4.2 `strlen` use four 16-byte loads when the first 64 bytes
+fit on the page, and one aligned vector at a time near the page end.
+AVX2, AVX2_JCC and all three EVEX bundles compare two 32-byte halves. A conditional
+move selects the start of the string or, in the last cache line of the
+page, the start of that line. A shift discards matches before the
+string. A single bit scan on the combined mask gives the length for
+short strings. The carry flag from `tzcnt` indicates an empty mask.
+The same bundles use this window in `strnlen`.
+They skip all loads for a zero limit, clamp a match to the limit
+and check the remaining length before reading another cache line
+
+AVX2 and AVX2_JCC share one `memchr` implementation. It uses the same
+two 32-byte probes, shifting out matches before the input near a page
+boundary. Subtracting the skipped prefix from the window size keeps the
+length comparison safe even for `SIZE_MAX`
+
+`strlcpy` and `strlcat` share a macro that measures the full source with
+`strlen` and copies through the terminator when it fits. On truncation
+it reserves the last byte for the NUL. The destination length from
+`strnlen` gives `strlcat` both the append address and the remaining space.
+Both functions return the full length even when no space remains
+
+`strncat` finds the end of the destination with `strlen` and the number
+of bytes to append with `strnlen`. It writes the NUL at the new end
+and copies the preceding bytes with `memcpy`. The source can end at
+the limit without a terminator
+
+On SSE2, SSE4.2, AVX2 and AVX2_JCC, `strcmp` and short `memcmp` check
+the larger of the two page offsets before reading the first 32 bytes.
+This avoids unnecessary slow paths when the two offsets have different
+high bits. AVX2 and AVX2_JCC `strcmp` reuse this maximum for the 128-byte
+check before continuing with the tail
+
+On AVX2 and AVX2_JCC, the short `memcmp` path keeps the first `n - 1`
+bits of the equality mask for lengths 1 through 32. EVEX, EVEX_JCC
+and EVEX512 use two masked 32-byte comparisons to produce a single
+equality mask for the first `n - 1` bytes for lengths 1 through 64.
+Incrementing the mask carries to the first mismatch or the last byte.
+The function subtracts the two bytes at that position, giving zero
+when the buffers match. For 65 through 128 bytes, the carry flag from
+`tzcnt` selects the first mismatch across two 64-byte windows. For larger
+buffers the first mask is tested directly in a mask register.
+A zero length skips all loads. The `bcmp`
+entry jumps directly through the same dispatch slot as `memcmp`
+
+For inputs of at least 512 bytes, the non-JCC EVEX comparison loop
+checks eight vectors at a time. It combines the differences in each
+half and tests both masks together. On a mismatch, `tzcnt` and conditional
+moves select the earliest differing byte. The final block ends at the
+input limit and can overlap bytes already known to be equal
+
+In the first 16-byte block of EVEX512 `strcspn`, the NUL search and
+the set lookup run independently. A conditional move selects the
+first set match when one precedes the NUL. For sets of one to three
+bytes, a longer scan broadcasts each delimiter once and checks 64
+bytes at a time for a delimiter or NUL. It keeps the 16-byte scan
+if the next block starts in the last cache line of a page
+
+`strpbrk`, `strsep`, `strtok` and `strtok_r` call the selected
+`strcspn` implementation through its dispatch slot. Both tokenizers
+also call `strspn` through its slot. This removes a jump through
+each public entry. The internal implementations preserve R10 and
+R11 so the callers can keep their arguments in registers. A shared
+macro lets a new tokenization fall through to the span calls and
+uses the token length directly to test and overwrite a delimiter.
+The resume and end-of-string cases branch out of this path
+
+For 1 through 64 bytes, `memcpy` and `memmove` share a short copy path.
+An unsigned comparison of the last index `n - 1` excludes zero.
+Each bundle supplies a masked copy width of 0, 32 or 64 bytes.
+Dispatch copies it alongside the ISA requirements so the short path
+can select the width with a single comparison. The 64-byte path
+falls through, and the smaller widths reuse the comparison flags.
+EVEX512 loads the two endpoints as bytes and uses a masked ZMM load
+and store for the interior. For one or two bytes the mask is empty.
+EVEX and EVEX_JCC use a masked YMM operation through 32 bytes and
+two YMM loads and stores for 33 through 64 bytes.
+All loads precede the stores, so either direction of overlap is safe
+for `memmove`. A zero length returns without touching either buffer.
 Above 64 bytes each entry jumps to its own dispatch slot
 
-EVEX512 `mempcpy` and `bcopy` use a masked load and store up to 32 bytes
-and two YMM loads followed by two stores for 33 to 64 bytes
+Before dispatch and on bundles without masked copies, lengths 1 through 3
+copy bytes at indices 0, `n / 2` and `n - 1`. For disjoint buffers,
+four loads cover lengths 4 through 15 with 4-byte words and 16 through
+64 with XMM vectors. For a load of width `W` the offsets are 0, `q`,
+`2 * q` and `n - W`, where `q` is the nearest integer to `(n - W) / 3`.
+For overlapping buffers, lengths 4 through 8 use two 4-byte loads,
+9 through 15 use two 8-byte loads, 16 through 32 use two XMM loads
+and 33 through 64 use four XMM loads.
 
-EVEX512 `memset` returns immediately for zero bytes and fills 32 bytes
-with one YMM store. For other lengths up to 64 bytes it fills the middle
-with a masked ZMM store and writes both ends with scalar stores. When
-fewer than 64 bytes remain in the page, it uses one masked store ending
-at the end of the requested range
+For disjoint copies of at least 64 KiB with matching page offsets,
+the SSE2 loop uses `rep movsq` and an 8-byte store covering the remainder
+
+For disjoint buffers, `memmove` can reuse the size checks in `memcpy`.
+All bundles check the third size limit before selecting the fourth
+copy loop. The AVX2 loop checks page offsets from 8 KiB onward.
+Equal offsets use the same `rep movsq` path as SSE2. When the destination
+is 1 to 511 bytes ahead of the source modulo 4096, the loop holds
+256 bytes in registers while loading the next block. It prefetches up
+to one page ahead and clamps the hints to the source buffer
+
+The AVX2 `rep movsb` kernel checks the page offsets before loading
+the first cache line. It uses the same pipelined loop for offsets
+1 through 511 and sizes from 8 KiB up to but excluding 64 KiB.
+For matching page offsets from 64 KiB up to but excluding 256 KiB,
+the SSE2 and AVX2 loops and the AVX2 string kernel share a split
+`rep movsq` path. It copies the last 24 KiB of whole words, the middle,
+then the first 24 KiB to keep the start hot for a forward read
+
+EVEX and EVEX512 `mempcpy` and `bcopy` share the scalar endpoints and
+masked middle for 1 to 32 bytes. For 33 to 64 bytes they use two YMM
+loads followed by two stores. On other bundles `mempcpy` also uses
+the first, middle and last byte for lengths 1 through 3.
+For lengths 65 through 512, EVEX512 `memcpy` and `mempcpy` load the
+first and last 64 bytes before testing the 128-byte threshold. They
+reuse both blocks on the longer paths and finish all loads before
+writing the destination
+
+For a short string whose first 64 source bytes and corresponding
+destination window each fit on one page, EVEX512 `strcpy` and the
+short path of `strcat` copy the interior with a masked ZMM store.
+Scalar stores write the first byte and the terminating NUL. This lets
+a caller read either end immediately after the copy
+
+EVEX512 `memset` returns immediately for zero bytes. For 1 through 64
+bytes it fills the middle with a masked ZMM store and writes both ends
+with scalar stores. A masked store can be slow if its window reaches
+an inaccessible page, even when the mask excludes that page. In the
+lower half of a 4 KiB page the window starts at the destination.
+In the upper half it ends at the end of the fill. Moving the window
+back by `64 - n` bytes and shifting the mask left by the same number
+of bits keeps the active bytes unchanged
 
 For 65 to 512 bytes, EVEX512 `memset` fills the tail before the head.
-For 513 to 1024 bytes it uses 17 ZMM stores, and for 1025 to 2048
-it uses 33. The head starts at the destination and continues at the
-next cache line. The tail starts at the last 512 or 1024 bytes,
-rounded down to a cache line. When that is the cache line the
-destination starts in, the head already covers the tail and it is
-skipped. One final store covers the last 64 bytes
+The next three ranges use up to 17 ZMM stores for 513 to 1024 bytes,
+33 for 1025 to 2048 and 65 for 2049 to 4096. The head starts at the
+destination and continues at the next cache line. The tail starts at
+the last 512, 1024 or 2048 bytes, rounded down to a cache line.
+If the head and tail start in the same cache line, the head covers
+the tail and the second set of stores is skipped. One final store
+covers the last 64 bytes. Larger fills use the selected loop.
+The EVEX512 vector loop writes one initial block, then four aligned
+cache lines per iteration. It rounds the tail down to a cache line
+and writes the last 64 bytes separately
 
-Above 2048 bytes, if the first dispatch range selects `fill_rep`,
+Above 4096 bytes, if the first dispatch range selects `fill_rep`,
 EVEX512 `memset` writes the last 64 bytes first. It rounds the end
 address down to a cache line boundary and uses `rep stosb` from the
 original destination to that boundary. Other ranges and kernels keep
 their usual dispatch path
+
+The EVEX512 forward and backward copy kernels share a path for
+513 through 1024 bytes. Two 512-byte windows cover the whole input.
+Loading both windows into ZMM registers before the first store
+handles overlap in either direction without a loop
+
+The EVEX512 forward copy loop processes 256 bytes per iteration. It
+aligns the source for copies through 16 KiB and the destination for
+larger copies. The backward loop aligns the source end through 1 MiB
+and the destination end for larger moves. It moves two cache lines
+at a time within each 256-byte block and loads each pair
+before storing it. Both loops save the unaligned edges before the
+first store so they also work with overlapping buffers
 
 On CPUs with ZMM, ERMS, FSRM and an inclusive L3 cache, backward
 overlapping moves above 512 bytes use 64-byte vectors. With a 512 KiB L2
@@ -141,11 +285,32 @@ Other CPUs use rules from the GitHub runner measurements
 - Zen 5 CPUs with ZMM copy without overlap with `rep movsb` from L2 / 64
   and forward overlapping moves from L2 / 32. Smaller copies use the ZMM
   loop. Zen 4 keeps the 32-byte loops
-- Zen 5 CPUs with ZMM, FSRM and an L3 share of at least 8 times the L2,
+- Zen 5 CPUs with ZMM, ERMS, FSRM and an L3 share of at least 8 times the L2,
   such as the Ryzen 7 9800X3D, copy without overlap with the ZMM loop
-  and use streaming stores above twice the L3 share. Forward overlapping
-  moves use `rep movsb` from L2 / 128 to half the L3 share and above
-  4 times the L3 share, and the ZMM loop elsewhere
+  and use streaming stores above twice the L3 share. In the first range,
+  disjoint copies of 8 to under 64 KiB keep loads 512 bytes ahead of
+  stores when `(dst - src) mod 4096` is below 512. This avoids false
+  dependencies between loads and stores with similar page offsets.
+  The loop prefetches eight source lines 5 KiB ahead while the full
+  512-byte window fits in the source. It then copies seven aligned
+  destination lines before the end and finishes the remaining full
+  blocks without prefetching. The final 64 bytes are already in place.
+  Disjoint copies of 64 through 512 KiB use the backward loop when the
+  source and destination have different offsets within a cache line.
+  At matching page offsets, copies of 64 to under 256 KiB use
+  `rep movsb` for the last 24 KiB, then the middle and finally the
+  first 24 KiB. This keeps the start of the destination in L1 for
+  immediate use. At matching cache line offsets, copies of 256 through
+  512 KiB use `rep movsb` after aligning the destination.
+  For disjoint copies above 512 KiB through 2 MiB, the ZMM loop
+  handles `(dst - src) mod 4096` below 64. Other offsets use
+  `rep movsb` after aligning the destination.
+  Forward overlapping moves use `rep movsb`
+  from L2 / 128 to half the L3 share and above 4 times the L3 share,
+  and the ZMM loop elsewhere. The same CPUs fill with the ZMM loop
+  through L2 / 64, then `rep stosb` through
+  4 MiB. The YMM loop handles larger fills through twice the L3 share
+  (16 MiB on the 9800X3D). Larger fills return to `rep stosb`
 - AMD CPUs without `STR_FAST_REP` copy without overlap with the 32-byte
   loop and use streaming stores above 4 times the L3 share with FSRM and
   above twice the L3 share without. With ERMS, forward overlapping moves
@@ -194,11 +359,12 @@ cover running the archive and importing the results
 
 `proof_check_assembly` compares the kernel choice of `asm/pick.S` with a C
 copy of the `dev/rules.py` model, `.build/proof/model.c`. It also checks both
-ends of each size class against the assembled tables for non-overlapping
-copies and forward moves, including their private fourth slots.
+ends of each size class against the assembled tables for copies, forward
+and backward moves and fills, including the private slots.
 `check_dispatch.py` runs the assembled dispatch on made-up CPU facts and
-compares the whole table with the model. `prove_symbolic` includes the
-comparison and the machine-code smoke tests. `prove` also runs native replay, which needs AVX-512.
+checks the published table against the selected configuration and the
+model. `prove_symbolic` includes the comparison and the machine-code smoke
+tests. `prove` also runs native replay, which needs AVX-512.
 See [the proof guide](dev/proof/README.md) for coverage and limitations
 
 ```fish

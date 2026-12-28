@@ -136,6 +136,20 @@ def gen_memcpy(rng):
     return ['p%d' % d, 'p%d' % s, 'i%d' % n], buf
 
 
+def gen_memcmp(rng):
+    buf = bytearray(rng.randbytes(PAGES))
+    n = rng.choice((0, 1, 31, 32, 33, 63, 64, 65, rng.randrange(129)))
+    a = rng.randrange(PAGES // 2 - n + 1)
+    b = PAGES - n
+    buf[b:b + n] = buf[a:a + n]
+    if n and rng.random() < 0.75:
+        i = rng.choice((0, n - 1, rng.randrange(n)))
+        buf[b + i] ^= nonzero(rng)
+    if rng.random() < 0.5:
+        a, b = b, a
+    return ['p%d' % a, 'p%d' % b, 'i%d' % n], buf
+
+
 def gen_span(rng):
     buf = bytearray(rng.randrange(0, 256) for _ in range(PAGES))
     m = rng.choice([rng.randrange(0, 4), rng.randrange(0, 17), rng.randrange(0, 33), rng.randrange(0, 49)])
@@ -158,7 +172,7 @@ def gen_span(rng):
 
 GENS = {'strlen': gen_strlen, 'strnlen': gen_strnlen, 'strcat': gen_strcat, 'memchr': gen_memchr,
         'memmem': lambda rng: gen_search(rng, False), 'strstr': lambda rng: gen_search(rng, True),
-        'memset': gen_memset, 'memcpy': gen_memcpy, 'strspn': gen_span, 'strcspn': gen_span}
+        'memset': gen_memset, 'memcpy': gen_memcpy, 'memcmp': gen_memcmp, 'strspn': gen_span, 'strcspn': gen_span}
 
 
 def emulate(img, mach, func, args, base, buf):

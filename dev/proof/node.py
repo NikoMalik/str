@@ -24,38 +24,48 @@ def table_slots():
 
 
 def slot_implementations(img, slot):
+    import targets
+
     offset = next(off for name, off, _, _, _ in layout.BUNDLE if name == slot)
     size = img.object_sizes['str_bundles']
-    if not size or size % layout.BUNDLE_SIZE:
+    if size != len(targets.CONFIGS) * layout.BUNDLE_SIZE:
         raise ValueError('str_bundles does not match the str_bundle layout')
-    for start in range(0, size, layout.BUNDLE_SIZE):
-        at = img.symbols['str_bundles'] + start + offset
-        target = int.from_bytes(bytes(img.byte(at + i) for i in range(8)), 'little')
-        yield img.names[target]
+    for i, config in enumerate(targets.CONFIGS):
+        at = img.symbols['str_bundles'] + i * layout.BUNDLE_SIZE + offset
+        target = int.from_bytes(bytes(img.byte(at + j) for j in range(8)), 'little')
+        # Several bundles may share code. The ELF reverse lookup has only
+        # one name per address, but each proof uses its own bundle's name.
+        alias = targets.FUNCS.get(slot, {}).get(config)
+        yield alias if alias and img.symbols.get(alias) == target else img.names[target]
 
 
-def _slot_at(img, addr):
+def slot_at(img, addr, mnemonic='jmp'):
     j = img.decode(addr)
     o = j['ops'][0] if j['ops'] else None
-    if j['mnemonic'] != 'jmp' or o is None or o['kind'] != 'Memory' or not o['mem'].get('rip_rel'):
+    if j['mnemonic'] != mnemonic or o is None or o['kind'] != 'Memory':
+        return None
+    if j.get('lock') or j.get('notrack'):
+        return None
+    mem = o['mem']
+    if not mem.get('rip_rel') or mem.get('seg') or mem.get('size') != 8:
         return None
     k, r = divmod(j['offset'] + j['len'] + o['mem']['disp'] - img.symbols['str_table'], 8)
     return k if r == 0 else None
 
 
 def entry_slot(img, addr):
-    k = _slot_at(img, addr)
+    k = slot_at(img, addr)
     if k is not None:
         return k
-    # Short-prologue entry points (e.g. str_memcpy <= 32B) handle the small
-    # baseline SSE2 case inline and tail-jump through one str_table slot.
+    # Short entry paths (e.g. str_memcpy up to 64 bytes) handle small
+    # inputs inline and tail-jump through one str_table slot for larger ones.
     seen, found, todo = set(), set(), [addr]
     while todo and len(seen) < 128:
         pc = todo.pop()
         if pc in seen:
             continue
         seen.add(pc)
-        k = _slot_at(img, pc)
+        k = slot_at(img, pc)
         if k is not None:
             found.add(k)
             continue
@@ -78,11 +88,13 @@ def derived_requirements(img, spec, func):
     slots = table_slots()
     entry = img.symbols[func]
     callees = prove.contract_callees(spec, img, entry)
-    if spec in ('bzero', 'explicit_bzero'):
+    if spec in ('bcmp', 'bzero', 'explicit_bzero'):
+        # A direct jump through the table bypasses the primitive's entry.
+        slot, = targets.DERIVED_DEPS[spec]
         k = entry_slot(img, entry)
-        if k is None or not 0 <= k < len(slots) or slots[k] != 'memset':
-            raise ValueError(f'{func}: expected the memset slot')
-        callees.add(img.symbols['str_memset'])
+        if k is None or not 0 <= k < len(slots) or slots[k] != slot:
+            raise ValueError(f'{func}: expected the {slot} slot')
+        callees.add(img.symbols['str_' + slot])
     for t in callees:
         n = img.names.get(t, hex(t))
         if spec == 'mempcpy' and n == 'copy_ob_loop_evex512':

@@ -53,6 +53,70 @@ class BuildTest(unittest.TestCase):
             self.assertEqual(bundles[idx]['params']['threshold'], '64' if 'AMD' in bits else '32')
 
 class ProofTest(unittest.TestCase):
+    def test_memcmp_returns_cover_both_choices(self):
+        from proof import prove
+
+        X, S = prove.X, prove.S
+        spec = prove.MemcmpLarge(256, True)
+        spec.setup(0, 1)
+        st = X.State()
+        cond = S.var('choose_first', S.BOOL)
+        first, last = S.var('first', 64), S.var('last', 64)
+        idx = S.ite(cond, first, last)
+        st.gpr['rax'] = S.zext(spec.at(spec.A, spec.base, spec.a, idx), 64)
+        st.loads = [(idx, 1, 0, S.TRUE)]
+        self.assertEqual(list(spec.answer_cases(st, depth=0)), [st])
+        left, right = spec.answer_cases(st)
+        for case, guard, offset in ((left, cond, first), (right, S.not_(cond), last)):
+            self.assertEqual(case.pc, [guard])
+            self.assertIs(spec.answer_index(case.gpr['rax']), offset)
+            self.assertIs(case.loads[0][0], offset)
+        self.assertFalse(st.pc)
+        self.assertIs(st.loads[0][0], idx)
+
+    def test_memcmp_conditional_offsets_keep_priority_and_default(self):
+        from proof import prove
+
+        S = prove.S
+        spec = prove.MemcmpLarge(256, True)
+        low, high = S.var('low_bit', S.BOOL), S.var('high_bit', S.BOOL)
+        idx = S.ite(low, S.const(64, 0), S.ite(high, S.const(64, 1), S.const(64, 64)))
+        for offset, expected in ((0, low), (1, S.and_(S.not_(low), high)), (64, S.and_(S.not_(low), S.not_(high)))):
+            spec.differ = lambda j: S.boolean(j.val != 256 + offset)
+            self.assertEqual(spec.equal_at(None, S.add(S.const(64, 256), idx), ()), [expected])
+
+    def test_mask_shift_and_pack(self):
+        from proof import prove
+
+        X, S = prove.X, prove.S
+        machine = X.Machine(SimpleNamespace())
+        st = X.fresh_state(0, [])
+        st.k['k1'] = S.const(64, 0xabcdef0187654321)
+        st.k['k2'] = S.const(64, 0xfedcba9812345678)
+        for count in (0, 1, 32, 63, 64, 65, 255):
+            machine.i_kshiftrq(st, {}, [{'reg': 'k0'}, {'reg': 'k1'}, {'imm': count}])
+            self.assertEqual(st.k['k0'].val, 0xabcdef0187654321 >> count)
+        machine.i_kunpckdq(st, {}, [{'reg': 'k1'}, {'reg': 'k1'}, {'reg': 'k2'}])
+        self.assertEqual(st.k['k1'].val, 0x8765432112345678)
+
+    def test_mask_logic_zero_extends_and_allows_aliases(self):
+        from proof import prove
+
+        X, S = prove.X, prove.S
+        machine = X.Machine(SimpleNamespace())
+        st = X.fresh_state(0, [])
+        a, b = 0xabcdef0187654321, 0xfedcba9812345678
+        for suffix, width in [('w', 16), ('d', 32), ('q', 64)]:
+            for op, expected in [('kor', a | b), ('kand', a & b), ('kxor', a ^ b), ('knot', ~a)]:
+                with self.subTest(op=op, width=width):
+                    st.k['k1'] = S.const(64, a)
+                    st.k['k2'] = S.const(64, b)
+                    args = ['k1', 'k1'] if op == 'knot' else ['k1', 'k2', 'k1']
+                    getattr(machine, 'i_' + op + suffix)(st, {}, [{'reg': k} for k in args])
+                    self.assertEqual(st.k['k1'].w, 64)
+                    self.assertEqual(st.k['k1'].val, expected & ((1 << width) - 1))
+                    self.assertEqual(st.k['k2'].val, b)
+
     def test_search_reference_distinguishes_lengths_from_terminators(self):
         from proof import replay
 
@@ -177,6 +241,116 @@ class ProofTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unused dependencies'):
             check('truffle_scan32', set(), {'avx2_jcc.truffle_scan_jcc'})
 
+    def test_proof_key_distinguishes_dispatch_fields_and_prefixes(self):
+        import x86
+        from proof import run
+
+        def key(opcode, off, imm=b''):
+            disp = 128 + off - (len(opcode) + 4 + len(imm))
+            code = opcode + disp.to_bytes(4, 'little') + imm + b'\xc3'
+            img = SimpleNamespace(symbols={'chosen_cfg': 128}, object_sizes={'chosen_cfg': 424},
+                                  decode=lambda a: x86.decode_one(code, 0, a),
+                                  section_at=lambda a: SimpleNamespace(flags=1), byte=lambda a: 0)
+            return run.fingerprint(img, 0)
+
+        cmp_field = b'\x80\x3d'  # cmp byte ptr [rip + disp32], imm8
+        self.assertNotEqual(key(cmp_field, 8, b'\x20'), key(cmp_field, 12, b'\x20'))
+        self.assertNotEqual(key(cmp_field, 12, b'\x20'), key(b'\x64' + cmp_field, 12, b'\x20'))
+        jump = b'\xff\x25'  # jmp qword ptr [rip + disp32]
+        self.assertNotEqual(key(jump, 16), key(b'\x3e' + jump, 16))
+
+    def test_proof_key_depends_on_registers_preserved_by_callee(self):
+        import x86
+        from proof import prove, run
+
+        def key(body):
+            # str_strlcpy calls str_strlen at offset 6, then returns.
+            code = b'\xe8\x01\0\0\0\xc3' + body + b'\xc3'
+            img = SimpleNamespace(symbols={'str_strlcpy': 0, 'str_strlen': 6}, names={6: 'str_strlen'},
+                                  decode=lambda a: x86.decode_one(code, 0, a))
+            return run.proof_key(img, 'strlcpy', 'str_strlcpy')
+
+        base = key(b'')
+        self.assertIn(base, {key(b'\x90')})  # NOP leaves the call contract unchanged
+        self.assertNotEqual(base, key(b'\x45\x31\xd2'))  # xor r10d, r10d
+
+    def test_strpbrk_requires_span_at_input_start(self):
+        from proof import prove
+
+        X, S = prove.X, prove.S
+        for offset, violation in ((0, S.FALSE), (1, S.TRUE)):
+            spec = prove.OverStrpbrk(0, True)
+            spec.setup(0, 1)
+            st = X.State()
+            st.regions = spec.regions
+            st.gpr['rax'] = S.const(64, 0)
+            spec.log(st, 'strcspn', spec.s, S.const(64, offset), S.const(64, 0))
+            out, _ = spec.obligations(st)
+            self.assertEqual(dict(out)['strcspn from the start of the string'], [violation])
+            st.gpr.update(rdi=spec.set.base, rsi=spec.set.base, rsp=S.const(64, 8))
+            with self.assertRaisesRegex(prove.Failure, 'input string'):
+                spec.c_strcspn(None, st)
+
+    def test_shared_slots_require_matching_addresses(self):
+        from proof import node, targets
+
+        size = node.layout.BUNDLE_SIZE
+        names = [targets.FUNCS['strlen'][c] for c in targets.CONFIGS]
+        symbols = {name: 100 + min(i, 4) for i, name in enumerate(names)}
+        data = bytearray(len(names) * size)
+        offset = next(off for name, off, *_ in node.layout.BUNDLE if name == 'strlen')
+        for i, name in enumerate(names):
+            data[i * size + offset] = symbols[name]
+        img = SimpleNamespace(symbols={**symbols, 'str_bundles': 0}, names={a: n for n, a in symbols.items()},
+                              object_sizes={'str_bundles': len(data)}, byte=data.__getitem__)
+        self.assertEqual(list(node.slot_implementations(img, 'strlen')), names)
+        data[4 * size + offset] = symbols[names[0]]
+        self.assertEqual(list(node.slot_implementations(img, 'strlen'))[4], names[0])
+        img.object_sizes['str_bundles'] -= size
+        with self.assertRaisesRegex(ValueError, 'str_bundle layout'):
+            list(node.slot_implementations(img, 'strlen'))
+
+    def test_bcmp_requires_memcmp_slot(self):
+        from proof import node
+
+        def jump(addr):
+            slot = 'memcmp' if addr == 16 else wrapper_slot
+            disp = 256 + node.table_slots().index(slot) * 8 - (addr + 6)
+            op = dict(kind='Memory', mem=dict(rip_rel=True, disp=disp, size=8))
+            return dict(mnemonic='jmp', offset=addr, len=6, ops=[op], flow='IndirectBranch')
+
+        img = SimpleNamespace(symbols={'str_bcmp': 0, 'str_memcmp': 16, 'str_table': 256},
+                              names={16: 'str_memcmp'}, decode=jump)
+        with patch.object(node, 'slot_implementations', return_value=['base.memcmp_sse2']):
+            wrapper_slot = 'memcmp'
+            self.assertEqual(list(node.derived_requirements(img, 'bcmp', 'str_bcmp')), [('base.memcmp_sse2', 'memcmp')])
+            wrapper_slot = 'memcpy'
+            with self.assertRaisesRegex(ValueError, 'expected the memcmp slot'):
+                list(node.derived_requirements(img, 'bcmp', 'str_bcmp'))
+
+    def test_span_call_must_match_the_entry_jump(self):
+        from proof import node, prove
+
+        def indirect(pc, mnemonic, slot):
+            disp = 256 + node.table_slots().index(slot) * 8 - (pc + 6)
+            op = dict(kind='Memory', mem=dict(rip_rel=True, disp=disp, size=8))
+            return dict(mnemonic=mnemonic, offset=pc, len=6, ops=[op])
+
+        code = {0: indirect(0, 'call', 'strcspn'), 16: indirect(16, 'jmp', 'strcspn')}
+        img = SimpleNamespace(symbols={'str_table': 256, 'str_strcspn': 16}, decode=code.__getitem__)
+        self.assertEqual(prove.span_call_entry(img, 0), 16)
+        for key, value in (('disp', 1), ('seg', 'fs'), ('size', 4), ('rip_rel', False)):
+            with patch.dict(code[0]['ops'][0]['mem'], {key: value}):
+                self.assertIsNone(prove.span_call_entry(img, 0))
+        for key in ('lock', 'notrack'):
+            for pc in (0, 16):
+                with patch.dict(code[pc], {key: True}):
+                    self.assertIsNone(prove.span_call_entry(img, 0))
+        code[16] = indirect(16, 'jmp', 'strspn')
+        self.assertIsNone(prove.span_call_entry(img, 0))
+        code[16] = indirect(16, 'call', 'strcspn')
+        self.assertIsNone(prove.span_call_entry(img, 0))
+
     def test_smoke_report_requires_both_alignments(self):
         from proof import report
 
@@ -263,6 +437,32 @@ class ProofTest(unittest.TestCase):
             self.assertEqual(accepted(0, end), (True, False))
         for end in (0, 15, 17, 48, 144):
             self.assertEqual(accepted(0, end), (False, False))
+
+    def test_source_aligned_copy_frontier(self):
+        from proof import prove
+
+        X, S = prove.X, prove.S
+        for cls, step in ((prove.CopyOf, 256), (prove.CopyOb, -256)):
+            spec = cls(0, True)
+            args, _ = spec.setup(0, 1)
+            start = X.fresh_state(0, args, spec.regions, spec.aliases)
+            offset = S.band(S.neg(spec.s), S.const(64, 63))
+            lo = S.add(spec.d, offset)
+            start.gpr['rax'] = lo
+            end = start.copy()
+            end.gpr['rax'] = S.add(lo, S.const(64, step))
+            end.stores = [(S.add(lo, S.const(64, i)), 64, 0, S.TRUE, []) for i in (192, 128, 64, 0)]
+            prover = prove.Prover(SimpleNamespace(verbose=False), None, spec, None, 0)
+            prover.stabilizing = True
+            with patch.object(prover, 'candidates', return_value=[]):
+                gen = prover.generalize(start, end).gen
+                self.assertIs(gen['a1'], lo)
+                self.assertEqual(gen['step'], 256)
+                self.assertEqual(gen['down'], step < 0)
+
+                end.stores[0] = (spec.s, 64, 0, S.TRUE, [])
+                with self.assertRaisesRegex(prove.Failure, 'no frontier'):
+                    prover.generalize(start, end)
 
     def test_loop_load_needs_a_bound_and_every_byte_of_the_block(self):
         from proof import prove
@@ -471,11 +671,17 @@ class LabTest(unittest.TestCase):
             self.assertEqual(trees['copy_ob'].predict(host, 9), 'copy_ob_loop_evex512')
             self.assertEqual(trees['copy_no'].predict(host, share), 'copy_of_loop_evex512')
             self.assertEqual(trees['copy_no'].predict(host, share + 1), 'copy_no_nt_evex')
+            fill = trees['fill']
+            for k, kernel in ((l2 - 7, 'fill_loop_evex512'), (l2 - 6, 'fill_rep'), (21, 'fill_rep'),
+                              (22, 'fill_loop_evex'), (share, 'fill_loop_evex'), (share + 1, 'fill_rep')):
+                self.assertEqual(fill.predict(host, k), kernel)
             for k, mode in ((l2 - 8, 'loop'), (l2 - 7, 'rep'), (share - 2, 'rep'),
                             (share - 1, 'loop'), (share + 1, 'loop'), (share + 2, 'rep')):
                 self.assertEqual(forward.predict(host, k), f'copy_of_{mode}_evex512')
+            self.assertNotEqual(fill.predict(dict(host, bits=zen4), 22), 'fill_loop_evex')
             host['l3_share_log2'] -= 1
             self.assertNotEqual(forward.predict(host, l2 - 7), 'copy_of_rep_evex512')
+            self.assertEqual(fill.predict(host, 22), 'fill_rep')
 
     def test_n150_copy_thresholds(self):
         trees = rules.fit_model(rules.Sources(DEV.parent), {}, {}, [])['class']

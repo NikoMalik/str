@@ -257,13 +257,13 @@ proof_oracle = command(
 
 PROOF_INPUTS = [
     "$(S)/dev/proof/prove.py", "$(S)/dev/proof/machine.py", "$(S)/dev/proof/smt.py",
-    "$(S)/dev/proof/targets.py", "$(S)/dev/x86.py", "$(S)/dev/elf.py", "$(S)/dev/layout.py",
+    "$(S)/dev/proof/targets.py", "$(S)/dev/proof/node.py", "$(S)/dev/x86.py", "$(S)/dev/elf.py", "$(S)/dev/layout.py",
 ]
 
 proof_check_targets = command(
     name="proof_check_targets",
     deps=[proof_elf],
-    inputs=["$(B)/proof/libstr.elf", "$(S)/dev/proof/check_targets.py", "$(S)/dev/proof/node.py", *PROOF_INPUTS],
+    inputs=["$(B)/proof/libstr.elf", "$(S)/dev/proof/check_targets.py", *PROOF_INPUTS],
     outputs=["$(B)/proof/targets.txt"],
     cmd=["sh", "-c", 'python3 "$0" "$1" > "$2"', "$(S)/dev/proof/check_targets.py", "$(B)/proof/libstr.elf", "$(B)/proof/targets.txt"],
     descr="CK",
@@ -283,6 +283,7 @@ replay_commands = []
 for replay_spec, bundles in (
     ("strlen", ("avx2", "evex512")),
     ("memset", ("evex512",)),
+    ("memcmp", ("evex512",)),
     ("memchr", ("avx2", "avx2_jcc", "evex512")),
     ("strnlen", ("evex512",)),
     ("strcat", ("avx2", "evex", "evex512")),
@@ -340,7 +341,7 @@ def proof_node(name, args, deps):
     return command(
         name="proof_" + name,
         deps=[proof_elf, proof_check_targets, *deps],
-        inputs=["$(B)/proof/libstr.elf", "$(S)/dev/proof/node.py", "$(S)/dev/proof/run.py",
+        inputs=["$(B)/proof/libstr.elf", "$(S)/dev/proof/run.py", "$(S)/dev/proof/worker.py",
                 *PROOF_INPUTS, *[d.outputs[0] for d in deps]],
         outputs=[out],
         cmd=["python3", "$(S)/dev/proof/node.py", "--elf", "$(B)/proof/libstr.elf", "--out", out, *args],

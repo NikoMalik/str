@@ -2,6 +2,26 @@
 .text
 .balign 4096
 
+/* All three EVEX bundles use the same entry and JCC-aligned code.
+   Keep the fallback before the 16-byte slot check. A match falls
+   through to the implementation. Other bundles, including the initial
+   SSE2 table, use the function selected in their slot. */
+.macro evex_entry name
+.set evex.\name\()_evex512, evex512.\name\()_evex512
+.set evex_jcc.\name\()_evex512_jcc, evex512.\name\()_evex512
+.L\name\()_dispatch:
+    jmp qword ptr [rip + .Lslot_\name]
+.balign 64, 0xcc
+.globl str_\name
+.type str_\name, @function
+str_\name:
+.Llocal_str_\name:
+    lea rax, [rip + evex512.\name\()_evex512]
+    cmp qword ptr [rip + .Lslot_\name], rax
+    jne .L\name\()_dispatch
+.size str_\name, . - str_\name
+.endm
+
 #include "asm/memcpy.S"
 #include "asm/memmove.S"
 #include "asm/memset.S"

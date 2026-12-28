@@ -164,16 +164,15 @@ str_dispatch:
     xgetbv
     mov dword ptr [rsp + 48], eax
 .Lstr_dispatch_2:
+    /* Keep the vendor result across the cache probes. */
+    xor r12d, r12d
     cmp dword ptr [rsp + 4], 0x68747541
-    jne .Lstr_dispatch_29
+    jne .Lstr_dispatch_31
     cmp dword ptr [rsp + 8], 0x69746e65
-    jne .Lstr_dispatch_30
-    xor esi, esi
+    jne .Lstr_dispatch_31
     cmp dword ptr [rsp + 12], 0x444d4163
-    sete sil
-.Lstr_dispatch_3:
-    test esi, esi
-    je .Lstr_dispatch_31
+    jne .Lstr_dispatch_31
+    mov r12d, OFFSET STR_AMD
     cmp r13d, 0x8000001d
     jb .Lstr_dispatch_31
     mov eax, 0x400000
@@ -213,18 +212,7 @@ str_dispatch:
     shl eax, 9
     mov dword ptr [rsp + 64], eax
 .Lstr_dispatch_8:
-    cmp dword ptr [rsp + 4], 0x68747541
-    jne .Lstr_dispatch_33
-    cmp dword ptr [rsp + 8], 0x69746e65
-    jne .Lstr_dispatch_34
-    xor r12d, r12d
-    cmp dword ptr [rsp + 12], 0x444d4163
-    sete r12b
-.Lstr_dispatch_9:
-    xor eax, eax
-    mov ecx, 32
-    test r12d, r12d
-    cmovne eax, ecx
+    mov eax, r12d
     cmp dword ptr [rsp], 7
     jae .Lstr_dispatch_35
 .Lstr_dispatch_10:
@@ -233,46 +221,29 @@ str_dispatch:
     cmp dword ptr [rsp + 52], 0
     cmovne eax, ecx
     mov dword ptr [rsp + 76], eax
+    /* Round KiB to the nearest cache class with floor(log2(KiB * 1536)). */
     mov ecx, dword ptr [rsp + 56]
     mov eax, 15
     test ecx, ecx
     je .Lstr_dispatch_11
-    shl rcx, 10
-    mov rax, rcx
-    shr rax, 1
-    lea rax, [rcx + rax]
-    bsr rcx, rax
-    xor ecx, 63
-    mov eax, 63
-    sub eax, ecx
+    imul rcx, rcx, 1536
+    bsr rax, rcx
 .Lstr_dispatch_11:
     mov dword ptr [rsp + 80], eax
     mov ecx, dword ptr [rsp + 60]
     mov eax, 18
     test ecx, ecx
     je .Lstr_dispatch_12
-    shl rcx, 10
-    mov rax, rcx
-    shr rax, 1
-    lea rax, [rcx + rax]
-    bsr rcx, rax
-    xor ecx, 63
-    mov eax, 63
-    sub eax, ecx
+    imul rcx, rcx, 1536
+    bsr rax, rcx
 .Lstr_dispatch_12:
     mov dword ptr [rsp + 84], eax
     mov ecx, dword ptr [rsp + 64]
     mov eax, 24
     test ecx, ecx
     je .Lstr_dispatch_13
-    shl rcx, 10
-    mov rax, rcx
-    shr rax, 1
-    lea rax, [rcx + rax]
-    bsr rcx, rax
-    xor ecx, 63
-    mov eax, 63
-    sub eax, ecx
+    imul rcx, rcx, 1536
+    bsr rax, rcx
 .Lstr_dispatch_13:
     mov dword ptr [rsp + 88], eax
     mov eax, dword ptr [rsp + 64]
@@ -291,14 +262,8 @@ str_dispatch:
     mov eax, 20
     test ecx, ecx
     je .Lstr_dispatch_15
-    shl rcx, 10
-    mov rax, rcx
-    shr rax, 1
-    lea rax, [rcx + rax]
-    bsr rcx, rax
-    xor ecx, 63
-    mov eax, 63
-    sub eax, ecx
+    imul rcx, rcx, 1536
+    bsr rax, rcx
 .Lstr_dispatch_15:
     mov dword ptr [rsp + 92], eax
 #ifdef STR_BENCH
@@ -315,219 +280,6 @@ str_dispatch:
     pop rbp
     pop rbx
     ret
-.type dispatch_facts, @function
-dispatch_facts:
-    push rbx
-    push rbp
-    push r12
-    push r13
-    sub rsp, 96
-    mov rax, qword ptr [rdi]
-    mov qword ptr [rsp + 76], rax
-    mov rax, qword ptr [rdi + 8]
-    mov qword ptr [rsp + 84], rax
-    mov eax, dword ptr [rdi + 16]
-    mov dword ptr [rsp + 92], eax
-    mov ecx, dword ptr [rsp + 76]
-    test ecx, 4
-    je .Lstr_dispatch_39
-    mov eax, 6
-    test ecx, 8
-    je .Lstr_dispatch_40
-.Lstr_dispatch_16:
-    imul r10, rax, 200
-    lea r11, [rip + .Lmempcpy_entries]
-    mov r11, qword ptr [r11 + rax*8]
-    mov qword ptr [rip + .Lslot_mempcpy], r11
-    lea r11, [rip + .Lmemmem_entries]
-    mov r11, qword ptr [r11 + rax*8]
-    mov qword ptr [rip + .Lslot_memmem], r11
-    lea r11, [rip + .Lstrstr_entries]
-    mov r11, qword ptr [r11 + rax*8]
-    mov qword ptr [rip + .Lslot_strstr], r11
-    lea rax, [rip + str_bundles]
-    mov rax, qword ptr [r10 + rax]
-    mov qword ptr [rip + chosen_cfg], rax
-    lea rax, [rip + str_bundles]
-    mov eax, dword ptr [r10 + rax + 8]
-    mov dword ptr [rip + chosen_cfg + 8], eax
-    lea rax, [rip + chosen_cfg]
-    lea r9, [rax + 16]
-    lea rax, [rip + str_bundles]
-    mov rax, qword ptr [r10 + rax + 16]
-    mov qword ptr [r9], rax
-    lea rax, [rip + str_bundles]
-    mov rax, qword ptr [r10 + rax + 24]
-    mov qword ptr [rip + chosen_cfg + 24], rax
-    lea rax, [rip + str_bundles]
-    mov rax, qword ptr [r10 + rax + 32]
-    mov qword ptr [rip + chosen_cfg + 32], rax
-    lea rax, [rip + str_bundles]
-    mov rax, qword ptr [r10 + rax + 40]
-    mov qword ptr [rip + chosen_cfg + 40], rax
-    lea rax, [rip + str_bundles]
-    mov rax, qword ptr [r10 + rax + 48]
-    mov qword ptr [rip + chosen_cfg + 48], rax
-    lea rax, [rip + str_bundles]
-    mov rax, qword ptr [r10 + rax + 56]
-    mov qword ptr [rip + chosen_cfg + 56], rax
-    lea rax, [rip + str_bundles]
-    mov rax, qword ptr [r10 + rax + 64]
-    mov qword ptr [rip + chosen_cfg + 64], rax
-    lea rax, [rip + str_bundles]
-    mov rax, qword ptr [r10 + rax + 72]
-    mov qword ptr [rip + chosen_cfg + 72], rax
-    lea rax, [rip + str_bundles]
-    mov rax, qword ptr [r10 + rax + 80]
-    mov qword ptr [rip + chosen_cfg + 80], rax
-    lea rax, [rip + str_bundles]
-    mov rax, qword ptr [r10 + rax + 88]
-    mov qword ptr [rip + chosen_cfg + 88], rax
-    lea rax, [rip + str_bundles]
-    mov rax, qword ptr [r10 + rax + 96]
-    mov qword ptr [rip + chosen_cfg + 96], rax
-    lea rax, [rip + str_bundles]
-    mov rax, qword ptr [r10 + rax + 104]
-    mov qword ptr [rip + chosen_cfg + 104], rax
-    lea rax, [rip + str_bundles]
-    mov rax, qword ptr [r10 + rax + 112]
-    mov qword ptr [rip + chosen_cfg + 112], rax
-    lea rax, [rip + str_bundles]
-    mov rax, qword ptr [r10 + rax + 120]
-    mov qword ptr [rip + chosen_cfg + 120], rax
-    lea rax, [rip + str_bundles]
-    mov rax, qword ptr [r10 + rax + 128]
-    mov qword ptr [rip + chosen_cfg + 128], rax
-    lea rax, [rip + str_bundles]
-    mov rax, qword ptr [r10 + rax + 136]
-    mov qword ptr [rip + chosen_cfg + 136], rax
-    lea rax, [rip + str_bundles]
-    mov rax, qword ptr [r10 + rax + 144]
-    mov qword ptr [rip + chosen_cfg + 144], rax
-    lea rax, [rip + str_bundles]
-    mov rax, qword ptr [r10 + rax + 152]
-    mov qword ptr [rip + chosen_cfg + 152], rax
-    lea rax, [rip + str_bundles]
-    mov rax, qword ptr [r10 + rax + 160]
-    mov qword ptr [rip + chosen_cfg + 160], rax
-    lea rax, [rip + str_bundles]
-    mov rax, qword ptr [r10 + rax + 168]
-    mov qword ptr [rip + chosen_cfg + 168], rax
-    lea rax, [rip + str_bundles]
-    mov rax, qword ptr [r10 + rax + 176]
-    mov qword ptr [rip + chosen_cfg + 416], rax
-    lea rdi, [rsp + 76]
-    call init_copy_no
-    call init_copy_of
-    call init_copy_ob
-    mov esi, 9
-    call pick_fill
-    mov r8, rax
-    mov qword ptr [rip + chosen_cfg + 248], r8
-    mov qword ptr [rip + chosen_cfg + 256], r8
-    mov qword ptr [rip + chosen_cfg + 264], r8
-    mov qword ptr [rip + chosen_cfg + 368], -1
-    mov qword ptr [rip + chosen_cfg + 376], -1
-    xor edx, edx
-    mov esi, 10
-.Lstr_dispatch_23:
-    lea rdi, [rsp + 76]
-    call pick_fill
-    cmp rax, r8
-    je .Lstr_dispatch_25
-    cmp edx, 2
-    jae .Lstr_dispatch_25
-    mov ecx, esi
-    mov edi, 1
-    shl rdi, cl
-    lea rcx, [rip + chosen_cfg]
-    mov qword ptr [rcx + rdx*8 + 368], rdi
-    inc edx
-    mov ecx, edx
-    cmp edx, 3
-    jae .Lstr_dispatch_43
-    .balign 32
-.Lstr_dispatch_24:
-    lea rdi, [rip + chosen_cfg]
-    mov qword ptr [rdi + rcx*8 + 248], rax
-    inc ecx
-    mov r8, rax
-    cmp ecx, 3
-    jb .Lstr_dispatch_24
-    .balign 32
-.Lstr_dispatch_25:
-    inc esi
-    cmp esi, 64
-    jb .Lstr_dispatch_23
-    lea rax, [rip + str_bundles]
-    mov rax, qword ptr [r10 + rax + 184]
-    mov qword ptr [rip + chosen_cfg + 272], rax
-    lea rax, [rip + str_bundles]
-    mov rax, qword ptr [r10 + rax + 184]
-    mov qword ptr [rip + chosen_cfg + 280], rax
-    lea rax, [rip + str_bundles]
-    mov rax, qword ptr [r10 + rax + 184]
-    mov qword ptr [rip + chosen_cfg + 288], rax
-    mov qword ptr [rip + chosen_cfg + 384], -1
-    mov qword ptr [rip + chosen_cfg + 392], -1
-    lea rdi, [rsp + 76]
-    mov esi, 4
-    call pick_chr
-    mov r8, rax
-    mov qword ptr [rip + chosen_cfg + 296], r8
-    mov qword ptr [rip + chosen_cfg + 304], r8
-    mov qword ptr [rip + chosen_cfg + 312], r8
-    mov qword ptr [rip + chosen_cfg + 400], -1
-    mov qword ptr [rip + chosen_cfg + 408], -1
-    xor edx, edx
-    mov esi, 5
-    .balign 16
-.Lstr_dispatch_26:
-    lea rdi, [rsp + 76]
-    call pick_chr
-    cmp rax, r8
-    je .Lstr_dispatch_28
-    cmp edx, 2
-    jae .Lstr_dispatch_28
-    mov ecx, esi
-    mov edi, 1
-    shl rdi, cl
-    lea rcx, [rip + chosen_cfg]
-    mov qword ptr [rcx + rdx*8 + 400], rdi
-    inc edx
-    mov ecx, edx
-    cmp edx, 3
-    jae .Lstr_dispatch_44
-    .balign 16
-.Lstr_dispatch_27:
-    lea rdi, [rip + chosen_cfg]
-    mov qword ptr [rdi + rcx*8 + 296], rax
-    inc ecx
-    mov r8, rax
-    cmp ecx, 3
-    jb .Lstr_dispatch_27
-    .balign 16
-.Lstr_dispatch_28:
-    inc esi
-    cmp esi, 64
-    jb .Lstr_dispatch_26
-    lea rdi, [rip + .Lslot_memcpy]
-    mov rsi, r9
-    mov ecx, 51
-    rep movsq
-    mov dword ptr [rip + chosen_ready], 1
-    add rsp, 96
-    pop r13
-    pop r12
-    pop rbp
-    pop rbx
-    ret
-.Lstr_dispatch_29:
-    xor esi, esi
-    jmp .Lstr_dispatch_3
-.Lstr_dispatch_30:
-    xor esi, esi
-    jmp .Lstr_dispatch_3
 .Lstr_dispatch_31:
     cmp dword ptr [rsp], 4
     jb .Lstr_dispatch_4
@@ -539,17 +291,11 @@ dispatch_facts:
     cmp dword ptr [rsp + 64], 0
     je .Lstr_dispatch_6
     jmp .Lstr_dispatch_8
-.Lstr_dispatch_33:
-    xor r12d, r12d
-    jmp .Lstr_dispatch_9
-.Lstr_dispatch_34:
-    xor r12d, r12d
-    jmp .Lstr_dispatch_9
 .Lstr_dispatch_35:
     cmp dword ptr [rsp + 4], 0x756e6547
     jne .Lstr_dispatch_45
     cmp dword ptr [rsp + 8], 0x49656e69
-    jne .Lstr_dispatch_46
+    jne .Lstr_dispatch_45
     xor ebp, ebp
     cmp dword ptr [rsp + 12], 0x6c65746e
     sete bpl
@@ -610,69 +356,11 @@ dispatch_facts:
     mov r11d, 0xfff0fff
     and r11d, dword ptr [rsp + 16]
     mov r10d, eax
-    or r10d, 64
-    cmp r11d, dword ptr [rip + jcc_erratum]
-    cmove eax, r10d
-    mov r10d, eax
-    or r10d, 64
-    cmp r11d, dword ptr [rip + jcc_erratum + 4]
-    cmove eax, r10d
-    mov r10d, eax
-    or r10d, 64
-    cmp r11d, dword ptr [rip + jcc_erratum + 8]
-    cmove eax, r10d
-    mov r10d, eax
-    or r10d, 64
-    cmp r11d, dword ptr [rip + jcc_erratum + 12]
-    cmove eax, r10d
-    mov r10d, eax
-    or r10d, 64
-    cmp r11d, dword ptr [rip + jcc_erratum + 16]
-    cmove eax, r10d
-    mov r10d, eax
-    or r10d, 64
-    cmp r11d, dword ptr [rip + jcc_erratum + 20]
-    cmove eax, r10d
-    mov r10d, eax
-    or r10d, 64
-    cmp r11d, dword ptr [rip + jcc_erratum + 24]
-    cmove eax, r10d
-    mov r10d, eax
-    or r10d, 64
-    cmp r11d, dword ptr [rip + jcc_erratum + 28]
-    cmove eax, r10d
-    mov r10d, eax
-    or r10d, 64
-    cmp r11d, dword ptr [rip + jcc_erratum + 32]
-    cmove eax, r10d
-    mov r10d, eax
-    or r10d, 64
-    cmp r11d, dword ptr [rip + jcc_erratum + 36]
-    cmove eax, r10d
-    mov r10d, eax
-    or r10d, 64
-    cmp r11d, dword ptr [rip + jcc_erratum + 40]
-    cmove eax, r10d
-    mov r10d, eax
-    or r10d, 64
-    cmp r11d, dword ptr [rip + jcc_erratum + 44]
-    cmove eax, r10d
-    mov r10d, eax
-    or r10d, 64
-    cmp r11d, dword ptr [rip + jcc_erratum + 48]
-    cmove eax, r10d
-    mov r10d, eax
-    or r10d, 64
-    cmp r11d, dword ptr [rip + jcc_erratum + 52]
-    cmove eax, r10d
-    mov r10d, eax
-    or r10d, 64
-    cmp r11d, dword ptr [rip + jcc_erratum + 56]
-    cmove eax, r10d
-    mov r10d, eax
-    or r10d, 64
-    cmp r11d, dword ptr [rip + jcc_erratum + 60]
-    cmove eax, r10d
+    or r10d, OFFSET STR_JCC
+    .irp offset, 0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60
+        cmp r11d, dword ptr [rip + jcc_erratum + \offset]
+        cmove eax, r10d
+    .endr
 .Lstr_dispatch_37:
     mov r10d, edi
     not r10d
@@ -692,9 +380,9 @@ dispatch_facts:
     test edi, 40
     jne .Lstr_dispatch_47
     test esi, 256
-    je .Lstr_dispatch_48
+    je .Lstr_dispatch_47
     test ecx, 32
-    je .Lstr_dispatch_48
+    je .Lstr_dispatch_47
     mov ecx, 6
     and ecx, dword ptr [rsp + 48]
     cmp ecx, 6
@@ -708,39 +396,10 @@ dispatch_facts:
     xor edx, edx
     div ecx
     jmp .Lstr_dispatch_14
-.Lstr_dispatch_39:
-    mov eax, dword ptr [rsp + 76]
-    test ecx, 2
-    je .Lstr_dispatch_50
-    mov edx, 2
-    mov ecx, 3
-    test eax, 64
-    cmovne edx, ecx
-    mov eax, edx
-    jmp .Lstr_dispatch_16
-.Lstr_dispatch_40:
-    mov eax, 64
-    and eax, dword ptr [rsp + 76]
-    mov eax, 4
-    mov ecx, 5
-    cmovne eax, ecx
-    jmp .Lstr_dispatch_16
-.Lstr_dispatch_43:
-    mov r8, rax
-    jmp .Lstr_dispatch_25
-.Lstr_dispatch_44:
-    mov r8, rax
-    jmp .Lstr_dispatch_28
 .Lstr_dispatch_45:
     xor ebp, ebp
     jmp .Lstr_dispatch_36
-.Lstr_dispatch_46:
-    xor ebp, ebp
-    jmp .Lstr_dispatch_36
 .Lstr_dispatch_47:
-    mov eax, r10d
-    jmp .Lstr_dispatch_10
-.Lstr_dispatch_48:
     mov eax, r10d
     jmp .Lstr_dispatch_10
 .Lstr_dispatch_49:
@@ -751,13 +410,13 @@ dispatch_facts:
     test ecx, 0x50010000
     jne .Lstr_dispatch_51
     test esi, 0x20000
-    je .Lstr_dispatch_52
+    je .Lstr_dispatch_51
     cmp esi, 0x80000000
-    jb .Lstr_dispatch_52
+    jb .Lstr_dispatch_51
     mov ecx, 224
     and ecx, dword ptr [rsp + 48]
     cmp ecx, 224
-    jne .Lstr_dispatch_53
+    jne .Lstr_dispatch_51
     cmp r9d, 6
     sete cl
     and cl, bl
@@ -770,83 +429,156 @@ dispatch_facts:
     test cl, cl
     cmovne eax, esi
     jmp .Lstr_dispatch_10
-.Lstr_dispatch_50:
-    and eax, 1
-    jmp .Lstr_dispatch_16
 .Lstr_dispatch_51:
-    mov eax, edi
-    jmp .Lstr_dispatch_10
-.Lstr_dispatch_52:
-    mov eax, edi
-    jmp .Lstr_dispatch_10
-.Lstr_dispatch_53:
     mov eax, edi
     jmp .Lstr_dispatch_10
 .size str_dispatch, . - str_dispatch
 
-.macro init_copy family, slots, cuts
+/* Only AVX2 and narrow EVEX have a separate JCC bundle. */
+.balign 16
+.type dispatch_facts, @function
+dispatch_facts:
+    mov ecx, dword ptr [rdi]
+    mov eax, 6
+    test ecx, OFFSET STR_AVX512
+    jz .Ldispatch_legacy
+    test ecx, OFFSET STR_ZMM
+    jnz .Ldispatch_bundle
+    mov eax, 4
+    jmp .Ldispatch_jcc
+.Ldispatch_legacy:
+    mov eax, ecx
+    and eax, OFFSET STR_SSE42
+    test ecx, OFFSET STR_AVX2
+    jz .Ldispatch_bundle
+    mov eax, 2
+.Ldispatch_jcc:
+    bt ecx, 6
+    adc eax, 0
+.Ldispatch_bundle:
+    .irp name, mempcpy, memmem, strstr
+        lea r11, [rip + .L\name\()_entries]
+        mov r11, qword ptr [r11 + rax*8]
+        mov qword ptr [rip + .Lslot_\name], r11
+    .endr
+
+    /* The bundle and config share the name, needs, masked copy width
+       and 20 entry pointers.
+       needs holds the minimum ISA requirements. All three EVEX bundles
+       require STR_AVX512, even when the CPU also supports STR_ZMM. */
+    mov r8, rdi
+    imul rax, rax, 200
+    lea rsi, [rip + str_bundles]
+    add rsi, rax
+    lea rdi, [rip + chosen_cfg]
+    mov ecx, 22
+    rep movsq
+    mov rax, qword ptr [rsi]
+    mov qword ptr [rip + chosen_cfg + 416], rax
+    mov rax, qword ptr [rsi + 8]
+    mov qword ptr [rip + chosen_cfg + 272], rax
+    mov qword ptr [rip + chosen_cfg + 280], rax
+    mov qword ptr [rip + chosen_cfg + 288], rax
+    mov qword ptr [rip + chosen_cfg + 384], -1
+    mov qword ptr [rip + chosen_cfg + 392], -1
+
+    mov rdi, r8
+    call pick_prepare
+    call .Linit_copy_no
+    call .Linit_copy_of
+    call .Linit_copy_ob
+    call .Linit_fill
+    call .Linit_chr
+    lea rdi, [rip + .Lslot_memcpy]
+    lea rsi, [rip + chosen_cfg + 16]
+    mov ecx, 51
+    rep movsq
+    mov dword ptr [rip + chosen_ready], 1
+    ret
+.size dispatch_facts, . - dispatch_facts
+
+.macro init_ranges family, slots, cuts, ranges, first=9
 .balign 16
 .type init_\family, @function
 init_\family:
-    mov esi, 9
-    call pick_\family
-    lea r11, [rip + chosen_cfg]
-    mov qword ptr [r11 + \slots], rax
-    mov qword ptr [r11 + \slots + 8], rax
-    mov qword ptr [r11 + \slots + 16], rax
-    mov qword ptr [r11 + \cuts], -1
-    mov qword ptr [r11 + \cuts + 8], -1
-    .ifnc \family,copy_ob
+    call pick_prepare
+.Linit_\family:
+    push rbx
+    mov esi, \first
+    lea r11, [rip + pick_rules_\family]
+    call pick_walk
+    lea rcx, [rip + chosen_cfg]
+    mov qword ptr [rcx + \slots], rax
+    mov qword ptr [rcx + \slots + 8], rax
+    mov qword ptr [rcx + \slots + 16], rax
+    mov qword ptr [rcx + \cuts], -1
+    mov qword ptr [rcx + \cuts + 8], -1
+    .if \ranges > 3
         mov qword ptr [rip + .Lslot_\family\()_cut_2], -1
     .endif
-    .ifc \family,copy_of
+    .if \ranges > 4
         mov qword ptr [rip + copy_of_cut_3], -1
     .endif
     mov r8, rax
-    xor edx, edx
-.Lcopy_next_\@:
-    inc esi
+    xor ebx, ebx
+.Lrange_next_\@:
+    mov esi, edx
     cmp esi, 64
-    je .Lcopy_done_\@
-    call pick_\family
+    je .Lrange_done_\@
+    lea r11, [rip + pick_rules_\family]
+    call pick_walk
     cmp rax, r8
-    je .Lcopy_next_\@
+    je .Lrange_next_\@
     mov ecx, esi
     mov r8d, 1
     shl r8, cl
-    .ifc \family,copy_of
-        cmp edx, 3
-        je .Lcopy_fifth_\@
+    .if \ranges > 4
+        cmp ebx, 3
+        je .Lrange_fifth_\@
     .endif
-    cmp edx, 2
-    je .Lcopy_fourth_\@
-    mov qword ptr [r11 + rdx*8 + \cuts], r8
-    mov qword ptr [r11 + rdx*8 + \slots + 8], rax
-    mov qword ptr [r11 + \slots + 16], rax
+    .if \ranges > 3
+        cmp ebx, 2
+        je .Lrange_fourth_\@
+    .endif
+    lea rcx, [rip + chosen_cfg]
+    mov qword ptr [rcx + rbx*8 + \cuts], r8
+    mov qword ptr [rcx + rbx*8 + \slots + 8], rax
+    mov qword ptr [rcx + \slots + 16], rax
     mov r8, rax
-    inc edx
-    jmp .Lcopy_next_\@
-.Lcopy_fourth_\@:
-.ifnc \family,copy_ob
-    mov qword ptr [rip + .Lslot_\family\()_3], rax
-    mov qword ptr [rip + .Lslot_\family\()_cut_2], r8
-.endif
-.ifc \family,copy_of
-    mov r8, rax
-    inc edx
-    jmp .Lcopy_next_\@
-.Lcopy_fifth_\@:
-    mov qword ptr [rip + copy_of_slot_4], rax
-    mov qword ptr [rip + copy_of_cut_3], r8
-.endif
-.Lcopy_done_\@:
+    inc ebx
+    .if \ranges == 3
+        cmp ebx, 2
+        jb .Lrange_next_\@
+    .else
+        jmp .Lrange_next_\@
+.Lrange_fourth_\@:
+        .ifc \family,fill
+            /* Keep three slots on FZRM CPUs without FSRM. */
+            test byte ptr [rdi], OFFSET STR_FSRM
+            jz .Lrange_done_\@
+        .endif
+        mov qword ptr [rip + .Lslot_\family\()_3], rax
+        mov qword ptr [rip + .Lslot_\family\()_cut_2], r8
+    .endif
+    .if \ranges > 4
+        mov r8, rax
+        inc ebx
+        jmp .Lrange_next_\@
+.Lrange_fifth_\@:
+        mov qword ptr [rip + copy_of_slot_4], rax
+        mov qword ptr [rip + copy_of_cut_3], r8
+    .endif
+.Lrange_done_\@:
+    pop rbx
     ret
 .size init_\family, . - init_\family
 .endm
 
-init_copy copy_no, 176, 320
-init_copy copy_of, 200, 336
-init_copy copy_ob, 224, 352
+init_ranges copy_no, 176, 320, 4
+init_ranges copy_of, 200, 336, 5
+init_ranges copy_ob, 224, 352, 3
+init_ranges fill, 248, 368, 4
+init_ranges chr, 296, 400, 3, 4
 
 .subsection 209
 .balign 64, 0xcc
@@ -856,16 +588,7 @@ str_choose:
     cmp dword ptr [rip + chosen_ready], 0
     jne .Lstr_choose_0
     call .Llocal_str_dispatch
-    lea rax, [rip + chosen_cfg]
-    ret
 .Lstr_choose_0:
     lea rax, [rip + chosen_cfg]
     ret
 .size str_choose, . - str_choose
-
-.subsection 210
-.balign 64, 0xcc
-.type select_table, @function
-select_table:
-    jmp .Llocal_str_dispatch
-.size select_table, . - select_table

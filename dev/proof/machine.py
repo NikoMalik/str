@@ -367,9 +367,10 @@ def load(m, st, addr, n, rip, conds=None):
         return [const(8, m.image.byte(addr.val + i)) for i in range(n)]
     if sec is not None:
         cfg = getattr(m.image, 'symbols', {}).get('chosen_cfg')
-        if cfg is not None and addr.val == cfg + 8 and n == 1:
-            return [var('chosen_needs', 8) if st.cmem is None else const(8, m.image.byte(addr.val))]
-        for name in ('copy_no_cut_2', 'copy_of_cut_2', 'copy_of_cut_3'):
+        if cfg is not None and n == 1 and addr.val in (cfg + 8, cfg + 12):
+            field = 'chosen_needs' if addr.val == cfg + 8 else 'masked_copy_width'
+            return [var(field, 8) if st.cmem is None else const(8, m.image.byte(addr.val))]
+        for name in ('copy_no_cut_2', 'copy_of_cut_2', 'copy_of_cut_3', 'fill_cut_2'):
             cut = getattr(m.image, 'symbols', {}).get(name)
             if cut is not None and cut <= addr.val and addr.val + n <= cut + 8:
                 if st.cmem is None:
@@ -757,6 +758,7 @@ class Machine:
     def __init__(self, image, bmi=True):
         self.image = image
         self.bindings = {}
+        self.slot_calls = {}
         self.bmi = bmi
         self.fresh_n = 0
         self.decide = None
@@ -800,7 +802,7 @@ class Machine:
             return [(st, S.TRUE)]
         if mn == 'call':
             o = ops[0]
-            target = j['branch_target'] if o['kind'] == 'NearBranch' else None
+            target = j['branch_target'] if o['kind'] == 'NearBranch' else self.slot_calls.get(st.rip)
             if target is None:
                 t = op_value(self, st, j, o, 64)
                 if not S.is_const(t):
@@ -1098,6 +1100,18 @@ class Machine:
     def i_kmovb(self, st, j, ops):
         self._kmov(st, j, ops, 8)
 
+    def i_kshiftrq(self, st, j, ops):
+        dst, src, count = ops
+        # A count of 64 or more clears the mask.
+        value = S.lshr(read_reg(st, src['reg']), const(64, count['imm'] & 255))
+        write_k(st, dst['reg'], value, 64)
+
+    def i_kunpckdq(self, st, j, ops):
+        dst, hi, lo = ops
+        top = S.extract(read_reg(st, hi['reg']), 31, 0)
+        bottom = S.extract(read_reg(st, lo['reg']), 31, 0)
+        write_k(st, dst['reg'], S.concat(top, bottom), 64)
+
     def _kortest(self, st, j, ops, width):
         r = S.extract(S.bor(read_reg(st, ops[0]['reg']), read_reg(st, ops[1]['reg'])), width - 1, 0)
         st.flags = {'ZF': S.is_zero(r), 'CF': S.eq(r, const(width, -1)), 'SF': S.FALSE, 'OF': S.FALSE, 'PF': S.FALSE}
@@ -1114,7 +1128,7 @@ class Machine:
     def _kbin(self, st, ops, fn, width):
         d, a, b = ops
         v = fn(S.extract(read_reg(st, a['reg']), width - 1, 0), S.extract(read_reg(st, b['reg']), width - 1, 0))
-        write_reg(st, d['reg'], S.zext(v, 64))
+        write_k(st, d['reg'], v, width)
 
     def i_korq(self, st, j, ops):
         self._kbin(st, ops, S.bor, 64)
@@ -1146,7 +1160,7 @@ class Machine:
     def _knot(self, st, ops, width):
         d, s = ops
         v = S.bnot(S.extract(read_reg(st, s['reg']), width - 1, 0))
-        write_reg(st, d['reg'], S.zext(v, 64))
+        write_k(st, d['reg'], v, width)
 
     def i_knotq(self, st, j, ops):
         self._knot(st, ops, 64)

@@ -1,15 +1,3 @@
-.subsection 10
-.balign 64, 0xcc
-.globl str_memchr
-.type str_memchr, @function
-str_memchr:
-    mov rax, qword ptr [rip + .Lslot_memchr]
-    lea rcx, [rip + evex512.memchr_evex512]
-    cmp rcx, rax
-    je evex512.memchr_evex512
-    jmp rax
-.size str_memchr, . - str_memchr
-
 .subsection 20
 .balign 64, 0xcc
 .space 32, 0xcc
@@ -164,507 +152,119 @@ sse42.memchr_sse42:
 .space 32, 0xcc
 .type avx2.memchr_avx2, @function
 avx2.memchr_avx2:
+    /* Only the last cache line on the page needs an aligned probe.
+       Keep the zero-length return before any vector use or load. */
+    mov r8, rdi
+    and r8, -64
+    lea eax, [rdi + 64]
+    test eax, 4032
+    cmovnz r8, rdi
     test rdx, rdx
-    je .Lavx2.memchr_avx2_0
+    je .Lchr_avx2_empty
     vmovd xmm1, esi
     vpbroadcastb ymm1, xmm1
-    mov eax, edi
-    and eax, 4095
-    cmp eax, 4064
-    ja .Lavx2.memchr_avx2_1
-    vpcmpeqb ymm0, ymm1, ymmword ptr [rdi]
+    vpcmpeqb ymm0, ymm1, ymmword ptr [r8]
+    vpcmpeqb ymm2, ymm1, ymmword ptr [r8 + 32]
+    /* R8 and RDI differ only in bits 0..5. Shift off the prefix
+       and subtract it from 64, so even SIZE_MAX needs no n + skip. */
+    xor r8d, edi
     vpmovmskb eax, ymm0
-    cmp rdx, 32
-    ja .Lavx2.memchr_avx2_4
-    bzhi ecx, eax, edx
-    tzcnt eax, ecx
-    lea rdx, [rdi + rax]
-    xor eax, eax
-    test ecx, ecx
-    cmovne rax, rdx
+    vpmovmskb ecx, ymm2
+    shl rcx, 32
+    or rax, rcx
+    shrx rax, rax, r8
+    mov ecx, 64
+    sub ecx, r8d
+    cmp rdx, rcx
+    ja .Lchr_avx2_long
+    /* n fits in the probe. If the masked result is zero, TZCNT
+       sets CF and RCX already contains the null pointer. */
+    bzhi rcx, rax, rdx
+    tzcnt rax, rcx
+    lea rax, [rdi + rax]
+    cmovc rax, rcx
     vzeroupper
     ret
-.Lavx2.memchr_avx2_0:
-    xor eax, eax
-    ret
-.Lavx2.memchr_avx2_1:
-    mov rcx, rdi
-    and rcx, -32
-    vpcmpeqb ymm0, ymm1, ymmword ptr [rcx]
-    vpmovmskb ecx, ymm0
-    shrx ecx, ecx, edi
-    test ecx, ecx
-    je .Lavx2.memchr_avx2_5
-.Lavx2.memchr_avx2_2:
-    tzcnt ecx, ecx
-.Lavx2.memchr_avx2_3:
-    lea rsi, [rdi + rcx]
-    xor eax, eax
-    cmp rcx, rdx
-    cmovb rax, rsi
-    vzeroupper
-    ret
-.Lavx2.memchr_avx2_4:
-    test eax, eax
-    je .Lavx2.memchr_avx2_7
-    tzcnt eax, eax
+.Lchr_avx2_long:
+    tzcnt rax, rax
+    jc .Lchr_avx2_next
     lea rax, [rdi + rax]
     vzeroupper
     ret
-.Lavx2.memchr_avx2_5:
-    mov r8d, 4096
-    sub r8, rax
-    cmp rdx, r8
-    {disp32} ja .Lavx2.memchr_avx2_9
-.Lavx2.memchr_avx2_6:
+.Lchr_avx2_empty:
+    xor eax, eax
+    ret
+.Lchr_avx2_hit:
+    tzcnt ecx, ecx
+    lea r8, [rdi + rcx]
+    xor eax, eax
+    cmp rcx, rdx
+    cmovb rax, r8
+    vzeroupper
+    ret
+.Lchr_avx2_miss:
     xor eax, eax
     vzeroupper
     ret
-.Lavx2.memchr_avx2_7:
-    mov rax, rdi
-    and rax, -32
-    lea r8, [rax + 32]
-.Lavx2.memchr_avx2_8:
-    mov rax, r8
-    sub rax, rdi
-    sub rdx, rax
+.Lchr_avx2_next:
+    lea r8, [rdi + 64]
+    and r8, -64
+    /* Continue at the next cache line. The first probe reached
+       at least this far, including when aligned down at page end. */
+    sub rdi, r8
+    add rdx, rdi
     vpcmpeqb ymm0, ymm1, ymmword ptr [r8]
     vpmovmskb ecx, ymm0
     mov rdi, r8
     test ecx, ecx
-    jne .Lavx2.memchr_avx2_2
+    jne .Lchr_avx2_hit
     cmp rdx, 32
-    jbe .Lavx2.memchr_avx2_6
-    lea rax, [rdx - 32]
+    jbe .Lchr_avx2_miss
     vpcmpeqb ymm0, ymm1, ymmword ptr [r8 + 32]
     vpmovmskb ecx, ymm0
     test ecx, ecx
-    jne .Lavx2.memchr_avx2_10
-    cmp rax, 32
-    jbe .Lavx2.memchr_avx2_6
-    lea rax, [rdx - 64]
+    jne .Lchr_avx2_hit32
+    cmp rdx, 64
+    jbe .Lchr_avx2_miss
     vpcmpeqb ymm0, ymm1, ymmword ptr [r8 + 64]
     vpmovmskb ecx, ymm0
     test ecx, ecx
-    jne .Lavx2.memchr_avx2_11
-    cmp rax, 32
-    jbe .Lavx2.memchr_avx2_6
+    jne .Lchr_avx2_hit64
+    cmp rdx, 96
+    jbe .Lchr_avx2_miss
     lea rdi, [r8 + 96]
     add rdx, -96
     vpcmpeqb ymm0, ymm1, ymmword ptr [rdi]
     vpmovmskb ecx, ymm0
     test ecx, ecx
-    jne .Lavx2.memchr_avx2_2
+    jne .Lchr_avx2_hit
     cmp rdx, 32
-    jbe .Lavx2.memchr_avx2_6
+    jbe .Lchr_avx2_miss
+    /* chr_loop_avx2 starts at the next 32-byte block. Round that
+       address down to 128 and add the covered bytes back to n. */
     lea ecx, [rdi + 32]
-    and ecx, 127
+    and rcx, 127
     sub rdi, rcx
     add rdx, rcx
     jmp chr_loop_avx2
-.Lavx2.memchr_avx2_9:
-    vpcmpeqb ymm0, ymm1, ymmword ptr [rdi + r8]
-    vpmovmskb ecx, ymm0
-    test ecx, ecx
-    je .Lavx2.memchr_avx2_12
-    tzcnt eax, ecx
-    lea rcx, [r8 + rax]
-    jmp .Lavx2.memchr_avx2_3
-.Lavx2.memchr_avx2_10:
+.Lchr_avx2_hit32:
     lea rdi, [r8 + 32]
-    mov rdx, rax
-    jmp .Lavx2.memchr_avx2_2
-.Lavx2.memchr_avx2_11:
+    sub rdx, 32
+    jmp .Lchr_avx2_hit
+.Lchr_avx2_hit64:
     lea rdi, [r8 + 64]
-    mov rdx, rax
-    jmp .Lavx2.memchr_avx2_2
-.Lavx2.memchr_avx2_12:
-    mov ecx, 0x1020
-    sub rcx, rax
-    lea r8, [rdi + r8 + 32]
-    cmp rdx, rcx
-    jbe .Lavx2.memchr_avx2_6
-    jmp .Lavx2.memchr_avx2_8
+    sub rdx, 64
+    jmp .Lchr_avx2_hit
 .size avx2.memchr_avx2, . - avx2.memchr_avx2
 
-.subsection 56
-.balign 64, 0xcc
-.space 32, 0xcc
-.type avx2_jcc.memchr_avx2_jcc, @function
-avx2_jcc.memchr_avx2_jcc:
-    test rdx, rdx
-    je .Lavx2_jcc.memchr_avx2_jcc_0
-    vmovd xmm1, esi
-    vpbroadcastb ymm1, xmm1
-    mov eax, edi
-    and eax, 4095
-    cmp eax, 4064
-    ja .Lavx2_jcc.memchr_avx2_jcc_1
-    vpcmpeqb ymm0, ymm1, ymmword ptr [rdi]
-    vpmovmskb eax, ymm0
-    cmp rdx, 32
-    ja .Lavx2_jcc.memchr_avx2_jcc_4
-    bzhi ecx, eax, edx
-    tzcnt eax, ecx
-    lea rdx, [rdi + rax]
-    xor eax, eax
-    test ecx, ecx
-    cmovne rax, rdx
-    vzeroupper
-    ret
-.Lavx2_jcc.memchr_avx2_jcc_0:
-    xor eax, eax
-    ret
-.Lavx2_jcc.memchr_avx2_jcc_1:
-    mov rcx, rdi
-    and rcx, -32
-    vpcmpeqb ymm0, ymm1, ymmword ptr [rcx]
-    vpmovmskb ecx, ymm0
-    shrx ecx, ecx, edi
-    test ecx, ecx
-    je .Lavx2_jcc.memchr_avx2_jcc_5
-.Lavx2_jcc.memchr_avx2_jcc_2:
-    tzcnt ecx, ecx
-.Lavx2_jcc.memchr_avx2_jcc_3:
-    lea rsi, [rdi + rcx]
-    xor eax, eax
-    cmp rcx, rdx
-    cmovb rax, rsi
-    vzeroupper
-    ret
-.Lavx2_jcc.memchr_avx2_jcc_4:
-    test eax, eax
-    je .Lavx2_jcc.memchr_avx2_jcc_7
-    tzcnt eax, eax
-    lea rax, [rdi + rax]
-    vzeroupper
-    ret
-.Lavx2_jcc.memchr_avx2_jcc_5:
-    mov r8d, 4096
-    sub r8, rax
-    cmp rdx, r8
-    {disp32} ja .Lavx2_jcc.memchr_avx2_jcc_9
-.Lavx2_jcc.memchr_avx2_jcc_6:
-    xor eax, eax
-    vzeroupper
-    ret
-.Lavx2_jcc.memchr_avx2_jcc_7:
-    mov rax, rdi
-    and rax, -32
-    lea r8, [rax + 32]
-.Lavx2_jcc.memchr_avx2_jcc_8:
-    mov rax, r8
-    sub rax, rdi
-    sub rdx, rax
-    vpcmpeqb ymm0, ymm1, ymmword ptr [r8]
-    vpmovmskb ecx, ymm0
-    mov rdi, r8
-    test ecx, ecx
-    jne .Lavx2_jcc.memchr_avx2_jcc_2
-    .balign 32
-    cmp rdx, 32
-    jbe .Lavx2_jcc.memchr_avx2_jcc_6
-    lea rax, [rdx - 32]
-    vpcmpeqb ymm0, ymm1, ymmword ptr [r8 + 32]
-    vpmovmskb ecx, ymm0
-    test ecx, ecx
-    jne .Lavx2_jcc.memchr_avx2_jcc_10
-    cmp rax, 32
-    jbe .Lavx2_jcc.memchr_avx2_jcc_6
-    lea rax, [rdx - 64]
-    vpcmpeqb ymm0, ymm1, ymmword ptr [r8 + 64]
-    vpmovmskb ecx, ymm0
-    test ecx, ecx
-    jne .Lavx2_jcc.memchr_avx2_jcc_11
-    cmp rax, 32
-    jbe .Lavx2_jcc.memchr_avx2_jcc_6
-    lea rdi, [r8 + 96]
-    add rdx, -96
-    vpcmpeqb ymm0, ymm1, ymmword ptr [rdi]
-    vpmovmskb ecx, ymm0
-    test ecx, ecx
-    jne .Lavx2_jcc.memchr_avx2_jcc_2
-    cmp rdx, 32
-    jbe .Lavx2_jcc.memchr_avx2_jcc_6
-    lea ecx, [rdi + 32]
-    and ecx, 127
-    sub rdi, rcx
-    add rdx, rcx
-    jmp chr_loop_avx2
-.Lavx2_jcc.memchr_avx2_jcc_9:
-    vpcmpeqb ymm0, ymm1, ymmword ptr [rdi + r8]
-    vpmovmskb ecx, ymm0
-    test ecx, ecx
-    je .Lavx2_jcc.memchr_avx2_jcc_12
-    tzcnt eax, ecx
-    lea rcx, [r8 + rax]
-    jmp .Lavx2_jcc.memchr_avx2_jcc_3
-.Lavx2_jcc.memchr_avx2_jcc_10:
-    lea rdi, [r8 + 32]
-    mov rdx, rax
-    .balign 32
-    jmp .Lavx2_jcc.memchr_avx2_jcc_2
-.Lavx2_jcc.memchr_avx2_jcc_11:
-    lea rdi, [r8 + 64]
-    mov rdx, rax
-    jmp .Lavx2_jcc.memchr_avx2_jcc_2
-.Lavx2_jcc.memchr_avx2_jcc_12:
-    mov ecx, 0x1020
-    sub rcx, rax
-    lea r8, [rdi + r8 + 32]
-    .balign 32
-    cmp rdx, rcx
-    jbe .Lavx2_jcc.memchr_avx2_jcc_6
-    jmp .Lavx2_jcc.memchr_avx2_jcc_8
-.size avx2_jcc.memchr_avx2_jcc, . - avx2_jcc.memchr_avx2_jcc
+.set avx2_jcc.memchr_avx2_jcc, avx2.memchr_avx2
 
-.subsection 68
-.balign 64, 0xcc
-.space 32, 0xcc
-.type evex.memchr_evex512, @function
-evex.memchr_evex512:
-    test rdx, rdx
-    je .Levex.memchr_evex512_0
-    vpbroadcastb zmm16, esi
-    mov r8d, edi
-    and r8d, 4095
-    cmp r8d, 4032
-    ja .Levex.memchr_evex512_1
-    vpcmpeqb k0, zmm16, zmmword ptr [rdi]
-    kmovq rax, k0
-    cmp rdx, 64
-    ja .Levex.memchr_evex512_4
-    bzhi rcx, rax, rdx
-    tzcnt rax, rcx
-    lea rdx, [rdi + rax]
-    xor eax, eax
-    test rcx, rcx
-    cmovne rax, rdx
-    ret
-.Levex.memchr_evex512_0:
-    xor eax, eax
-    ret
-.Levex.memchr_evex512_1:
-    mov rax, rdi
-    and rax, -64
-    vpcmpeqb k0, zmm16, zmmword ptr [rax]
-    kmovq rax, k0
-    shrx rax, rax, rdi
-    test rax, rax
-    je .Levex.memchr_evex512_5
-.Levex.memchr_evex512_2:
-    tzcnt rcx, rax
-.Levex.memchr_evex512_3:
-    lea rsi, [rdi + rcx]
-    xor eax, eax
-    cmp rcx, rdx
-    cmovb rax, rsi
-    ret
-.Levex.memchr_evex512_4:
-    test rax, rax
-    je .Levex.memchr_evex512_6
-    tzcnt rax, rax
-    lea rax, [rdi + rax]
-    ret
-.Levex.memchr_evex512_5:
-    mov ecx, 4096
-    sub rcx, r8
-    cmp rdx, rcx
-    ja .Levex.memchr_evex512_8
-    xor eax, eax
-    ret
-.Levex.memchr_evex512_6:
-    mov rax, rdi
-    and rax, -64
-    lea rcx, [rax + 64]
-.Levex.memchr_evex512_7:
-    mov rax, rcx
-    sub rax, rdi
-    sub rdx, rax
-    vpcmpeqb k0, zmm16, zmmword ptr [rcx]
-    kmovq rax, k0
-    mov rdi, rdx
-    test rax, rax
-    jne .Levex.memchr_evex512_9
-    cmp rdx, 64
-    jbe .Levex.memchr_evex512_10
-    lea rdi, [rdx - 64]
-    vpcmpeqb k0, zmm16, zmmword ptr [rcx + 64]
-    kmovq rax, k0
-    test rax, rax
-    jne .Levex.memchr_evex512_11
-    cmp rdi, 64
-    jbe .Levex.memchr_evex512_12
-    lea rdi, [rcx + 96]
-    add rdx, -96
-    cmp rdx, qword ptr [rip + .Lslot_chr_cut_0]
-    ja .Levex.memchr_evex512_13
-    jmp qword ptr [rip + .Lslot_chr_0]
-.Levex.memchr_evex512_8:
-    vpcmpeqb k0, zmm16, zmmword ptr [rdi + rcx]
-    kmovq rax, k0
-    test rax, rax
-    je .Levex.memchr_evex512_14
-    tzcnt rax, rax
-    lea rcx, [rcx + rax]
-    jmp .Levex.memchr_evex512_3
-.Levex.memchr_evex512_9:
-    mov rdx, rdi
-    mov rdi, rcx
-    jmp .Levex.memchr_evex512_2
-.Levex.memchr_evex512_10:
-    xor eax, eax
-    ret
-.Levex.memchr_evex512_11:
-    add rcx, 64
-    jmp .Levex.memchr_evex512_9
-.Levex.memchr_evex512_12:
-    xor eax, eax
-    ret
-.Levex.memchr_evex512_13:
-    cmp rdx, qword ptr [rip + .Lslot_chr_cut_1]
-    ja .Levex.memchr_evex512_15
-    jmp qword ptr [rip + .Lslot_chr_1]
-.Levex.memchr_evex512_14:
-    mov eax, 0x1040
-    sub rax, r8
-    lea rcx, [rdi + rcx + 64]
-    cmp rdx, rax
-    ja .Levex.memchr_evex512_7
-    xor eax, eax
-    ret
-.Levex.memchr_evex512_15:
-    jmp qword ptr [rip + .Lslot_chr_2]
-.size evex.memchr_evex512, . - evex.memchr_evex512
-
-.subsection 80
-.balign 64, 0xcc
-.space 32, 0xcc
-.type evex_jcc.memchr_evex512_jcc, @function
-evex_jcc.memchr_evex512_jcc:
-    test rdx, rdx
-    je .Levex_jcc.memchr_evex512_jcc_0
-    vpbroadcastb zmm16, esi
-    mov r8d, edi
-    and r8d, 4095
-    cmp r8d, 4032
-    ja .Levex_jcc.memchr_evex512_jcc_1
-    vpcmpeqb k0, zmm16, zmmword ptr [rdi]
-    kmovq rax, k0
-    cmp rdx, 64
-    ja .Levex_jcc.memchr_evex512_jcc_4
-    bzhi rcx, rax, rdx
-    tzcnt rax, rcx
-    lea rdx, [rdi + rax]
-    xor eax, eax
-    test rcx, rcx
-    cmovne rax, rdx
-    ret
-.Levex_jcc.memchr_evex512_jcc_0:
-    xor eax, eax
-    ret
-.Levex_jcc.memchr_evex512_jcc_1:
-    mov rax, rdi
-    and rax, -64
-    vpcmpeqb k0, zmm16, zmmword ptr [rax]
-    kmovq rax, k0
-    shrx rax, rax, rdi
-    test rax, rax
-    je .Levex_jcc.memchr_evex512_jcc_5
-.Levex_jcc.memchr_evex512_jcc_2:
-    tzcnt rcx, rax
-.Levex_jcc.memchr_evex512_jcc_3:
-    lea rsi, [rdi + rcx]
-    xor eax, eax
-    cmp rcx, rdx
-    cmovb rax, rsi
-    ret
-.Levex_jcc.memchr_evex512_jcc_4:
-    test rax, rax
-    je .Levex_jcc.memchr_evex512_jcc_6
-    tzcnt rax, rax
-    lea rax, [rdi + rax]
-    ret
-.Levex_jcc.memchr_evex512_jcc_5:
-    mov ecx, 4096
-    sub rcx, r8
-    cmp rdx, rcx
-    ja .Levex_jcc.memchr_evex512_jcc_8
-    xor eax, eax
-    ret
-.Levex_jcc.memchr_evex512_jcc_6:
-    mov rax, rdi
-    and rax, -64
-    lea rcx, [rax + 64]
-.Levex_jcc.memchr_evex512_jcc_7:
-    mov rax, rcx
-    sub rax, rdi
-    sub rdx, rax
-    vpcmpeqb k0, zmm16, zmmword ptr [rcx]
-    kmovq rax, k0
-    mov rdi, rdx
-    test rax, rax
-    jne .Levex_jcc.memchr_evex512_jcc_9
-    .balign 32
-    cmp rdx, 64
-    jbe .Levex_jcc.memchr_evex512_jcc_10
-    lea rdi, [rdx - 64]
-    vpcmpeqb k0, zmm16, zmmword ptr [rcx + 64]
-    kmovq rax, k0
-    test rax, rax
-    jne .Levex_jcc.memchr_evex512_jcc_11
-    .balign 32
-    cmp rdi, 64
-    jbe .Levex_jcc.memchr_evex512_jcc_12
-    lea rdi, [rcx + 96]
-    add rdx, -96
-    cmp rdx, qword ptr [rip + .Lslot_chr_cut_0]
-    ja .Levex_jcc.memchr_evex512_jcc_13
-    jmp qword ptr [rip + .Lslot_chr_0]
-.Levex_jcc.memchr_evex512_jcc_8:
-    vpcmpeqb k0, zmm16, zmmword ptr [rdi + rcx]
-    kmovq rax, k0
-    test rax, rax
-    je .Levex_jcc.memchr_evex512_jcc_14
-    tzcnt rax, rax
-    lea rcx, [rcx + rax]
-    jmp .Levex_jcc.memchr_evex512_jcc_3
-.Levex_jcc.memchr_evex512_jcc_9:
-    mov rdx, rdi
-    mov rdi, rcx
-    jmp .Levex_jcc.memchr_evex512_jcc_2
-.Levex_jcc.memchr_evex512_jcc_10:
-    xor eax, eax
-    ret
-.Levex_jcc.memchr_evex512_jcc_11:
-    add rcx, 64
-    jmp .Levex_jcc.memchr_evex512_jcc_9
-.Levex_jcc.memchr_evex512_jcc_12:
-    xor eax, eax
-    ret
-.Levex_jcc.memchr_evex512_jcc_13:
-    cmp rdx, qword ptr [rip + .Lslot_chr_cut_1]
-    ja .Levex_jcc.memchr_evex512_jcc_15
-    .balign 32
-    jmp qword ptr [rip + .Lslot_chr_1]
-.Levex_jcc.memchr_evex512_jcc_14:
-    mov eax, 0x1040
-    sub rax, r8
-    lea rcx, [rdi + rcx + 64]
-    cmp rdx, rax
-    ja .Levex_jcc.memchr_evex512_jcc_7
-    xor eax, eax
-    ret
-.Levex_jcc.memchr_evex512_jcc_15:
-    .balign 32
-    jmp qword ptr [rip + .Lslot_chr_2]
-.size evex_jcc.memchr_evex512_jcc, . - evex_jcc.memchr_evex512_jcc
-
-.subsection 92
-.balign 64, 0xcc
-.space 32, 0xcc
+.subsection 10
+evex_entry memchr
 .type evex512.memchr_evex512, @function
 evex512.memchr_evex512:
+    test rdx, rdx
+    je .Levex512.memchr_evex512_0
     vpbroadcastb zmm16, esi
     mov r8d, edi
     and r8d, 4095
@@ -674,14 +274,11 @@ evex512.memchr_evex512:
     jbe .Levex512.memchr_evex512_4
     vpcmpeqb k0, zmm16, zmmword ptr [rdi]
     kmovq rax, k0
-    test rax, rax
-    je .Levex512.memchr_evex512_6
     tzcnt rax, rax
+    jc .Levex512.memchr_evex512_6
     lea rax, [rdi + rax]
     ret
 .Levex512.memchr_evex512_4:
-    test rdx, rdx
-    je .Levex512.memchr_evex512_0
     vpcmpeqb k0, zmm16, zmmword ptr [rdi]
     kmovq rax, k0
     bzhi rcx, rax, rdx
@@ -693,8 +290,6 @@ evex512.memchr_evex512:
     xor eax, eax
     ret
 .Levex512.memchr_evex512_1:
-    test rdx, rdx
-    je .Levex512.memchr_evex512_0
     mov rax, rdi
     and rax, -64
     vpcmpeqb k0, zmm16, zmmword ptr [rax]
@@ -718,9 +313,8 @@ evex512.memchr_evex512:
     xor eax, eax
     ret
 .Levex512.memchr_evex512_6:
-    mov rax, rdi
-    and rax, -64
-    lea rcx, [rax + 64]
+    lea rcx, [rdi + 64]
+    and rcx, -64
 .Levex512.memchr_evex512_7:
     mov rax, rcx
     sub rax, rdi
@@ -756,15 +350,15 @@ evex512.memchr_evex512:
 .Levex512.memchr_evex512_8:
     vpcmpeqb k0, zmm16, zmmword ptr [rdi + rcx]
     kmovq rax, k0
-    test rax, rax
-    je .Levex512.memchr_evex512_14
     tzcnt rax, rax
+    jc .Levex512.memchr_evex512_14
     lea rcx, [rcx + rax]
     jmp .Levex512.memchr_evex512_3
 .Levex512.memchr_evex512_9:
     kmovq rax, k0
     mov rdi, rcx
     jmp .Levex512.memchr_evex512_2
+    .balign 16, 0xcc
 .Levex512.memchr_evex512_10:
     xor eax, eax
     ret
@@ -785,8 +379,7 @@ evex512.memchr_evex512:
     ja .Levex512.memchr_evex512_15
     jmp qword ptr [rip + .Lslot_chr_1]
 .Levex512.memchr_evex512_14:
-    mov eax, 0x1040
-    sub rax, r8
+    lea rax, [rcx + 64]
     lea rcx, [rdi + rcx + 64]
     cmp rdx, rax
     ja .Levex512.memchr_evex512_7

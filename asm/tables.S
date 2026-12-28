@@ -127,9 +127,10 @@ str_table:
 .balign 16
 .type str_bundles, @object
 str_bundles:
-
+    /* The two 32-bit fields after the name are the required ISA
+       flags and the masked copy width in bytes. */
     .quad .Lname_base
-    .quad 0
+    .long 0, 0
     .quad base.memcpy_sse2
     .quad base.memmove_sse2
     .quad base.memset_sse2
@@ -155,7 +156,7 @@ str_bundles:
     .quad chr_loop_sse2
 
     .quad .Lname_sse42
-    .quad 1
+    .long 1, 0
     .quad sse42.memcpy_sse2
     .quad sse42.memmove_sse2
     .quad sse42.memset_sse42
@@ -181,7 +182,7 @@ str_bundles:
     .quad chr_loop_sse2
 
     .quad .Lname_avx2
-    .quad 3
+    .long 3, 0
     .quad avx2.memcpy_avx2
     .quad avx2.memmove_avx2
     .quad avx2.memset_avx2
@@ -207,7 +208,7 @@ str_bundles:
     .quad chr_loop_avx2
 
     .quad .Lname_avx2_jcc
-    .quad 3
+    .long 3, 0
     .quad avx2_jcc.memcpy_avx2_jcc
     .quad avx2_jcc.memmove_avx2_jcc
     .quad avx2_jcc.memset_avx2_jcc
@@ -233,7 +234,7 @@ str_bundles:
     .quad jcc.chr_loop_avx2
 
     .quad .Lname_evex
-    .quad 7
+    .long 7, 32
     .quad evex.memcpy_evex
     .quad evex.memmove_evex
     .quad evex.memset_evex
@@ -259,7 +260,7 @@ str_bundles:
     .quad 0
 
     .quad .Lname_evex_jcc
-    .quad 7
+    .long 7, 32
     .quad evex_jcc.memcpy_evex_jcc
     .quad evex_jcc.memmove_evex_jcc
     .quad evex_jcc.memset_evex_jcc
@@ -285,7 +286,7 @@ str_bundles:
     .quad 0
 
     .quad .Lname_evex512
-    .quad 7
+    .long 7, 64
     .quad evex512.memcpy_evex512
     .quad evex512.memmove_evex512
     .quad evex512.memset_evex512
@@ -337,7 +338,7 @@ chosen_ready:
 
 .section .init_array, "aw", @init_array
 .balign 8
-    .quad select_table
+    .quad .Llocal_str_dispatch
 
 .section .bss.strtok_last, "aw", @nobits
 .balign 8

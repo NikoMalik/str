@@ -79,6 +79,7 @@ struct str_facts {
 struct str_config {
     const char *name;
     unsigned needs;
+    unsigned masked_copy_width;
     struct str_table table;
 };
 

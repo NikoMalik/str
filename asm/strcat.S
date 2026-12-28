@@ -422,21 +422,19 @@ evex512.strcat_evex512:
     vpxord xmm16, xmm16, xmm16
     vpcmpeqb k0, zmm16, zmmword ptr [rdi]
     kmovq rax, k0
-    test rax, rax
-    je .Levex512.strcat_evex512_0
+    tzcnt r8, rax
+    jc .Levex512.strcat_evex512_0
     vmovdqu64 zmm16, zmmword ptr [rsi]
     vptestnmb k0, zmm16, zmm16
     kmovq rcx, k0
-    test rcx, rcx
-    je .Levex512.strcat_evex512_0
-    tzcnt r8, rax
     blsmsk rdx, rcx
+    jc .Levex512.strcat_evex512_0
     lea rax, [rdi + r8]
     and eax, 4095
     cmp eax, 4032
     ja .Levex512.strcat_evex512_1
-    kmovq k1, rdx
-    vmovdqu8 zmmword ptr [rdi + r8]{k1}, zmm16
+    add r8, rdi
+    store_short_string r8
     mov rax, rdi
     ret
 .Levex512.strcat_evex512_0:

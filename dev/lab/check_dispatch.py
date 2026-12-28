@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare the assembled dispatch table to the model without calling foreign ISA kernels."""
 import argparse
+from bisect import bisect_left
 import shutil
 import struct
 import subprocess
@@ -15,6 +16,8 @@ import rules
 
 PUBLIC = ('memcpy', 'memmove', 'memset', 'memcmp', 'strlen', 'strcpy', 'strcat', 'strcmp', 'strspn', 'strcspn', 'memchr', 'strnlen')
 NAME_SIZE = 32
+# Extra (cut, slot) pairs follow the public table in the probe's output.
+EXTRA = (('copy_no', 2), ('copy_of', 2), ('copy_of', 3), ('fill', 2))
 
 
 def table_layout(src):
@@ -37,6 +40,7 @@ def check(obj, probe, src, model, bundles, picker):
         (15, 18, 24, 20),
         (15, 19, 23, 20),
         (16, 20, 24, 21),
+        (16, 20, 27, 23),
         (15, 21, 23, 21),
         (16, 21, 26, 22),
         (15, 22, 27, 23),
@@ -54,7 +58,7 @@ def check(obj, probe, src, model, bundles, picker):
     for name, value in symbols.items():
         names.setdefault(text + value, []).append(name)
     offsets = table_layout(src)
-    rows = struct.iter_unpack(f'<{NAME_SIZE}s{len(offsets)}Q', data[8:])
+    rows = struct.iter_unpack(f'<{NAME_SIZE}s{len(offsets) + 2 * len(EXTRA)}Q', data[8:])
     for host, (raw, *words) in zip(hosts, rows, strict=True):
         bundle = raw.rstrip(b'\0').decode()
         expected = bundles[int(picker.predict(host))]['name']
@@ -83,16 +87,22 @@ def check(obj, probe, src, model, bundles, picker):
                 got_fns = [names.get(p, hex(p)) for p in got_ptrs]
                 raise ValueError(f'{host}: {fam} expected fns={exp_syms} cuts={exp_cuts}, found fns={got_fns} cuts={got_cuts}')
             _, gen_lo, _ = model['family_meta'][fam]
-            last_class = exp_cuts[-1].bit_length() - 1 if fam in ('copy_no', 'copy_of') else 63
+            for i, (family, _) in enumerate(EXTRA):
+                if family == fam:
+                    pos = len(offsets) + 2 * i
+                    got_cuts.append(words[pos])
+                    got_ptrs.append(words[pos + 1])
+            if got_cuts != sorted(got_cuts):
+                raise ValueError(f'{host}: {fam} unordered size limits {got_cuts}')
             for k in range(gen_lo, 64):
-                exp_k = symbol_of(bundle, fam, pred[f'{fam}.{min(k, last_class)}'])
+                exp_k = symbol_of(bundle, fam, pred[f'{fam}.{k}'])
                 hi_n = (1 << 64) - 1 if k == 63 else (1 << (k + 1))
                 for n in ((1 << k) + 1, hi_n):
-                    got_ptr = got_ptrs[0] if n <= got_cuts[0] else (got_ptrs[1] if n <= got_cuts[1] else got_ptrs[2])
+                    got_ptr = got_ptrs[bisect_left(got_cuts, n)]
                     if exp_k not in symbols or got_ptr != text + symbols[exp_k]:
                         got = names.get(got_ptr, hex(got_ptr))
                         raise ValueError(f'{host}: {fam} at k={k} n={n} expected {exp_k}, got {got}')
-    print(f'checked {len(hosts)} CPU and cache combinations ({len(bundles)} bundles, {rules.STR_REGIMES} slots per family)')
+    print(f'checked {len(hosts)} CPU and cache combinations ({len(bundles)} bundles, {rules.STR_REGIMES} public slots per family)')
 
 
 def host_headers():
@@ -117,7 +127,9 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp)
         obj, probe = out / 'libstr.o', out / 'probe'
+        extra = [name for fam, i in EXTRA for name in (f'{fam}_cut_{i}', f'{fam}_slot_{i + 1}')]
         subprocess.run(['objcopy', '--globalize-symbol=dispatch_facts', '--globalize-symbol=chosen_cfg',
+                        *(f'--globalize-symbol={name}' for name in extra),
                         ROOT / '.build/libstr.o', obj], check=True)
         source = Path(__file__).with_suffix('.c')
         if args.sysroot:

@@ -45,19 +45,25 @@ copy_of_rep_sse2:
     mov rcx, rsi
     sub rcx, rax
     cmp rcx, 64
-    jb .Lcopy_of_rep_sse2_0
+    jb copy_of_loop_sse2
     mov rcx, rdx
     rep movsb
     ret
-.Lcopy_of_rep_sse2_0:
-    {disp32} jmp copy_no_loop_sse2
 .size copy_of_rep_sse2, . - copy_of_rep_sse2
 
 .subsection 100
 .balign 64, 0xcc
-.space 32, 0xcc
 .type copy_no_loop_sse2, @function
 copy_no_loop_sse2:
+    /* Only the disjoint entry may repeat stores to the last word.
+       The forward overlap entry skips this check entirely. */
+    cmp rdx, 65536
+    jb copy_of_loop_sse2
+    mov ecx, edi
+    xor ecx, esi
+    test ecx, 4095
+    jz .Lcopy_bulk_quad
+
 .type copy_of_loop_sse2, @function
 copy_of_loop_sse2:
     mov eax, edi
@@ -102,7 +108,21 @@ copy_of_loop_sse2:
 
 .subsection 101
 .balign 64, 0xcc
-.space 32, 0xcc
+.Lcopy_bulk_quad:
+    lea rcx, [rdx - 65536]
+    cmp rcx, 262144 - 65536
+    jb .Lcopy_quad_split
+    /* Copy whole words, then cover the final 0..7 bytes with a single
+       in-bounds store. MOVSQ itself does not require ERMS. */
+    mov rax, rdi
+    mov rcx, rdx
+    mov r8, qword ptr [rsi + rdx - 8]
+    shr rcx, 3
+    rep movsq
+    mov qword ptr [rax + rdx - 8], r8
+    ret
+
+.balign 32, 0xcc
 .type copy_ob_loop_sse2, @function
 copy_ob_loop_sse2:
     lea rax, [rdi + rdx]
@@ -199,26 +219,29 @@ copy_no_nt_sse2:
 .balign 64, 0xcc
 .type copy_no_rep_avx2, @function
 copy_no_rep_avx2:
+.type jcc.copy_no_rep_avx2, @function
+jcc.copy_no_rep_avx2:
     mov rax, rdi
     cmp rdx, 2048
     jb .Lcopy_no_rep_avx2_1
+    /* Check for page aliasing before loading the head. Only the
+       aligned MOVSB path needs to keep those bytes in registers. */
+    mov ecx, edi
+    sub ecx, esi
+    and ecx, 4095
+    cmp ecx, 512
+    jb .Lrep_avx_near
+    mov rcx, rdi
+.Lcopy_no_rep_avx2_0:
     vmovdqu xmm3, xmmword ptr [rsi]
     vmovdqu xmm2, xmmword ptr [rsi + 16]
     vmovdqu xmm1, xmmword ptr [rsi + 32]
     vmovdqu xmm0, xmmword ptr [rsi + 48]
-    mov rcx, rax
-    sub rcx, rsi
-    test ecx, 3584
-    je .Lcopy_no_rep_avx2_2
-    mov rcx, rax
-.Lcopy_no_rep_avx2_0:
-    and ecx, 63
-    mov r8d, 64
-    sub r8, rcx
-    lea rdi, [rax + r8]
-    lea rsi, [rsi + r8]
-    mov rcx, rdx
-    sub rcx, r8
+    /* Negative distance to the next cache line of the chosen pointer. */
+    or rcx, -64
+    sub rdi, rcx
+    sub rsi, rcx
+    add rcx, rdx
     rep movsb
     vmovdqu xmmword ptr [rax], xmm3
     vmovdqu xmmword ptr [rax + 16], xmm2
@@ -229,9 +252,22 @@ copy_no_rep_avx2:
     mov rcx, rdx
     rep movsb
     ret
-.Lcopy_no_rep_avx2_2:
+.balign 32, 0xcc
+.Lrep_avx_near:
+    test ecx, ecx
+    jnz .Lrep_avx_shift
+    lea rcx, [rdx - 65536]
+    cmp rcx, 262144 - 65536
+    jb .Lcopy_quad_split
+    jmp .Lrep_avx_src
+.Lrep_avx_shift:
+    lea rcx, [rdx - 8192]
+    cmp rcx, 65536 - 8192
+    jb .Lcopy_avx2_pipe
+.Lrep_avx_src:
     mov rcx, rsi
     jmp .Lcopy_no_rep_avx2_0
+.size jcc.copy_no_rep_avx2, . - jcc.copy_no_rep_avx2
 .size copy_no_rep_avx2, . - copy_no_rep_avx2
 
 .subsection 123
@@ -244,24 +280,34 @@ jcc.copy_of_rep_avx2:
     mov rcx, rsi
     sub rcx, rax
     cmp rcx, 64
-    jb .Lcopy_of_rep_avx2_0
+    jb copy_of_loop_avx2
     mov rcx, rdx
     rep movsb
     ret
-.Lcopy_of_rep_avx2_0:
-    {disp32} jmp copy_no_loop_avx2
 .size copy_of_rep_avx2, . - copy_of_rep_avx2
 .size jcc.copy_of_rep_avx2, . - jcc.copy_of_rep_avx2
 
 .subsection 124
 .balign 64, 0xcc
-.space 32, 0xcc
 .type copy_no_loop_avx2, @function
 copy_no_loop_avx2:
-.type copy_of_loop_avx2, @function
-copy_of_loop_avx2:
 .type jcc.copy_no_loop_avx2, @function
 jcc.copy_no_loop_avx2:
+    /* Matching page offsets use MOVSQ. With a small positive page
+       offset difference, put one block of loads ahead of stores.
+       Overlapping moves always enter the original forward loop. */
+    cmp rdx, 8192
+    jb copy_of_loop_avx2
+    mov ecx, edi
+    sub ecx, esi
+    test ecx, 4095
+    jz .Lcopy_bulk_quad
+    .balign 32
+    test ecx, 4096 - 512
+    jz .Lcopy_avx2_pipe
+    .balign 32
+.type copy_of_loop_avx2, @function
+copy_of_loop_avx2:
 .type jcc.copy_of_loop_avx2, @function
 jcc.copy_of_loop_avx2:
     mov eax, edi
@@ -656,12 +702,10 @@ copy_of_rep_evex512:
     mov rcx, rsi
     sub rcx, rax
     cmp rcx, 64
-    jb .Lcopy_of_rep_evex512_0
+    jb copy_of_loop_evex512
     mov rcx, rdx
     rep movsb
     ret
-.Lcopy_of_rep_evex512_0:
-    {disp32} jmp copy_of_loop_evex512
 .size copy_of_rep_evex512, . - copy_of_rep_evex512
 
 .subsection 148
@@ -669,42 +713,64 @@ copy_of_rep_evex512:
 .type copy_no_loop_evex512, @function
 copy_no_loop_evex512:
 .type copy_of_loop_evex512, @function
+/* For n > 512 the 256-byte loop always runs at least once in either
+   direction, even after adjusting either pointer by up to 64 bytes. */
 copy_of_loop_evex512:
+    cmp rdx, 1024
+    jbe .Lcopy_evex512_513_1024
+    /* Align loads through 16 KiB, then align stores. Negating the
+       selected address with all but its low six bits set gives the
+       distance to the next cache line, in the range 1..64. */
     mov eax, edi
-    and eax, 63
-    mov ecx, 64
-    sub rcx, rax
-    lea rax, [rdi + rcx]
+    cmp rdx, 16384
+    cmovbe eax, esi
+    or rax, -64
+    neg rax
     vmovdqu64 zmm24, zmmword ptr [rsi]
     vmovdqu64 zmm23, zmmword ptr [rsi + rdx - 256]
     vmovdqu64 zmm22, zmmword ptr [rsi + rdx - 192]
     vmovdqu64 zmm21, zmmword ptr [rsi + rdx - 128]
     vmovdqu64 zmm20, zmmword ptr [rsi + rdx - 64]
-    lea r8, [rdi + rdx]
-    lea rdx, [r8 - 256]
-    lea rcx, [rsi + rcx]
-    cmp rax, rdx
-    jae .Lcopy_of_loop_evex512_1
+    lea rdx, [rdi + rdx - 256]
+    lea rcx, [rsi + rax]
+    add rax, rdi
     .balign 16
 .Lcopy_of_loop_evex512_0:
     vmovdqu64 zmm19, zmmword ptr [rcx]
     vmovdqu64 zmm18, zmmword ptr [rcx + 64]
     vmovdqu64 zmm17, zmmword ptr [rcx + 128]
     vmovdqu64 zmm16, zmmword ptr [rcx + 192]
-    vmovdqa64 zmmword ptr [rax], zmm19
-    vmovdqa64 zmmword ptr [rax + 64], zmm18
-    vmovdqa64 zmmword ptr [rax + 128], zmm17
-    vmovdqa64 zmmword ptr [rax + 192], zmm16
+    vmovdqu64 zmmword ptr [rax], zmm19
+    vmovdqu64 zmmword ptr [rax + 64], zmm18
+    vmovdqu64 zmmword ptr [rax + 128], zmm17
+    vmovdqu64 zmmword ptr [rax + 192], zmm16
     add rax, 256
     add rcx, 256
     cmp rax, rdx
     jb .Lcopy_of_loop_evex512_0
-.Lcopy_of_loop_evex512_1:
     vmovdqu64 zmmword ptr [rdx], zmm23
-    vmovdqu64 zmmword ptr [r8 - 192], zmm22
-    vmovdqu64 zmmword ptr [r8 - 128], zmm21
-    vmovdqu64 zmmword ptr [r8 - 64], zmm20
+    vmovdqu64 zmmword ptr [rdx + 64], zmm22
+    vmovdqu64 zmmword ptr [rdx + 128], zmm21
+    vmovdqu64 zmmword ptr [rdx + 192], zmm20
     vmovdqu64 zmmword ptr [rdi], zmm24
+    mov rax, rdi
+    ret
+    .balign 32, 0xcc
+.Lcopy_evex512_513_1024:
+    /* The first and last 512 bytes cover the entire range. Capture
+       both before any store so either direction of overlap is safe. */
+    .irp reg, 16, 17, 18, 19, 20, 21, 22, 23
+        vmovdqu64 zmm\reg, zmmword ptr [rsi + (\reg - 16) * 64]
+    .endr
+    .irp reg, 24, 25, 26, 27, 28, 29, 30, 31
+        vmovdqu64 zmm\reg, zmmword ptr [rsi + rdx - (32 - \reg) * 64]
+    .endr
+    .irp reg, 16, 17, 18, 19, 20, 21, 22, 23
+        vmovdqu64 zmmword ptr [rdi + (\reg - 16) * 64], zmm\reg
+    .endr
+    .irp reg, 24, 25, 26, 27, 28, 29, 30, 31
+        vmovdqu64 zmmword ptr [rdi + rdx - (32 - \reg) * 64], zmm\reg
+    .endr
     mov rax, rdi
     ret
 .size copy_of_loop_evex512, . - copy_of_loop_evex512
@@ -714,36 +780,42 @@ copy_of_loop_evex512:
 .balign 64, 0xcc
 .type copy_ob_loop_evex512, @function
 copy_ob_loop_evex512:
-    lea rax, [rdi + rdx]
-    lea rcx, [rax - 1]
-    and rcx, -64
-    mov r8, rcx
-    sub r8, rdi
+    cmp rdx, 1024
+    jbe .Lcopy_evex512_513_1024
+    /* Align the source end through 1 MiB and the destination end
+       for larger moves. Subtract the same offset from both ends.
+       Each pair of loads precedes its stores. With d >= s for overlap,
+       those stores cannot reach the next pair of source lines. */
+    mov r8, rdi
+    sub r8, rsi
+    lea rcx, [rsi + rdx - 1]
+    lea rax, [rdx + rdi - 1]
+    cmp rdx, 1048576
+    cmovbe rax, rcx
+    and eax, 63
+    sub rcx, rax
     vmovdqu64 zmm24, zmmword ptr [rsi]
     vmovdqu64 zmm23, zmmword ptr [rsi + 64]
     vmovdqu64 zmm22, zmmword ptr [rsi + 128]
     vmovdqu64 zmm21, zmmword ptr [rsi + 192]
     vmovdqu64 zmm20, zmmword ptr [rsi + rdx - 64]
     lea rax, [rdi + 256]
-    lea rsi, [rsi + r8]
-    cmp rcx, rax
-    jbe .Lcopy_ob_loop_evex512_1
+    mov rsi, rcx
+    add rcx, r8
     .balign 16
 .Lcopy_ob_loop_evex512_0:
-    lea r8, [rcx - 256]
     vmovdqu64 zmm19, zmmword ptr [rsi - 64]
     vmovdqu64 zmm18, zmmword ptr [rsi - 128]
+    vmovdqu64 zmmword ptr [rcx - 64], zmm19
+    vmovdqu64 zmmword ptr [rcx - 128], zmm18
     vmovdqu64 zmm17, zmmword ptr [rsi - 192]
     vmovdqu64 zmm16, zmmword ptr [rsi - 256]
-    vmovdqa64 zmmword ptr [rcx - 64], zmm19
-    vmovdqa64 zmmword ptr [rcx - 128], zmm18
-    vmovdqa64 zmmword ptr [rcx - 192], zmm17
-    vmovdqa64 zmmword ptr [r8], zmm16
+    vmovdqu64 zmmword ptr [rcx - 192], zmm17
+    vmovdqu64 zmmword ptr [rcx - 256], zmm16
     add rsi, -256
-    mov rcx, r8
-    cmp r8, rax
+    sub rcx, 256
+    cmp rcx, rax
     ja .Lcopy_ob_loop_evex512_0
-.Lcopy_ob_loop_evex512_1:
     vmovdqu64 zmmword ptr [rdi + rdx - 64], zmm20
     vmovdqu64 zmmword ptr [rdi + 192], zmm21
     vmovdqu64 zmmword ptr [rdi + 128], zmm22
@@ -1098,42 +1170,82 @@ jcc.copy_no_nt2_evex512:
     jmp .Ljcc.copy_no_nt2_evex512_2
 .size jcc.copy_no_nt2_evex512, . - jcc.copy_no_nt2_evex512
 
-.subsection 167
+.subsection 248
 .balign 64, 0xcc
-.type jcc.copy_no_rep_avx2, @function
-jcc.copy_no_rep_avx2:
+.type avx2_copy_page, @function
+avx2_copy_page:
+.Lcopy_avx2_pipe:
+    /* Only disjoint copies of at least 8 KiB can reach this point.
+       Write the edges first so the loop can align the destination
+       and stop after the last complete block. */
     mov rax, rdi
-    cmp rdx, 2048
-    jb .Ljcc.copy_no_rep_avx2_1
-    vmovdqu xmm3, xmmword ptr [rsi]
-    vmovdqu xmm2, xmmword ptr [rsi + 16]
-    vmovdqu xmm1, xmmword ptr [rsi + 32]
-    vmovdqu xmm0, xmmword ptr [rsi + 48]
-    mov rcx, rax
-    sub rcx, rsi
-    test ecx, 3584
-    je .Ljcc.copy_no_rep_avx2_2
-    mov rcx, rax
-.Ljcc.copy_no_rep_avx2_0:
-    and ecx, 63
-    mov r8d, 64
-    sub r8, rcx
-    lea rdi, [rax + r8]
-    lea rsi, [rsi + r8]
-    mov rcx, rdx
-    sub rcx, r8
-    rep movsb
-    vmovdqu xmmword ptr [rax], xmm3
-    vmovdqu xmmword ptr [rax + 16], xmm2
-    vmovdqu xmmword ptr [rax + 32], xmm1
-    vmovdqu xmmword ptr [rax + 48], xmm0
+    lea r10, [rdi + rdx - 512]
+    vmovdqu ymm15, ymmword ptr [rsi]
+    vmovdqu ymmword ptr [rdi], ymm15
+    .irp reg, 0, 1, 2, 3, 4, 5, 6, 7
+        vmovdqu ymm\reg, ymmword ptr [rsi + rdx - 256 + \reg * 32]
+    .endr
+    .irp reg, 0, 1, 2, 3, 4, 5, 6, 7
+        vmovdqu ymmword ptr [rdi + rdx - 256 + \reg * 32], ymm\reg
+    .endr
+
+    /* Use the last complete block as the upper bound for prefetch.
+       Even the last hint stays within the source buffer. */
+    lea r11, [rsi + rdx - (4096 + 256)]
+    sub rsi, rdi
+    add rdi, 32
+    and rdi, -32
+    add rsi, rdi
+    .irp reg, 0, 1, 2, 3, 4, 5, 6, 7
+        vmovdqu ymm\reg, ymmword ptr [rsi + \reg * 32]
+    .endr
     .balign 32
+.Lcopy_avx2_next:
+    mov r8, rsi
+    cmp rsi, r11
+    cmova r8, r11
+    /* Every iteration stores the current 256 bytes and loads the
+       next block before reaching those offsets in the destination. */
+    .irp reg, 0, 1, 2, 3, 4, 5, 6, 7
+        vmovdqa ymmword ptr [rdi + \reg * 32], ymm\reg
+        .if \reg % 2 == 0
+            prefetcht0 byte ptr [r8 + 4096 + \reg * 32]
+        .endif
+        vmovdqu ymm\reg, ymmword ptr [rsi + 256 + \reg * 32]
+    .endr
+    add rdi, 256
+    add rsi, 256
+    cmp rdi, r10
+    jbe .Lcopy_avx2_next
+    .irp reg, 0, 1, 2, 3, 4, 5, 6, 7
+        vmovdqa ymmword ptr [rdi + \reg * 32], ymm\reg
+    .endr
+    vzeroupper
     ret
-.Ljcc.copy_no_rep_avx2_1:
-    mov rcx, rdx
-    rep movsb
+.size avx2_copy_page, . - avx2_copy_page
+
+.subsection 247
+.balign 32, 0xcc
+.Lcopy_quad_split:
+    /* Disjoint, equal page offsets, 64 KiB <= n < 256 KiB. Cover
+       the fractional word, then copy the last 24 KiB of whole words,
+       the middle, and the first 24 KiB for forward reuse. */
+    mov rax, rdi
+    mov r8, rsi
+    mov r9, qword ptr [rsi + rdx - 8]
+    mov qword ptr [rdi + rdx - 8], r9
+    and rdx, -8
+    lea rdi, [rdi + rdx - 24576]
+    lea rsi, [rsi + rdx - 24576]
+    mov ecx, 3072
+    rep movsq
+    lea rdi, [rax + 24576]
+    lea rsi, [r8 + 24576]
+    lea rcx, [rdx - 49152]
+    shr rcx, 3
+    rep movsq
+    mov rdi, rax
+    mov rsi, r8
+    mov ecx, 3072
+    rep movsq
     ret
-.Ljcc.copy_no_rep_avx2_2:
-    mov rcx, rsi
-    jmp .Ljcc.copy_no_rep_avx2_0
-.size jcc.copy_no_rep_avx2, . - jcc.copy_no_rep_avx2

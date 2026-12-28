@@ -16,7 +16,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 FILES = [
-    'dev/x86.py', 'dev/elf.py', 'dev/layout.py', 'dev/proof/smt.py', 'dev/proof/machine.py', 'dev/proof/prove.py', 'dev/proof/worker.py',
+    'dev/x86.py', 'dev/elf.py', 'dev/layout.py', 'dev/proof/smt.py', 'dev/proof/machine.py',
+    'dev/proof/targets.py', 'dev/proof/node.py', 'dev/proof/prove.py', 'dev/proof/worker.py',
 ]
 
 
@@ -49,9 +50,22 @@ def fingerprint(img, entry, stops=()):
                 o = ['to', index.get(tgt, -1), names.get(tgt, '').split('.', 1)[-1]]
             elif o['kind'] == 'Memory' and o['mem'].get('rip_rel'):
                 at = j['offset'] + j['len'] + o['mem']['disp']
-                o = ['data', o['mem']['size'], [img.byte(at + i) for i in range(o['mem']['size'])]]
+                mem = o['mem']
+                sec = img.section_at(at)
+                # The initial bytes of two writable fields may be identical
+                # even though the model supplies distinct symbolic values.
+                ref = None
+                if j['mnemonic'] == 'lea' or (sec is not None and sec.flags & 1):
+                    ref = names.get(at, at)
+                    for name, size in img.object_sizes.items():
+                        off = at - img.symbols[name]
+                        if 0 <= off < size:
+                            ref = (name, off)
+                            break
+                o = ['data', mem.get('seg'), ref, mem['size'], [img.byte(at + i) for i in range(mem['size'])]]
             ops.append(o)
-        out.append([j['mnemonic'], j['cc'], j['encoding'], j['op_mask'], j['zeroing'], j['bcast'], j['rep'], j['lock'], j['form'], ops])
+        out.append([j['mnemonic'], j['cc'], j['encoding'], j['op_mask'], j['zeroing'], j['bcast'], j['rep'], j['lock'],
+                    j.get('notrack'), j['form'], ops])
     return hashlib.sha256(json.dumps(out, sort_keys=True, default=str).encode()).hexdigest()
 
 
@@ -59,9 +73,13 @@ def proof_key(img, spec, func):
     import prove
     import targets
     entry = img.symbols[func]
+    stops = prove.contract_stops(spec, img, entry)
+    # A call ends the instruction walk at the callee's contract. The
+    # caller may also rely on registers left untouched by every target.
+    preserved = tuple(sorted((img.names.get(t, hex(t)), tuple(sorted(prove.preserved_gprs(img, t)))) for t in stops))
     return (spec, prove.has_bmi(func), prove.accepts_copied_prefix(func),
             targets.SETMAX.get((spec, func.split('.')[0])), targets.KERNEL_LO.get(func.removeprefix('jcc.')),
-            fingerprint(img, entry, prove.contract_stops(spec, img, entry)))
+            fingerprint(img, entry, stops), preserved)
 
 
 WEIGHT = ['strcmp', 'strcpy', 'strcat', 'memchr', 'memcmp', 'strspn_long', 'strcspn_long', 'strspn', 'strcspn', 'memmove', 'strcpy_long',

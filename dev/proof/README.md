@@ -20,31 +20,78 @@ assembly being `X_jcc` in the model. It covers all 64 size classes, five ISA
 levels and 256 combinations of other flags. The grid covers log2 cache
 sizes 13..17 for L1, 16..22 for L2, 21..28 for L3 and 17..28 for the share.
 This exercises 1,376,256,000 selections without running foreign ISA kernels.
-For each configuration it also builds the assembly ranges for `copy_no`
-and `copy_of` and checks both ends of classes 9 through 63. Each family
-keeps its fourth pointer and third cut outside the 408-byte table.
-It does not cover arbitrary cache sizes or inconsistent CPU feature masks
+For each configuration it also builds the assembly ranges for `copy_no`,
+`copy_of`, `copy_ob` and `fill` and checks both ends of classes 9 through 63.
+For `chr` it checks classes 4 through 63. This includes every class that
+the range builder skips between rule thresholds.
+The 408-byte public table holds three ranges per family. Additional ranges
+for `copy_no`, `copy_of` and EVEX512 `fill` use private storage. Without FSRM
+the check verifies that fill dispatch still uses the first three ranges
+even when the picker predicts additional transitions. The grid excludes
+arbitrary cache sizes and inconsistent CPU feature masks
 
 `proof_large` exercises the public memory operations with a 4 GiB buffer
 and a binary needle ending at the last accessible byte. Its middle blocks
-alias each other to keep the test small. It checks fills of 0 through
-4097 bytes and tests all 64 destination alignments for each length from
-513 through 4097. It also checks both zeroing wrappers for lengths 0 through 2049 and
+alias each other to keep the test small. A separate mapping checks fills
+one byte below, at and one byte above 8 KiB, 16 KiB, 4 MiB, 8 MiB and
+16 MiB against a guard page. Before and after the dispatch constructor it
+checks `strlen`, `strcmp`, `strcat` and the arguments that `strlcpy`,
+`strlcat` and `strncat` keep across internal calls to `strlen`.
+It also replaces the public slots for `strlen`, `strnlen`, `strcmp` and
+`memchr` with test functions and verifies that the entry points call them.
+At a protected page it tests bounded scans with and without a terminator,
+and `strlcpy` and `strlcat` with source lengths 0 through 321 and capacities
+from zero through three bytes beyond the source length.
+For `strncat` the destination ends immediately before a guard page.
+The cases include a source with no terminator in the readable range,
+zero length, truncation and a limit of `SIZE_MAX` on a terminated source.
+It also tests `memcpy`, `mempcpy`, `memmove` and overlapping `bcopy`
+for every length from 0 to 65, including the initial SSE2 path.
+With matching page offsets, it also checks the 64 KiB SSE2 threshold
+and all eight remainders for `rep movsq` before dispatch. It moves the same
+data one page in both directions to exercise the separate overlap paths.
+For `strcspn` it places both terminators
+next to guard pages and checks every match position and the no-match case
+for strings up to 129 bytes and reject sets up to 33 bytes.
+It checks fills of 0 through 4097 bytes
+and tests all 64 destination alignments for each length from 513 through
+4097. It also checks both zeroing wrappers for lengths 0 through 4097 and
 overlapping moves of 512 through 1088 bytes in both
 directions at a protected page boundary. It checks `memcpy`, `mempcpy` and
 `memmove` with the destination 4 GiB plus 0, 1, 63, 64, 65, 127, 128,
 255, 256 or 257 bytes above the source at all 64 destination alignments.
 It also tests those copies and `bcopy` for lengths 0 through 1025 at a guard page, including both
 directions of overlap for `bcopy` with offsets 0 through 65.
-For lengths 0 through 65 and 513 through 1025 it tests both directions
-of `memmove` with offsets 1 through 63.
+For lengths 0 through 65, 127 through 129, 255 through 257 and 511
+through 1025 it tests both directions of `memmove` with offsets 1 through 63.
 For disjoint copies it checks lengths one byte below, at and one byte above
-4 KiB, 8 KiB, 1 MiB, 2 MiB and 4 MiB with a guard page after either buffer.
+4 KiB, 8 KiB, 16 KiB, 64 KiB, 256 KiB, 512 KiB, 1 MiB, 2 MiB and 4 MiB with a
+guard page after either buffer. Additional cases around 8 and 64 KiB
+exercise the 512-byte lookahead with page offset differences of 0, 1,
+63, 64, 511, 512, 513 and 4095 bytes. For copies of 8192 and 65535 bytes
+with matching page offsets, it leaves 1 through 63 bytes between each
+buffer and its guard page and checks that the bytes after the destination
+remain intact. Overlapping moves in both directions also run just below,
+at and just above the 16 KiB alignment threshold.
+The string tests check `strlen`, `strcpy`, `strcat` and `strcmp` for
+source lengths 0 through 128 with the source terminator up to 64 bytes
+from the guard page and the destination terminator at the last accessible
+byte or 64 bytes earlier. They compare the two strings for equality,
+then shorten the nonempty copy by one byte and compare in both directions.
 The last 6 MiB of each mapping have distinct storage.
-For `memcmp` it moves the first mismatch across each test length and
-checks both argument orders with an opposite mismatch at the last byte
+For `memcmp` it checks zero length at the guard pages, every length from
+1 through 129 and sizes around 256, 512 and 1024. It moves the first
+mismatch across each buffer and checks both argument orders with an
+opposite mismatch at the last byte
 
 Native replay and symbolic proofs cover the individual kernels separately
+
+The `memcmp` replay generator places one input at the end of the buffer
+and varies the other input's alignment. It tests equal buffers and
+changes one byte at the start, the end or a random position. Lengths
+around 32 and 64 exercise the two masked YMM comparisons on EVEX512.
+The emulator models `kshiftrq` for the second load mask and `kunpckdq`
+for combining the low 32 bits of each equality mask
 
 `prove_symbolic` runs `proof_check_assembly`, links the assembly archive with `ld.lld`,
 checks the proof targets and runs all cases in `targets.SMOKE` through
@@ -55,23 +102,41 @@ cases include bounded checks, individual alignments and unbounded proofs
 by induction. See `targets.py` for the precise scope of each case.
 
 The `entry_memcpy` and `entry_memmove` proofs check reads against the source
-range for lengths up to 64 bytes, including zero. For `memmove` the symbolic
-dispatch slot covers both the fallback path and the EVEX512 copy with
-scalar ends and a masked middle. For 33 through 64 bytes both proofs leave
-the low byte of `chosen_cfg.needs` symbolic to check the shared SSE2 and
-EVEX paths, including overlap for `memmove`. Above 64 bytes each entry must
+range for lengths up to 64 bytes, including zero. Both proofs leave the low
+byte of `chosen_cfg.masked_copy_width` symbolic to check all paths,
+including overlap for `memmove`. The masked middle with scalar endpoints
+covers 1 through 64 bytes for EVEX512 and 1 through 32 bytes for EVEX and
+EVEX_JCC.
+Above 64 bytes each entry must
 pass the original pointers and length to its own dispatch slot
+
+The proofs of the selected implementations require more than 512 bytes
+for jumps to the copy and fill kernels. This matches the lower bound of
+size class 9. The smoke tests prove the EVEX512 forward copy and fill
+loops by induction with that lower bound and symbolic alignment
 
 The page test copies 0 through 64 bytes from the first byte after a
 protected page to a range ending just before another protected page
 
-`dev/lab/check_dispatch.py` checks the AVX512 flag of each selected
-bundle against the input CPU flags
+`dev/lab/check_dispatch.py` checks the AVX512 flag and masked copy
+width of each selected bundle against the input CPU flags
+
+The `strpbrk`, `strsep`, `strtok` and `strtok_r` wrappers call
+through the `strcspn` slot. The tokenizers also use the `strspn` slot.
+The prover recognizes a call through a span slot only when the public
+entry starts with an unconditional jump through the same address.
+Both operands must be 8-byte RIP-relative references without a segment
+override. The model pushes the return address of the original call and
+uses the entry contract, including its register preservation rules.
+The dependency check still covers every implementation in the table.
+The two smoke cases for each tokenizer cover an initial string and
+a null argument that resumes the scan
 
 The `derived_mempcpy` and `derived_bcopy` proofs explore
 the initial `mempcpy` slot and each distinct target in the seven linked
-dispatch entries. They check the active bytes of masked reads against
-the source range
+dispatch entries. The symbolic low byte of `chosen_cfg.needs` covers both
+the EVEX short path and its fallback for each target. The proofs check
+the active bytes of masked reads against the source range
 
 For disjoint copies above 512 bytes the EVEX512 checks follow both inline
 `rep movsb` paths, including the saved first cache line for unaligned destinations.
@@ -92,21 +157,26 @@ before the final fence. The return check includes both ranges and the
 stores outside the loop. Indirect jumps
 through `copy_ob` still require backward overlap.
 The AVX2 and EVEX backward loops copy 256 bytes per iteration. Their
-smoke checks cover 513 through 1024 bytes with a 64-byte aligned source
+smoke checks cover 513 through 1024 bytes with a 64-byte aligned destination
 
-The `memset_evex512` check covers the unrolled stores through 2048 bytes
+The `memset_evex512` check covers the unrolled stores through 4096 bytes
 and the inline `fill_rep` path above that size. The latter writes the
 last 64 bytes before `rep stosb` fills up to the last cache line boundary
 
 For transfers to a kernel the proofs check the arguments against its
-contract. The separate check for `copy_ob_loop_evex512`
-covers lengths 513 through 640 with a 64-byte aligned source.
-To prove the loop for every length
-above 512 with that alignment, run
+contract. The smoke checks for the EVEX512 forward and backward
+loops cover every length above 512 with symbolic pointer alignment.
+For 513 through 1024 bytes they check the shared path that loads
+both ends before the first store.
+When the loop aligns the source, the destination pointer depends on both
+addresses. If the detector cannot identify a frontier from the destination
+alone, it tries the lowest store of the iteration. The proof still checks
+the write window, coverage and values. To prove the loop for every length
+above 512 and all alignments in one symbolic class, run
 
 ```fish
 python3 dev/proof/prove.py --elf .build/proof/libstr.elf \
-    --func copy_ob_loop_evex512 --spec copy_ob --induct --class-lo 9 --align 0
+    --func copy_ob_loop_evex512 --spec copy_ob --induct --class-lo 9 --classes 1
 ```
 
 `prove_asm` runs the machine-code checks and compares the emulator with
@@ -253,9 +323,9 @@ The AVX2 `strcspn` implementation can pass the remaining text to
 `truffle_scan32` after the initial block comparisons. For sets of 17 to 32
 bytes it tries four aligned blocks after the head. For shorter sets it
 uses special cases or the bundle's `scan_tables` threshold. The AVX2 and
-EVEX bundles use the SSE4.2 implementation of `strspn`, which has no such
-dependency. The separate proofs avoid exploring the scan loop for every
-set length at every call site.
+EVEX implementations of `strspn` can also pass the remaining text to
+`truffle_scan32`. The separate proofs avoid exploring the scan loop
+for every set length at every call site.
 
 1. `truffle_scan` works for arbitrary tables and both values of `members`.
    The proof takes membership from the corresponding table bit and proves
@@ -290,6 +360,14 @@ bytes equal). The first blocks are then one class of seconds to minutes
 seconds to minutes. Mutants: a size test moved (memset 112, memmove 48,
 memcmp 112), strlen's a off its 16-byte boundary, memchr's n not less
 what it scanned.
+
+For `memcmp_large`, a chain of conditional moves can select the vector
+containing the first mismatch. After checking memory accesses and the
+ABI, the prover splits the returned byte index into cases. Both outcomes
+of each choice are checked under their respective conditions. At the
+depth limit the remaining expression is checked as a whole. For a bit
+scan the equality check uses each possible byte offset in priority order,
+including the final value for an empty mask.
 
 The alignment loop of `chr_loop_evex512` advances one vector at a time.
 Its pointer can pass the end of the buffer before the next loop guard.
@@ -388,10 +466,17 @@ dir/<func>-<spec>-<classes>-<align>[-p<prefix>].txt: its time, the paths closed,
 obligations, the loops generalized, the ways each walk under way has
 still to take, where it is, the checking threads' backlog.
 
-`run.py` proves a configuration's copy of a function once: the same
-instructions, branch targets, callees' names and constants read (and the
-same tzcnt) are the same machine to the prover. It hands the jobs out as
-the hosts' slots free up, the longest specs first.
+`run.py` shares a proof across copies of a function with matching
+instructions, branch targets, callees, constants and contracts.
+A caller can rely on a register left untouched along every path through
+a callee. The key records each contracted target and its preserved
+registers, including targets reached through span slots. Changing which
+registers a callee writes can therefore invalidate a caller's certificate.
+For RIP-relative references to writable objects the key also includes
+the object and offset. For example, the feature bits and the masked copy
+width start at zero but correspond to different inputs. Segment overrides
+and the NOTRACK prefix also distinguish references. The longest jobs go
+first as slots on the hosts become available.
 
 A load's or a store's bounds are asked first on what the path says of the
 addresses alone, its conditions that read memory (the bytes compared
@@ -491,8 +576,9 @@ before any NUL of its string, memchr's at or before the bounded object's
 stop, or none and the stop at n (two ways), strspn's and strcspn's at or
 before the NUL with the byte there out of the set (in it, or the NUL), the
 set a predicate of its 256 bytes; memcpy's bytes the destination's from
-then on, the objects apart and the ranges inside what each allows. A jump
-to an entry (bzero, bcmp) is checked for its arguments.
+then on, the objects apart and the ranges inside what each allows. For
+`bcmp` and `bzero` a jump through the table must use the `memcmp` and
+`memset` slots respectively, with the arguments of the definition.
 memmem and strstr are not proved: two-way's skips rest on the critical
 factorization theorem, which no invariant the walk finds carries; they are
 tested on every needle and haystack of small alphabets, plainly and past
@@ -500,15 +586,15 @@ the scan's budget, and on periodic needles. Mutants (strlcpy's k to n,
 strnlen's answer + 1, strsep without its NUL, strncat's NUL a byte late, strtok_r's token a byte late, bzero with ones,
 strlcat's answer + 1) are refuted in a second each.
 
-For `strlcpy`, the first 16 bytes before the source terminator must be
-nonzero. A 16-byte head load may read past the terminator within the
-same page. On the long path the caller must prove that the argument to
-`strlen` has not advanced beyond the first NUL, then the contract gives
-the remaining length
+The `strlcpy` and `strlcat` proofs require `strlen` to start at the source.
+For `strncat` it must start at the destination. The proofs check that each `memcpy` stays in
+both objects and that the trailing NUL lands at the right position
+for a full or a truncated copy. With no space left, the destination
+must remain unchanged
 
-The symbolic machine reads runtime thresholds inside `str_table` and the
-two private copy cuts as unknown bytes, allowing every possible size
-decision. Concrete replay reads the
+The symbolic machine reads runtime thresholds inside `str_table` and
+the four private thresholds for copy and fill as unknown bytes, allowing
+every possible size decision. Concrete replay reads the
 initialized table. Other writable data such as `strtok_last` stays in the
 symbolic memory model
 

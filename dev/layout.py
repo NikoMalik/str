@@ -17,4 +17,4 @@ TABLE, TABLE_SIZE = _place([*((s, 8, 1, True) for s in SLOTS), *((f, 8, REGIMES,
                             *((f + '_cut', 8, CUTS, False) for f in FAMILIES), ('scan_tables', 8, 1, False)])
 BUNDLE, BUNDLE_SIZE = _place([*((s, 8, 1, True) for s in SLOTS), ('scan_tables', 8, 1, False),
                               ('cmp_fixed', 8, 1, True), ('chr_fixed', 8, 1, True)], 16)
-BUNDLE = [('name', 0, 8, 1, False), ('needs', 8, 4, 1, False), *BUNDLE]
+BUNDLE = [('name', 0, 8, 1, False), ('needs', 8, 4, 1, False), ('masked_copy_width', 12, 4, 1, False), *BUNDLE]

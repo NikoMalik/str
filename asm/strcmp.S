@@ -1,76 +1,53 @@
-.subsection 7
-.balign 64, 0xcc
-.globl str_strcmp
-.type str_strcmp, @function
-str_strcmp:
-    jmp qword ptr [rip + .Lslot_strcmp]
-.size str_strcmp, . - str_strcmp
+/* Read two vectors from each string only if both windows fit.
+   Equal bytes survive the AND. A mismatch or a NUL gives a zero byte. */
+.macro strcmp_entry_sse2 bundle
+.type \bundle\().strcmp_sse2, @function
+\bundle\().strcmp_sse2:
+    mov eax, edi
+    mov ecx, esi
+    and eax, 4095
+    and ecx, 4095
+    cmp eax, ecx
+    cmovb eax, ecx
+    cmp eax, 4064
+    ja strcmp_tail_sse2
+    pxor xmm4, xmm4
+    movdqu xmm0, xmmword ptr [rdi]
+    movdqu xmm1, xmmword ptr [rsi]
+    movdqu xmm2, xmmword ptr [rdi + 16]
+    movdqu xmm3, xmmword ptr [rsi + 16]
+    pcmpeqb xmm1, xmm0
+    pcmpeqb xmm3, xmm2
+    pand xmm0, xmm1
+    pand xmm2, xmm3
+    pcmpeqb xmm0, xmm4
+    pcmpeqb xmm2, xmm4
+    pmovmskb ecx, xmm0
+    pmovmskb edx, xmm2
+    shl edx, 16
+    or ecx, edx
+    je .L\bundle\().strcmp_sse2_long
+    tzcnt ecx, ecx
+    movzx eax, byte ptr [rdi + rcx]
+    movzx ecx, byte ptr [rsi + rcx]
+    sub eax, ecx
+    ret
+.L\bundle\().strcmp_sse2_long:
+    add rdi, 32
+    add rsi, 32
+    jmp strcmp_tail_sse2
+.size \bundle\().strcmp_sse2, . - \bundle\().strcmp_sse2
+.endm
 
 .subsection 14
 .balign 64, 0xcc
 .space 32, 0xcc
-.type base.strcmp_sse2, @function
-base.strcmp_sse2:
-    mov eax, edi
-    or eax, esi
-    and eax, 4095
-    cmp eax, 4080
-    ja .Lbase.strcmp_sse2_0
-    pxor xmm2, xmm2
-    movdqu xmm1, xmmword ptr [rdi]
-    movdqu xmm0, xmmword ptr [rsi]
-    pcmpeqb xmm0, xmm1
-    pmovmskb ecx, xmm0
-    xor ecx, 0xffff
-    pcmpeqb xmm1, xmm2
-    pmovmskb eax, xmm1
-    or ecx, eax
-    je .Lbase.strcmp_sse2_1
-    tzcnt ecx, ecx
-    movzx eax, byte ptr [rdi + rcx]
-    movzx ecx, byte ptr [rsi + rcx]
-    sub eax, ecx
-    ret
-.Lbase.strcmp_sse2_0:
-    jmp strcmp_tail_sse2
-.Lbase.strcmp_sse2_1:
-    add rdi, 16
-    add rsi, 16
-    jmp .Lbase.strcmp_sse2_0
-.size base.strcmp_sse2, . - base.strcmp_sse2
+strcmp_entry_sse2 base
 
 .subsection 26
 .balign 64, 0xcc
 .space 32, 0xcc
-.type sse42.strcmp_sse2, @function
-sse42.strcmp_sse2:
-    mov eax, edi
-    or eax, esi
-    and eax, 4095
-    cmp eax, 4080
-    ja .Lsse42.strcmp_sse2_0
-    pxor xmm2, xmm2
-    movdqu xmm1, xmmword ptr [rdi]
-    movdqu xmm0, xmmword ptr [rsi]
-    pcmpeqb xmm0, xmm1
-    pmovmskb ecx, xmm0
-    xor ecx, 0xffff
-    pcmpeqb xmm1, xmm2
-    pmovmskb eax, xmm1
-    or ecx, eax
-    je .Lsse42.strcmp_sse2_1
-    tzcnt ecx, ecx
-    movzx eax, byte ptr [rdi + rcx]
-    movzx ecx, byte ptr [rsi + rcx]
-    sub eax, ecx
-    ret
-.Lsse42.strcmp_sse2_0:
-    jmp strcmp_tail_sse2
-.Lsse42.strcmp_sse2_1:
-    add rdi, 16
-    add rsi, 16
-    jmp .Lsse42.strcmp_sse2_0
-.size sse42.strcmp_sse2, . - sse42.strcmp_sse2
+strcmp_entry_sse2 sse42
 
 .subsection 38
 .balign 64, 0xcc
@@ -78,102 +55,73 @@ sse42.strcmp_sse2:
 .type avx2.strcmp_avx2, @function
 avx2.strcmp_avx2:
     mov ecx, edi
-    or ecx, esi
+    mov eax, esi
     and ecx, 4095
-    cmp ecx, 4064
-    ja .Lavx2.strcmp_avx2_2
-    vpxor xmm3, xmm3, xmm3
-    vmovdqu xmm1, xmmword ptr [rdi]
-    vpcmpeqb xmm2, xmm1, xmm3
-    vpcmpeqb xmm1, xmm1, xmmword ptr [rsi]
-    vpandn xmm1, xmm2, xmm1
-    vpmovmskb eax, xmm1
-    xor eax, 0xffff
-    je .Lavx2.strcmp_avx2_3
-.Lavx2.strcmp_avx2_0:
-    tzcnt ecx, eax
-.Lavx2.strcmp_avx2_1:
+    and eax, 4095
+    cmp eax, ecx
+    cmovb eax, ecx
+    cmp eax, 4064
+    ja strcmp_tail_avx2
+    vpxor xmm0, xmm0, xmm0
+    vmovdqu ymm1, ymmword ptr [rdi]
+    vpcmpeqb ymm2, ymm1, ymm0
+    vpcmpeqb ymm1, ymm1, ymmword ptr [rsi]
+    vpandn ymm1, ymm2, ymm1
+    vpmovmskb edx, ymm1
+    inc edx
+    je .Lavx2.strcmp_avx2_0
+    tzcnt ecx, edx
     movzx eax, byte ptr [rdi + rcx]
     movzx ecx, byte ptr [rsi + rcx]
     sub eax, ecx
+    vzeroupper
     ret
-.Lavx2.strcmp_avx2_2:
-    cmp ecx, 4080
-    ja .Lavx2.strcmp_avx2_4
-    vpxor xmm2, xmm2, xmm2
-    vmovdqu xmm1, xmmword ptr [rdi]
-    vpcmpeqb xmm0, xmm1, xmmword ptr [rsi]
-    vpmovmskb eax, xmm0
-    xor eax, 0xffff
-    vpcmpeqb xmm0, xmm1, xmm2
-    vpmovmskb ecx, xmm0
-    or eax, ecx
-    jne .Lavx2.strcmp_avx2_0
-    jmp .Lavx2.strcmp_avx2_5
-.Lavx2.strcmp_avx2_3:
-    vmovdqu xmm1, xmmword ptr [rdi + 16]
-    vpcmpeqb xmm2, xmm1, xmm3
-    vpcmpeqb xmm1, xmm1, xmmword ptr [rsi + 16]
-    vpandn xmm1, xmm2, xmm1
-    vpmovmskb eax, xmm1
-    xor eax, 0xffff
-    je .Lavx2.strcmp_avx2_6
-    tzcnt eax, eax
-    lea rcx, [rax + 16]
-    jmp .Lavx2.strcmp_avx2_1
-.Lavx2.strcmp_avx2_4:
-    jmp strcmp_tail_avx2
-.Lavx2.strcmp_avx2_5:
-    add rdi, 16
-    add rsi, 16
-    jmp .Lavx2.strcmp_avx2_4
-.Lavx2.strcmp_avx2_6:
-    cmp ecx, 3968
-    ja .Lavx2.strcmp_avx2_8
-    vpxor xmm0, xmm0, xmm0
+.Lavx2.strcmp_avx2_0:
+    cmp eax, 3968
+    ja .Lavx2.strcmp_avx2_2
     vmovdqu ymm1, ymmword ptr [rdi + 32]
     vpcmpeqb ymm2, ymm1, ymm0
     vpcmpeqb ymm1, ymm1, ymmword ptr [rsi + 32]
     vpandn ymm1, ymm2, ymm1
     vpmovmskb eax, ymm1
     inc eax
-    je .Lavx2.strcmp_avx2_9
+    je .Lavx2.strcmp_avx2_3
     tzcnt eax, eax
     lea rcx, [rax + 32]
-.Lavx2.strcmp_avx2_7:
+.Lavx2.strcmp_avx2_1:
     movzx eax, byte ptr [rdi + rcx]
     movzx ecx, byte ptr [rsi + rcx]
     sub eax, ecx
     vzeroupper
     ret
-.Lavx2.strcmp_avx2_8:
+.Lavx2.strcmp_avx2_2:
+    vzeroupper
     add rsi, 32
-    lea rcx, [rdi + 32]
-    mov rdi, rcx
+    add rdi, 32
     jmp strcmp_tail_avx2
-.Lavx2.strcmp_avx2_9:
+.Lavx2.strcmp_avx2_3:
     vmovdqu ymm1, ymmword ptr [rdi + 64]
     vpcmpeqb ymm2, ymm1, ymm0
     vpcmpeqb ymm1, ymm1, ymmword ptr [rsi + 64]
     vpandn ymm1, ymm2, ymm1
     vpmovmskb eax, ymm1
     inc eax
-    je .Lavx2.strcmp_avx2_10
+    je .Lavx2.strcmp_avx2_4
     tzcnt eax, eax
     lea rcx, [rax + 64]
-    jmp .Lavx2.strcmp_avx2_7
-.Lavx2.strcmp_avx2_10:
+    jmp .Lavx2.strcmp_avx2_1
+.Lavx2.strcmp_avx2_4:
     vmovdqu ymm1, ymmword ptr [rdi + 96]
     vpcmpeqb ymm0, ymm1, ymm0
     vpcmpeqb ymm1, ymm1, ymmword ptr [rsi + 96]
     vpandn ymm0, ymm0, ymm1
     vpmovmskb eax, ymm0
     inc eax
-    je .Lavx2.strcmp_avx2_11
+    je .Lavx2.strcmp_avx2_5
     tzcnt eax, eax
     lea rcx, [rax + 96]
-    jmp .Lavx2.strcmp_avx2_7
-.Lavx2.strcmp_avx2_11:
+    jmp .Lavx2.strcmp_avx2_1
+.Lavx2.strcmp_avx2_5:
     lea rcx, [rdi + 128]
     and rcx, -32
     mov rax, rcx
@@ -190,103 +138,73 @@ avx2.strcmp_avx2:
 .type avx2_jcc.strcmp_avx2_jcc, @function
 avx2_jcc.strcmp_avx2_jcc:
     mov ecx, edi
-    or ecx, esi
+    mov eax, esi
     and ecx, 4095
-    cmp ecx, 4064
-    ja .Lavx2_jcc.strcmp_avx2_jcc_2
-    vpxor xmm3, xmm3, xmm3
-    vmovdqu xmm1, xmmword ptr [rdi]
-    vpcmpeqb xmm2, xmm1, xmm3
-    vpcmpeqb xmm1, xmm1, xmmword ptr [rsi]
-    vpandn xmm1, xmm2, xmm1
-    vpmovmskb eax, xmm1
-    xor eax, 0xffff
-    je .Lavx2_jcc.strcmp_avx2_jcc_3
-.Lavx2_jcc.strcmp_avx2_jcc_0:
-    tzcnt ecx, eax
-.Lavx2_jcc.strcmp_avx2_jcc_1:
+    and eax, 4095
+    cmp eax, ecx
+    cmovb eax, ecx
+    cmp eax, 4064
+    ja jcc.strcmp_tail_avx2
+    vpxor xmm0, xmm0, xmm0
+    vmovdqu ymm1, ymmword ptr [rdi]
+    vpcmpeqb ymm2, ymm1, ymm0
+    vpcmpeqb ymm1, ymm1, ymmword ptr [rsi]
+    vpandn ymm1, ymm2, ymm1
+    vpmovmskb edx, ymm1
+    inc edx
+    je .Lavx2_jcc.strcmp_avx2_jcc_0
+    tzcnt ecx, edx
     movzx eax, byte ptr [rdi + rcx]
     movzx ecx, byte ptr [rsi + rcx]
     sub eax, ecx
-    .balign 32
+    vzeroupper
     ret
-.Lavx2_jcc.strcmp_avx2_jcc_2:
-    cmp ecx, 4080
-    ja .Lavx2_jcc.strcmp_avx2_jcc_4
-    vpxor xmm2, xmm2, xmm2
-    vmovdqu xmm1, xmmword ptr [rdi]
-    vpcmpeqb xmm0, xmm1, xmmword ptr [rsi]
-    vpmovmskb eax, xmm0
-    xor eax, 0xffff
-    vpcmpeqb xmm0, xmm1, xmm2
-    vpmovmskb ecx, xmm0
-    or eax, ecx
-    jne .Lavx2_jcc.strcmp_avx2_jcc_0
-    jmp .Lavx2_jcc.strcmp_avx2_jcc_5
-.Lavx2_jcc.strcmp_avx2_jcc_3:
-    vmovdqu xmm1, xmmword ptr [rdi + 16]
-    vpcmpeqb xmm2, xmm1, xmm3
-    vpcmpeqb xmm1, xmm1, xmmword ptr [rsi + 16]
-    vpandn xmm1, xmm2, xmm1
-    vpmovmskb eax, xmm1
-    xor eax, 0xffff
-    je .Lavx2_jcc.strcmp_avx2_jcc_6
-    tzcnt eax, eax
-    lea rcx, [rax + 16]
-    jmp .Lavx2_jcc.strcmp_avx2_jcc_1
-.Lavx2_jcc.strcmp_avx2_jcc_4:
-    jmp jcc.strcmp_tail_avx2
-.Lavx2_jcc.strcmp_avx2_jcc_5:
-    add rdi, 16
-    add rsi, 16
-    jmp .Lavx2_jcc.strcmp_avx2_jcc_4
-.Lavx2_jcc.strcmp_avx2_jcc_6:
-    cmp ecx, 3968
-    ja .Lavx2_jcc.strcmp_avx2_jcc_8
-    vpxor xmm0, xmm0, xmm0
+.Lavx2_jcc.strcmp_avx2_jcc_0:
+    cmp eax, 3968
+    ja .Lavx2_jcc.strcmp_avx2_jcc_2
     vmovdqu ymm1, ymmword ptr [rdi + 32]
     vpcmpeqb ymm2, ymm1, ymm0
     vpcmpeqb ymm1, ymm1, ymmword ptr [rsi + 32]
     vpandn ymm1, ymm2, ymm1
     vpmovmskb eax, ymm1
     inc eax
-    je .Lavx2_jcc.strcmp_avx2_jcc_9
+    je .Lavx2_jcc.strcmp_avx2_jcc_3
     tzcnt eax, eax
     lea rcx, [rax + 32]
-.Lavx2_jcc.strcmp_avx2_jcc_7:
+.Lavx2_jcc.strcmp_avx2_jcc_1:
     movzx eax, byte ptr [rdi + rcx]
     movzx ecx, byte ptr [rsi + rcx]
     sub eax, ecx
     vzeroupper
     ret
-.Lavx2_jcc.strcmp_avx2_jcc_8:
+.Lavx2_jcc.strcmp_avx2_jcc_2:
+    vzeroupper
     add rsi, 32
-    lea rcx, [rdi + 32]
-    mov rdi, rcx
+    add rdi, 32
     jmp jcc.strcmp_tail_avx2
-.Lavx2_jcc.strcmp_avx2_jcc_9:
+.Lavx2_jcc.strcmp_avx2_jcc_3:
     vmovdqu ymm1, ymmword ptr [rdi + 64]
     vpcmpeqb ymm2, ymm1, ymm0
     vpcmpeqb ymm1, ymm1, ymmword ptr [rsi + 64]
     vpandn ymm1, ymm2, ymm1
     vpmovmskb eax, ymm1
     inc eax
-    je .Lavx2_jcc.strcmp_avx2_jcc_10
+    je .Lavx2_jcc.strcmp_avx2_jcc_4
     tzcnt eax, eax
     lea rcx, [rax + 64]
-    jmp .Lavx2_jcc.strcmp_avx2_jcc_7
-.Lavx2_jcc.strcmp_avx2_jcc_10:
+    jmp .Lavx2_jcc.strcmp_avx2_jcc_1
+.Lavx2_jcc.strcmp_avx2_jcc_4:
     vmovdqu ymm1, ymmword ptr [rdi + 96]
     vpcmpeqb ymm0, ymm1, ymm0
     vpcmpeqb ymm1, ymm1, ymmword ptr [rsi + 96]
     vpandn ymm0, ymm0, ymm1
     vpmovmskb eax, ymm0
     inc eax
-    je .Lavx2_jcc.strcmp_avx2_jcc_11
+    je .Lavx2_jcc.strcmp_avx2_jcc_5
     tzcnt eax, eax
     lea rcx, [rax + 96]
-    jmp .Lavx2_jcc.strcmp_avx2_jcc_7
-.Lavx2_jcc.strcmp_avx2_jcc_11:
+    jmp .Lavx2_jcc.strcmp_avx2_jcc_1
+.Lavx2_jcc.strcmp_avx2_jcc_5:
     lea rcx, [rdi + 128]
     and rcx, -32
     mov rax, rcx
@@ -297,220 +215,16 @@ avx2_jcc.strcmp_avx2_jcc:
     jmp jcc.strcmp_tail_avx2
 .size avx2_jcc.strcmp_avx2_jcc, . - avx2_jcc.strcmp_avx2_jcc
 
-.subsection 62
-.balign 64, 0xcc
-.space 32, 0xcc
-.type evex.strcmp_evex512, @function
-evex.strcmp_evex512:
-    mov ecx, edi
-    or ecx, esi
-    and ecx, 4095
-    cmp ecx, 4064
-    ja .Levex.strcmp_evex512_1
-    vmovdqu64 ymm16, ymmword ptr [rdi]
-    vptestmb k1, ymm16, ymm16
-    vpcmpeqb k0{k1}, ymm16, ymmword ptr [rsi]
-    kmovd eax, k0
-    inc eax
-    je .Levex.strcmp_evex512_2
-    tzcnt ecx, eax
-.Levex.strcmp_evex512_0:
-    movzx eax, byte ptr [rdi + rcx]
-    movzx ecx, byte ptr [rsi + rcx]
-    sub eax, ecx
-    ret
-.Levex.strcmp_evex512_1:
-    mov eax, edi
-    and eax, 4095
-    mov ecx, 4096
-    mov rdx, rcx
-    sub rdx, rax
-    mov eax, esi
-    and eax, 4095
-    sub rcx, rax
-    cmp rdx, rcx
-    cmovb rcx, rdx
-    mov eax, 32
-    cmp rcx, 32
-    cmovb rax, rcx
-    mov ecx, 0xffffffff
-    bzhi ecx, ecx, eax
-    kmovd k2, ecx
-    vmovdqu8 ymm17{k2}{z}, ymmword ptr [rdi]
-    vptestmb k1, ymm17, ymm17
-    vmovdqu8 ymm16{k2}{z}, ymmword ptr [rsi]
-    vpcmpeqb k0{k1}, ymm17, ymm16
-    kmovd ecx, k0
-    inc ecx
-    je .Levex.strcmp_evex512_3
-    tzcnt ecx, ecx
-    cmp rcx, rax
-    jae .Levex.strcmp_evex512_3
-    jmp .Levex.strcmp_evex512_0
-.Levex.strcmp_evex512_2:
-    cmp ecx, 3872
-    ja .Levex.strcmp_evex512_4
-    vmovdqu64 zmm16, zmmword ptr [rdi + 32]
-    vptestmb k1, zmm16, zmm16
-    vpcmpeqb k0{k1}, zmm16, zmmword ptr [rsi + 32]
-    kmovq rax, k0
-    inc rax
-    je .Levex.strcmp_evex512_6
-    tzcnt rax, rax
-    lea rcx, [rax + 32]
-    jmp .Levex.strcmp_evex512_0
-.Levex.strcmp_evex512_3:
-    lea rsi, [rsi + rax]
-    lea rdi, [rdi + rax]
-    jmp evex.strcmp_evex512
-.Levex.strcmp_evex512_4:
-    add rsi, 32
-    lea rcx, [rdi + 32]
-.Levex.strcmp_evex512_5:
-    mov rdi, rcx
-    jmp strcmp_tail_evex512
-.Levex.strcmp_evex512_6:
-    vmovdqu64 zmm16, zmmword ptr [rdi + 96]
-    vptestmb k1, zmm16, zmm16
-    vpcmpeqb k0{k1}, zmm16, zmmword ptr [rsi + 96]
-    kmovq rax, k0
-    inc rax
-    je .Levex.strcmp_evex512_7
-    tzcnt rax, rax
-    lea rcx, [rax + 96]
-    jmp .Levex.strcmp_evex512_0
-.Levex.strcmp_evex512_7:
-    vmovdqu64 zmm16, zmmword ptr [rdi + 160]
-    vptestmb k1, zmm16, zmm16
-    vpcmpeqb k0{k1}, zmm16, zmmword ptr [rsi + 160]
-    kmovq rax, k0
-    inc rax
-    je .Levex.strcmp_evex512_8
-    tzcnt rax, rax
-    lea rcx, [rax + 160]
-    jmp .Levex.strcmp_evex512_0
-.Levex.strcmp_evex512_8:
-    lea rcx, [rdi + 224]
-    and rcx, -64
-    mov rax, rcx
-    sub rax, rdi
-    lea rsi, [rsi + rax]
-    {disp32} jmp .Levex.strcmp_evex512_5
-.size evex.strcmp_evex512, . - evex.strcmp_evex512
-
-.subsection 74
-.balign 64, 0xcc
-.space 32, 0xcc
-.type evex_jcc.strcmp_evex512_jcc, @function
-evex_jcc.strcmp_evex512_jcc:
-    mov ecx, edi
-    or ecx, esi
-    and ecx, 4095
-    cmp ecx, 4064
-    ja .Levex_jcc.strcmp_evex512_jcc_1
-    vmovdqu64 ymm16, ymmword ptr [rdi]
-    vptestmb k1, ymm16, ymm16
-    vpcmpeqb k0{k1}, ymm16, ymmword ptr [rsi]
-    kmovd eax, k0
-    inc eax
-    je .Levex_jcc.strcmp_evex512_jcc_2
-    tzcnt ecx, eax
-.Levex_jcc.strcmp_evex512_jcc_0:
-    movzx eax, byte ptr [rdi + rcx]
-    movzx ecx, byte ptr [rsi + rcx]
-    sub eax, ecx
-    ret
-.Levex_jcc.strcmp_evex512_jcc_1:
-    mov eax, edi
-    and eax, 4095
-    mov ecx, 4096
-    mov rdx, rcx
-    sub rdx, rax
-    mov eax, esi
-    and eax, 4095
-    sub rcx, rax
-    cmp rdx, rcx
-    cmovb rcx, rdx
-    mov eax, 32
-    cmp rcx, 32
-    cmovb rax, rcx
-    mov ecx, 0xffffffff
-    bzhi ecx, ecx, eax
-    kmovd k2, ecx
-    vmovdqu8 ymm17{k2}{z}, ymmword ptr [rdi]
-    vptestmb k1, ymm17, ymm17
-    vmovdqu8 ymm16{k2}{z}, ymmword ptr [rsi]
-    vpcmpeqb k0{k1}, ymm17, ymm16
-    kmovd ecx, k0
-    inc ecx
-    je .Levex_jcc.strcmp_evex512_jcc_3
-    tzcnt ecx, ecx
-    .balign 32
-    cmp rcx, rax
-    jae .Levex_jcc.strcmp_evex512_jcc_3
-    jmp .Levex_jcc.strcmp_evex512_jcc_0
-.Levex_jcc.strcmp_evex512_jcc_2:
-    cmp ecx, 3872
-    ja .Levex_jcc.strcmp_evex512_jcc_4
-    vmovdqu64 zmm16, zmmword ptr [rdi + 32]
-    vptestmb k1, zmm16, zmm16
-    vpcmpeqb k0{k1}, zmm16, zmmword ptr [rsi + 32]
-    kmovq rax, k0
-    inc rax
-    je .Levex_jcc.strcmp_evex512_jcc_6
-    tzcnt rax, rax
-    lea rcx, [rax + 32]
-    .balign 32
-    jmp .Levex_jcc.strcmp_evex512_jcc_0
-.Levex_jcc.strcmp_evex512_jcc_3:
-    lea rsi, [rsi + rax]
-    lea rdi, [rdi + rax]
-    jmp evex_jcc.strcmp_evex512_jcc
-.Levex_jcc.strcmp_evex512_jcc_4:
-    add rsi, 32
-    lea rcx, [rdi + 32]
-.Levex_jcc.strcmp_evex512_jcc_5:
-    mov rdi, rcx
-    .balign 32
-    jmp jcc.strcmp_tail_evex512
-.Levex_jcc.strcmp_evex512_jcc_6:
-    vmovdqu64 zmm16, zmmword ptr [rdi + 96]
-    vptestmb k1, zmm16, zmm16
-    vpcmpeqb k0{k1}, zmm16, zmmword ptr [rsi + 96]
-    kmovq rax, k0
-    inc rax
-    je .Levex_jcc.strcmp_evex512_jcc_7
-    tzcnt rax, rax
-    lea rcx, [rax + 96]
-    jmp .Levex_jcc.strcmp_evex512_jcc_0
-.Levex_jcc.strcmp_evex512_jcc_7:
-    vmovdqu64 zmm16, zmmword ptr [rdi + 160]
-    vptestmb k1, zmm16, zmm16
-    vpcmpeqb k0{k1}, zmm16, zmmword ptr [rsi + 160]
-    kmovq rax, k0
-    inc rax
-    je .Levex_jcc.strcmp_evex512_jcc_8
-    tzcnt rax, rax
-    lea rcx, [rax + 160]
-    jmp .Levex_jcc.strcmp_evex512_jcc_0
-.Levex_jcc.strcmp_evex512_jcc_8:
-    lea rcx, [rdi + 224]
-    and rcx, -64
-    mov rax, rcx
-    sub rax, rdi
-    lea rsi, [rsi + rax]
-    {disp32} jmp .Levex_jcc.strcmp_evex512_jcc_5
-.size evex_jcc.strcmp_evex512_jcc, . - evex_jcc.strcmp_evex512_jcc
-
-.subsection 86
-.balign 64, 0xcc
-.space 32, 0xcc
+.subsection 7
+evex_entry strcmp
 .type evex512.strcmp_evex512, @function
 evex512.strcmp_evex512:
     mov ecx, edi
     or ecx, esi
-    and ecx, 4095
-    cmp ecx, 4064
+    /* Shift the page offsets into the high bits for both unsigned
+       comparisons. This keeps the first CMP/JA within 32 bytes. */
+    shl ecx, 20
+    cmp ecx, 4064 << 20
     ja .Levex512.strcmp_evex512_1
     vmovdqu64 ymm16, ymmword ptr [rdi]
     vptestmb k1, ymm16, ymm16
@@ -553,7 +267,7 @@ evex512.strcmp_evex512:
     jae .Levex512.strcmp_evex512_3
     jmp .Levex512.strcmp_evex512_0
 .Levex512.strcmp_evex512_2:
-    cmp ecx, 3872
+    cmp ecx, 3872 << 20
     ja .Levex512.strcmp_evex512_4
     vmovdqu64 zmm16, zmmword ptr [rdi + 32]
     vptestmb k1, zmm16, zmm16
@@ -858,151 +572,8 @@ strcmp_tail_avx2:
     jmp .Lstrcmp_tail_avx2_4
 .size strcmp_tail_avx2, . - strcmp_tail_avx2
 
-.subsection 153
-.balign 64, 0xcc
-.space 32, 0xcc
-.type strcmp_tail_evex512, @function
-strcmp_tail_evex512:
-    mov ecx, edi
-    and ecx, 4095
-    mov eax, esi
-    and eax, 4095
-    cmp ecx, 3968
-    ja .Lstrcmp_tail_evex512_2
-    cmp eax, 3968
-    ja .Lstrcmp_tail_evex512_2
-    vmovdqu64 zmm16, zmmword ptr [rdi]
-    vptestmb k1, zmm16, zmm16
-    vpcmpeqb k0{k1}, zmm16, zmmword ptr [rsi]
-    kmovq rax, k0
-    inc rax
-    je .Lstrcmp_tail_evex512_6
-.Lstrcmp_tail_evex512_0:
-    tzcnt rcx, rax
-.Lstrcmp_tail_evex512_1:
-    movzx eax, byte ptr [rdi + rcx]
-    movzx ecx, byte ptr [rsi + rcx]
-    sub eax, ecx
-    ret
-    .balign 16
-.Lstrcmp_tail_evex512_2:
-    mov r8d, edi
-    and r8d, 63
-    jne .Lstrcmp_tail_evex512_7
-    mov eax, edi
-    and eax, 4095
-    mov ecx, 4096
-    mov rdx, rcx
-    sub rdx, rax
-    mov eax, esi
-    and eax, 4095
-    sub rcx, rax
-    cmp rdx, rcx
-    cmovb rcx, rdx
-    cmp rcx, 256
-    jb .Lstrcmp_tail_evex512_7
-    shr rcx, 8
-    jmp .Lstrcmp_tail_evex512_4
-    .balign 32
-.Lstrcmp_tail_evex512_3:
-    dec rcx
-    je .Lstrcmp_tail_evex512_9
-    add rsi, 256
-    add rdi, 256
-.Lstrcmp_tail_evex512_4:
-    vmovdqa64 zmm25, zmmword ptr [rdi]
-    vmovdqa64 zmm24, zmmword ptr [rdi + 64]
-    vmovdqa64 zmm23, zmmword ptr [rdi + 128]
-    vmovdqa64 zmm22, zmmword ptr [rdi + 192]
-    vpxord zmm21, zmm25, zmmword ptr [rsi]
-    vpxord zmm20, zmm24, zmmword ptr [rsi + 64]
-    vpxord zmm19, zmm23, zmmword ptr [rsi + 128]
-    vpxord zmm18, zmm22, zmmword ptr [rsi + 192]
-    vpminub zmm17, zmm25, zmm24
-    vpminub zmm16, zmm23, zmm22
-    vpminub zmm17, zmm17, zmm16
-    vpord zmm16, zmm19, zmm18
-    vpternlogd zmm16, zmm20, zmm21, 254
-    vptestmb k1, zmm17, zmm17
-    vptestnmb k0{k1}, zmm16, zmm16
-    kortestq k0, k0
-    jb .Lstrcmp_tail_evex512_3
-    vptestmb k1, zmm25, zmm25
-    vptestnmb k0{k1}, zmm21, zmm21
-    kmovq rax, k0
-    inc rax
-    jne .Lstrcmp_tail_evex512_0
-    vptestmb k1, zmm24, zmm24
-    vptestnmb k0{k1}, zmm20, zmm20
-    kmovq rax, k0
-    inc rax
-    je .Lstrcmp_tail_evex512_10
-.Lstrcmp_tail_evex512_5:
-    tzcnt rax, rax
-    lea rcx, [rax + 64]
-    jmp .Lstrcmp_tail_evex512_1
-.Lstrcmp_tail_evex512_6:
-    vmovdqu64 zmm16, zmmword ptr [rdi + 64]
-    vptestmb k1, zmm16, zmm16
-    vpcmpeqb k0{k1}, zmm16, zmmword ptr [rsi + 64]
-    kmovq rax, k0
-    inc rax
-    jne .Lstrcmp_tail_evex512_5
-    mov rax, rdi
-    and rax, -64
-    sub rax, -128
-    sub rax, rdi
-    lea rsi, [rsi + rax]
-    lea rdi, [rdi + rax]
-    jmp .Lstrcmp_tail_evex512_2
-.Lstrcmp_tail_evex512_7:
-    mov ecx, 64
-    sub rcx, r8
-    mov edx, esi
-    and edx, 4095
-    mov eax, 4096
-    sub rax, rdx
-    cmp rcx, rax
-    cmovb rax, rcx
-    mov rcx, -1
-    bzhi rcx, rcx, rax
-    kmovq k2, rcx
-    vmovdqu8 zmm17{k2}{z}, zmmword ptr [rdi]
-    vptestmb k1, zmm17, zmm17
-    vmovdqu8 zmm16{k2}{z}, zmmword ptr [rsi]
-    vpcmpeqb k0{k1}, zmm17, zmm16
-    kmovq rcx, k0
-    inc rcx
-    je .Lstrcmp_tail_evex512_8
-    tzcnt rcx, rcx
-    cmp rcx, rax
-    jb .Lstrcmp_tail_evex512_1
-.Lstrcmp_tail_evex512_8:
-    lea rsi, [rsi + rax]
-    lea rdi, [rdi + rax]
-    jmp .Lstrcmp_tail_evex512_2
-.Lstrcmp_tail_evex512_9:
-    add rsi, 256
-    add rdi, 256
-    jmp .Lstrcmp_tail_evex512_2
-.Lstrcmp_tail_evex512_10:
-    vptestmb k1, zmm23, zmm23
-    vptestnmb k0{k1}, zmm19, zmm19
-    kmovq rax, k0
-    inc rax
-    je .Lstrcmp_tail_evex512_11
-    tzcnt rax, rax
-    lea rcx, [rax + 128]
-    jmp .Lstrcmp_tail_evex512_1
-.Lstrcmp_tail_evex512_11:
-    vptestmb k1, zmm22, zmm22
-    vptestnmb k0{k1}, zmm18, zmm18
-    kmovq rax, k0
-    inc rax
-    tzcnt rax, rax
-    lea rcx, [rax + 192]
-    jmp .Lstrcmp_tail_evex512_1
-.size strcmp_tail_evex512, . - strcmp_tail_evex512
+.set strcmp_tail_evex512, jcc.strcmp_tail_evex512
+
 
 .subsection 169
 .balign 64, 0xcc

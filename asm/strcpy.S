@@ -635,6 +635,19 @@ evex_jcc.strcpy_evex_jcc:
     jmp .Levex_jcc.strcpy_evex_jcc_0
 .size evex_jcc.strcpy_evex_jcc, . - evex_jcc.strcpy_evex_jcc
 
+/* RCX marks NUL bytes in ZMM16. RDX includes the first NUL and
+   all preceding bytes. Keep only the interior in the masked store. */
+.macro store_short_string dst
+    vmovd r9d, xmm16
+    shr rdx, 1
+    and rdx, -2
+    tzcnt rcx, rcx
+    kmovq k1, rdx
+    vmovdqu8 zmmword ptr [\dst]{k1}, zmm16
+    mov byte ptr [\dst], r9b
+    mov byte ptr [\dst + rcx], 0
+.endm
+
 .subsection 89
 .balign 64, 0xcc
 .space 16, 0xcc
@@ -647,15 +660,13 @@ evex512.strcpy_evex512:
     vmovdqu64 zmm16, zmmword ptr [rsi]
     vptestnmb k0, zmm16, zmm16
     kmovq rcx, k0
-    test rcx, rcx
-    je .Levex512.strcpy_evex512_1
     blsmsk rdx, rcx
+    jc .Levex512.strcpy_evex512_1
     mov eax, edi
     and eax, 4095
     cmp eax, 4032
     ja .Levex512.strcpy_evex512_2
-    kmovq k1, rdx
-    vmovdqu8 zmmword ptr [rdi]{k1}, zmm16
+    store_short_string rdi
     mov rax, rdi
     ret
 .Levex512.strcpy_evex512_0:

@@ -73,28 +73,39 @@ strlen_entry_sse2 sse42
 .macro strlen_entry_avx2 bundle, tail
 .type \bundle\().strlen_\bundle, @function
 \bundle\().strlen_\bundle:
-    mov rcx, rdi
-    and rcx, -64
     lea eax, [rdi + 64]
-    test eax, 4032
-    cmovnz rcx, rdi
     vpxor xmm1, xmm1, xmm1
-    vpcmpeqb ymm0, ymm1, ymmword ptr [rcx]
-    vpcmpeqb ymm2, ymm1, ymmword ptr [rcx + 32]
-    mov esi, edi
-    sub esi, ecx
+    test eax, 4032
+    je .Lstrlen_page\@
+    vpcmpeqb ymm0, ymm1, ymmword ptr [rdi]
+    vpcmpeqb ymm2, ymm1, ymmword ptr [rdi + 32]
     vpmovmskb eax, ymm0
     vpmovmskb edx, ymm2
     shl rdx, 32
     or rax, rdx
-    shrx rax, rax, rsi
     tzcnt rax, rax
     jc .Lstrlen_long\@
     vzeroupper
     ret
-.Lstrlen_long\@:
+.Lstrlen_page\@:
+    mov rcx, rdi
+    and rcx, -64
+    vpcmpeqb ymm0, ymm1, ymmword ptr [rcx]
+    vpcmpeqb ymm2, ymm1, ymmword ptr [rcx + 32]
+    vpmovmskb eax, ymm0
+    vpmovmskb edx, ymm2
+    shl rdx, 32
+    or rax, rdx
+    shrx rax, rax, rdi
     mov rdx, rcx
+    tzcnt rax, rax
+    jc .Lstrlen_more\@
+    vzeroupper
+    ret
+.Lstrlen_long\@:
+    mov rdx, rdi
     and rdx, -32
+.Lstrlen_more\@:
     vpcmpeqb ymm0, ymm1, ymmword ptr [rdx + 64]
     vpmovmskb ecx, ymm0
     test ecx, ecx

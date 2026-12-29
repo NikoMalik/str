@@ -11,48 +11,37 @@ str_memset:
 .balign 64, 0xcc
 .type base.memset_sse2, @function
 base.memset_sse2:
-    cmp rdx, 32
-    ja .Lbase.memset_sse2_0
-    cmp rdx, 8
-    jb .Lbase.memset_sse2_1
     cmp rdx, 16
-    jb .Lbase.memset_sse2_2
-    movd xmm0, esi
-    punpcklbw xmm0, xmm0
-    pshuflw xmm0, xmm0, 0
-    pshufd xmm0, xmm0, 0
-    movdqu xmmword ptr [rdi], xmm0
-    movdqu xmmword ptr [rdi + rdx - 16], xmm0
+    jae .Lbase.memset_sse2_0
+    cmp edx, 4
+    jb .Lbase.memset_sse2_4
+    movzx eax, sil
+    imul eax, eax, 0x1010101
+    mov ecx, edx
+    and ecx, 8
+    shr ecx, 1
+    mov dword ptr [rdi], eax
+    mov dword ptr [rdi + rcx], eax
+    mov dword ptr [rdi + rdx - 4], eax
+    sub rdx, rcx
+    mov dword ptr [rdi + rdx - 4], eax
     mov rax, rdi
     ret
 .Lbase.memset_sse2_0:
     cmp rdx, 64
-    ja .Lbase.memset_sse2_3
+    jae .Lbase.memset_sse2_3
     movd xmm0, esi
     punpcklbw xmm0, xmm0
     pshuflw xmm0, xmm0, 0
     pshufd xmm0, xmm0, 0
+    mov ecx, edx
+    and ecx, 32
+    shr ecx, 1
     movdqu xmmword ptr [rdi], xmm0
-    movdqu xmmword ptr [rdi + 16], xmm0
-    movdqu xmmword ptr [rdi + rdx - 32], xmm0
+    movdqu xmmword ptr [rdi + rcx], xmm0
     movdqu xmmword ptr [rdi + rdx - 16], xmm0
-    mov rax, rdi
-    ret
-.Lbase.memset_sse2_1:
-    cmp rdx, 4
-    jb .Lbase.memset_sse2_4
-    movzx eax, sil
-    imul eax, eax, 0x1010101
-    mov dword ptr [rdi], eax
-    mov dword ptr [rdi + rdx - 4], eax
-    mov rax, rdi
-    ret
-.Lbase.memset_sse2_2:
-    movzx ecx, sil
-    mov rax, 0x101010101010101
-    imul rcx, rax
-    mov qword ptr [rdi], rcx
-    mov qword ptr [rdi + rdx - 8], rcx
+    sub rdx, rcx
+    movdqu xmmword ptr [rdi + rdx - 16], xmm0
     mov rax, rdi
     ret
 .Lbase.memset_sse2_3:
@@ -134,46 +123,36 @@ base.memset_sse2:
 .balign 64, 0xcc
 .type sse42.memset_sse42, @function
 sse42.memset_sse42:
-    cmp rdx, 32
-    ja .Lsse42.memset_sse42_0
-    cmp rdx, 8
-    jb .Lsse42.memset_sse42_1
     cmp rdx, 16
-    jb .Lsse42.memset_sse42_2
-    pxor xmm0, xmm0
-    movd xmm1, esi
-    pshufb xmm1, xmm0
-    movdqu xmmword ptr [rdi], xmm1
-    movdqu xmmword ptr [rdi + rdx - 16], xmm1
+    jae .Lsse42.memset_sse42_0
+    cmp edx, 4
+    jb .Lsse42.memset_sse42_4
+    movzx eax, sil
+    imul eax, eax, 0x1010101
+    mov ecx, edx
+    and ecx, 8
+    shr ecx, 1
+    mov dword ptr [rdi], eax
+    mov dword ptr [rdi + rcx], eax
+    mov dword ptr [rdi + rdx - 4], eax
+    sub rdx, rcx
+    mov dword ptr [rdi + rdx - 4], eax
     mov rax, rdi
     ret
 .Lsse42.memset_sse42_0:
     cmp rdx, 64
-    ja .Lsse42.memset_sse42_3
+    jae .Lsse42.memset_sse42_3
     pxor xmm0, xmm0
     movd xmm1, esi
     pshufb xmm1, xmm0
+    mov ecx, edx
+    and ecx, 32
+    shr ecx, 1
     movdqu xmmword ptr [rdi], xmm1
-    movdqu xmmword ptr [rdi + 16], xmm1
-    movdqu xmmword ptr [rdi + rdx - 32], xmm1
+    movdqu xmmword ptr [rdi + rcx], xmm1
     movdqu xmmword ptr [rdi + rdx - 16], xmm1
-    mov rax, rdi
-    ret
-.Lsse42.memset_sse42_1:
-    cmp rdx, 4
-    jb .Lsse42.memset_sse42_4
-    movzx eax, sil
-    imul eax, eax, 0x1010101
-    mov dword ptr [rdi], eax
-    mov dword ptr [rdi + rdx - 4], eax
-    mov rax, rdi
-    ret
-.Lsse42.memset_sse42_2:
-    movzx ecx, sil
-    mov rax, 0x101010101010101
-    imul rcx, rax
-    mov qword ptr [rdi], rcx
-    mov qword ptr [rdi + rdx - 8], rcx
+    sub rdx, rcx
+    movdqu xmmword ptr [rdi + rdx - 16], xmm1
     mov rax, rdi
     ret
 .Lsse42.memset_sse42_3:

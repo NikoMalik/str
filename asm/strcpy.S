@@ -6,11 +6,61 @@ str_strcpy:
     jmp qword ptr [rip + .Lslot_strcpy]
 .size str_strcpy, . - str_strcpy
 
-.subsection 17
-.balign 64, 0xcc
-.space 32, 0xcc
-.type base.strcpy_sse2, @function
-base.strcpy_sse2:
+.macro strcpy_entry_sse2 bundle
+.type \bundle\().strcpy_sse2, @function
+\bundle\().strcpy_sse2:
+    mov eax, esi
+    and eax, 4095
+    cmp eax, 4064
+    ja .L\bundle\().strcpy_sse2_page
+    pxor xmm2, xmm2
+    movdqu xmm1, xmmword ptr [rsi]
+    movdqu xmm3, xmmword ptr [rsi + 16]
+    movdqa xmm0, xmm1
+    pcmpeqb xmm0, xmm2
+    pcmpeqb xmm3, xmm2
+    pmovmskb ecx, xmm0
+    pmovmskb edx, xmm3
+    shl edx, 16
+    or ecx, edx
+    je .L\bundle\().strcpy_sse2_wide
+    tzcnt ecx, ecx
+    cmp ecx, 15
+    jae .L\bundle\().strcpy_sse2_16
+    cmp ecx, 3
+    jb .L\bundle\().strcpy_sse2_1
+.L\bundle\().strcpy_sse2_4:
+    lea eax, [rcx + 1]
+    and eax, 8
+    shr eax, 1
+    mov edx, dword ptr [rsi]
+    mov dword ptr [rdi], edx
+    mov edx, dword ptr [rsi + rax]
+    mov dword ptr [rdi + rax], edx
+    mov edx, dword ptr [rsi + rcx - 3]
+    mov dword ptr [rdi + rcx - 3], edx
+    sub rcx, rax
+    mov edx, dword ptr [rsi + rcx - 3]
+    mov dword ptr [rdi + rcx - 3], edx
+    mov rax, rdi
+    ret
+.L\bundle\().strcpy_sse2_1:
+    lea eax, [rcx + 1]
+    shr eax, 1
+    movzx edx, byte ptr [rsi]
+    mov byte ptr [rdi], dl
+    movzx edx, byte ptr [rsi + rax]
+    mov byte ptr [rdi + rax], dl
+    mov byte ptr [rdi + rcx], 0
+    mov rax, rdi
+    ret
+.L\bundle\().strcpy_sse2_16:
+    movdqu xmm0, xmmword ptr [rsi + rcx - 15]
+    movdqu xmmword ptr [rdi], xmm1
+    movdqu xmmword ptr [rdi + rcx - 15], xmm0
+    mov rax, rdi
+    ret
+.L\bundle\().strcpy_sse2_page:
     pxor xmm0, xmm0
     mov rdx, rsi
     and rdx, -16
@@ -20,115 +70,28 @@ base.strcpy_sse2:
     and ecx, 15
     shr eax, cl
     test eax, eax
-    je .Lbase.strcpy_sse2_0
+    je .L\bundle\().strcpy_sse2_wide
     tzcnt ecx, eax
-    cmp ecx, 7
-    jb .Lbase.strcpy_sse2_1
-    cmp ecx, 15
-    jb .Lbase.strcpy_sse2_2
-    movdqu xmm1, xmmword ptr [rsi]
-    movdqu xmm0, xmmword ptr [rsi + rcx - 15]
-    movdqu xmmword ptr [rdi], xmm1
-    movdqu xmmword ptr [rdi + rcx - 15], xmm0
-    mov rax, rdi
-    ret
-.Lbase.strcpy_sse2_0:
-    lea rax, [rdx]
-    lea rdx, [rax + 16]
-    jmp strcpy_long_sse2
-.Lbase.strcpy_sse2_1:
     cmp ecx, 3
-    jb .Lbase.strcpy_sse2_3
-    mov eax, dword ptr [rsi]
-    mov edx, dword ptr [rsi + rcx - 3]
-    mov dword ptr [rdi], eax
-    mov dword ptr [rdi + rcx - 3], edx
-    mov rax, rdi
-    ret
-.Lbase.strcpy_sse2_2:
-    mov rax, qword ptr [rsi]
-    mov rdx, qword ptr [rsi + rcx - 7]
-    mov qword ptr [rdi], rax
-    mov qword ptr [rdi + rcx - 7], rdx
-    mov rax, rdi
-    ret
-.Lbase.strcpy_sse2_3:
-    test ecx, ecx
-    je .Lbase.strcpy_sse2_4
-    movzx eax, word ptr [rsi]
-    movzx edx, byte ptr [rsi + rcx]
-    mov word ptr [rdi], ax
-    mov byte ptr [rdi + rcx], dl
-    mov rax, rdi
-    ret
-.Lbase.strcpy_sse2_4:
-    movzx eax, byte ptr [rsi]
-    mov byte ptr [rdi], al
-    mov rax, rdi
-    ret
-.size base.strcpy_sse2, . - base.strcpy_sse2
+    jb .L\bundle\().strcpy_sse2_1
+    cmp ecx, 15
+    jb .L\bundle\().strcpy_sse2_4
+    movdqu xmm1, xmmword ptr [rsi]
+    jmp .L\bundle\().strcpy_sse2_16
+.L\bundle\().strcpy_sse2_wide:
+    lea rdx, [rsi + 16]
+    and rdx, -16
+    jmp strcpy_long_sse2
+.size \bundle\().strcpy_sse2, . - \bundle\().strcpy_sse2
+.endm
+
+.subsection 17
+.balign 64, 0xcc
+strcpy_entry_sse2 base
 
 .subsection 29
 .balign 64, 0xcc
-.space 32, 0xcc
-.type sse42.strcpy_sse2, @function
-sse42.strcpy_sse2:
-    pxor xmm0, xmm0
-    mov rdx, rsi
-    and rdx, -16
-    pcmpeqb xmm0, xmmword ptr [rdx]
-    pmovmskb eax, xmm0
-    mov ecx, esi
-    and ecx, 15
-    shr eax, cl
-    test eax, eax
-    je .Lsse42.strcpy_sse2_0
-    tzcnt ecx, eax
-    cmp ecx, 7
-    jb .Lsse42.strcpy_sse2_1
-    cmp ecx, 15
-    jb .Lsse42.strcpy_sse2_2
-    movdqu xmm1, xmmword ptr [rsi]
-    movdqu xmm0, xmmword ptr [rsi + rcx - 15]
-    movdqu xmmword ptr [rdi], xmm1
-    movdqu xmmword ptr [rdi + rcx - 15], xmm0
-    mov rax, rdi
-    ret
-.Lsse42.strcpy_sse2_0:
-    lea rax, [rdx]
-    lea rdx, [rax + 16]
-    jmp strcpy_long_sse2
-.Lsse42.strcpy_sse2_1:
-    cmp ecx, 3
-    jb .Lsse42.strcpy_sse2_3
-    mov eax, dword ptr [rsi]
-    mov edx, dword ptr [rsi + rcx - 3]
-    mov dword ptr [rdi], eax
-    mov dword ptr [rdi + rcx - 3], edx
-    mov rax, rdi
-    ret
-.Lsse42.strcpy_sse2_2:
-    mov rax, qword ptr [rsi]
-    mov rdx, qword ptr [rsi + rcx - 7]
-    mov qword ptr [rdi], rax
-    mov qword ptr [rdi + rcx - 7], rdx
-    mov rax, rdi
-    ret
-.Lsse42.strcpy_sse2_3:
-    test ecx, ecx
-    je .Lsse42.strcpy_sse2_4
-    movzx eax, word ptr [rsi]
-    movzx edx, byte ptr [rsi + rcx]
-    mov word ptr [rdi], ax
-    mov byte ptr [rdi + rcx], dl
-    mov rax, rdi
-    ret
-.Lsse42.strcpy_sse2_4:
-    movzx eax, byte ptr [rsi]
-    mov byte ptr [rdi], al
-    mov rax, rdi
-    ret
-.size sse42.strcpy_sse2, . - sse42.strcpy_sse2
+strcpy_entry_sse2 sse42
 
 .subsection 41
 .balign 64, 0xcc

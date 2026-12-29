@@ -16,72 +16,65 @@ str_memchr:
 .type base.memchr_sse2, @function
 base.memchr_sse2:
     test rdx, rdx
-    je .Lbase.memchr_sse2_2
+    je .Lbase.memchr_sse2_empty
     movd xmm1, esi
     punpcklbw xmm1, xmm1
     pshuflw xmm1, xmm1, 0
     pshufd xmm1, xmm1, 0
-    mov r8d, edi
-    and r8d, 4095
-    cmp r8d, 4080
-    ja .Lbase.memchr_sse2_3
+    mov eax, edi
+    and eax, 4095
+    cmp eax, 4064
+    ja .Lbase.memchr_sse2_page
     movdqu xmm0, xmmword ptr [rdi]
+    movdqu xmm2, xmmword ptr [rdi + 16]
     pcmpeqb xmm0, xmm1
+    pcmpeqb xmm2, xmm1
     pmovmskb eax, xmm0
-    test eax, eax
-    je .Lbase.memchr_sse2_4
-.Lbase.memchr_sse2_0:
+    pmovmskb ecx, xmm2
+    shl ecx, 16
+    or eax, ecx
+    je .Lbase.memchr_sse2_more
     tzcnt ecx, eax
-.Lbase.memchr_sse2_1:
+.Lbase.memchr_sse2_limit:
     lea rsi, [rdi + rcx]
     xor eax, eax
     cmp rcx, rdx
     cmovb rax, rsi
     ret
-.Lbase.memchr_sse2_2:
+.Lbase.memchr_sse2_more:
+    cmp rdx, 32
+    ja .Lbase.memchr_sse2_long
+.Lbase.memchr_sse2_empty:
     xor eax, eax
     ret
-.Lbase.memchr_sse2_3:
-    mov rax, rdi
-    and rax, -16
+.Lbase.memchr_sse2_page:
+    mov r8, rdi
+    and r8, -16
     movdqa xmm0, xmm1
-    pcmpeqb xmm0, xmmword ptr [rax]
+    pcmpeqb xmm0, xmmword ptr [r8]
     pmovmskb eax, xmm0
     mov ecx, edi
     and ecx, 15
     shr eax, cl
+    tzcnt ecx, eax
     test eax, eax
-    jne .Lbase.memchr_sse2_0
-    mov eax, 4096
-    sub rax, r8
-    cmp rdx, rax
-    ja .Lbase.memchr_sse2_5
-    xor eax, eax
-    ret
-.Lbase.memchr_sse2_4:
-    cmp rdx, 16
-    ja .Lbase.memchr_sse2_5
-    xor eax, eax
-    ret
-.Lbase.memchr_sse2_5:
-    mov rax, rdi
-    and rax, -16
-    lea rcx, [rax + 16]
-    pcmpeqb xmm1, xmmword ptr [rcx]
-    pmovmskb eax, xmm1
+    jne .Lbase.memchr_sse2_limit
+    lea rcx, [r8 + 16]
     sub rcx, rdi
+    cmp rdx, rcx
+    jbe .Lbase.memchr_sse2_empty
+    pcmpeqb xmm1, xmmword ptr [r8 + 16]
+    pmovmskb eax, xmm1
     test eax, eax
-    je .Lbase.memchr_sse2_6
+    je .Lbase.memchr_sse2_next
     tzcnt eax, eax
     lea rcx, [rcx + rax]
-    jmp .Lbase.memchr_sse2_1
-.Lbase.memchr_sse2_6:
+    jmp .Lbase.memchr_sse2_limit
+.Lbase.memchr_sse2_next:
     lea rax, [rcx + 16]
     cmp rax, rdx
-    jb .Lbase.memchr_sse2_7
-    xor eax, eax
-    ret
-.Lbase.memchr_sse2_7:
+    jae .Lbase.memchr_sse2_empty
+.Lbase.memchr_sse2_long:
     jmp chr_loop_sse2
 .size base.memchr_sse2, . - base.memchr_sse2
 
@@ -91,71 +84,64 @@ base.memchr_sse2:
 .type sse42.memchr_sse42, @function
 sse42.memchr_sse42:
     test rdx, rdx
-    je .Lsse42.memchr_sse42_2
+    je .Lsse42.memchr_sse42_empty
     pxor xmm0, xmm0
     movd xmm1, esi
     pshufb xmm1, xmm0
-    mov r8d, edi
-    and r8d, 4095
-    cmp r8d, 4080
-    ja .Lsse42.memchr_sse42_3
+    mov eax, edi
+    and eax, 4095
+    cmp eax, 4064
+    ja .Lsse42.memchr_sse42_page
     movdqu xmm0, xmmword ptr [rdi]
+    movdqu xmm2, xmmword ptr [rdi + 16]
     pcmpeqb xmm0, xmm1
+    pcmpeqb xmm2, xmm1
     pmovmskb eax, xmm0
-    test eax, eax
-    je .Lsse42.memchr_sse42_4
-.Lsse42.memchr_sse42_0:
+    pmovmskb ecx, xmm2
+    shl ecx, 16
+    or eax, ecx
+    je .Lsse42.memchr_sse42_more
     tzcnt ecx, eax
-.Lsse42.memchr_sse42_1:
+.Lsse42.memchr_sse42_limit:
     lea rsi, [rdi + rcx]
     xor eax, eax
     cmp rcx, rdx
     cmovb rax, rsi
     ret
-.Lsse42.memchr_sse42_2:
+.Lsse42.memchr_sse42_more:
+    cmp rdx, 32
+    ja .Lsse42.memchr_sse42_long
+.Lsse42.memchr_sse42_empty:
     xor eax, eax
     ret
-.Lsse42.memchr_sse42_3:
-    mov rax, rdi
-    and rax, -16
+.Lsse42.memchr_sse42_page:
+    mov r8, rdi
+    and r8, -16
     movdqa xmm0, xmm1
-    pcmpeqb xmm0, xmmword ptr [rax]
+    pcmpeqb xmm0, xmmword ptr [r8]
     pmovmskb eax, xmm0
     mov ecx, edi
     and ecx, 15
     shr eax, cl
+    tzcnt ecx, eax
     test eax, eax
-    jne .Lsse42.memchr_sse42_0
-    mov eax, 4096
-    sub rax, r8
-    cmp rdx, rax
-    ja .Lsse42.memchr_sse42_5
-    xor eax, eax
-    ret
-.Lsse42.memchr_sse42_4:
-    cmp rdx, 16
-    ja .Lsse42.memchr_sse42_5
-    xor eax, eax
-    ret
-.Lsse42.memchr_sse42_5:
-    mov rax, rdi
-    and rax, -16
-    lea rcx, [rax + 16]
-    pcmpeqb xmm1, xmmword ptr [rcx]
-    pmovmskb eax, xmm1
+    jne .Lsse42.memchr_sse42_limit
+    lea rcx, [r8 + 16]
     sub rcx, rdi
+    cmp rdx, rcx
+    jbe .Lsse42.memchr_sse42_empty
+    pcmpeqb xmm1, xmmword ptr [r8 + 16]
+    pmovmskb eax, xmm1
     test eax, eax
-    je .Lsse42.memchr_sse42_6
+    je .Lsse42.memchr_sse42_next
     tzcnt eax, eax
     lea rcx, [rcx + rax]
-    jmp .Lsse42.memchr_sse42_1
-.Lsse42.memchr_sse42_6:
+    jmp .Lsse42.memchr_sse42_limit
+.Lsse42.memchr_sse42_next:
     lea rax, [rcx + 16]
     cmp rax, rdx
-    jb .Lsse42.memchr_sse42_7
-    xor eax, eax
-    ret
-.Lsse42.memchr_sse42_7:
+    jae .Lsse42.memchr_sse42_empty
+.Lsse42.memchr_sse42_long:
     jmp chr_loop_sse2
 .size sse42.memchr_sse42, . - sse42.memchr_sse42
 

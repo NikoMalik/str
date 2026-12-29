@@ -7,173 +7,97 @@ str_strnlen:
     jmp qword ptr [rip + .Lslot_strnlen]
 .size str_strnlen, . - str_strnlen
 
-.subsection 23
-.balign 64, 0xcc
-.space 32, 0xcc
-.type base.strnlen_sse2, @function
-base.strnlen_sse2:
+.macro strnlen_entry_sse2 bundle
+.type \bundle\().strnlen_sse2, @function
+\bundle\().strnlen_sse2:
     test rsi, rsi
-    je .Lbase.strnlen_sse2_2
-    mov edx, edi
-    and edx, 4095
-    cmp edx, 4080
-    ja .Lbase.strnlen_sse2_3
-    pxor xmm2, xmm2
+    je .L\bundle\().strnlen_sse2_empty
+    pxor xmm0, xmm0
+    mov eax, edi
+    and eax, 4095
+    cmp eax, 4064
+    ja .L\bundle\().strnlen_sse2_page
     movdqu xmm1, xmmword ptr [rdi]
-    pcmpeqb xmm1, xmm2
-    pmovmskb eax, xmm1
-    test eax, eax
-    je .Lbase.strnlen_sse2_4
-.Lbase.strnlen_sse2_0:
-    tzcnt ecx, eax
-.Lbase.strnlen_sse2_1:
+    movdqu xmm2, xmmword ptr [rdi + 16]
+    pcmpeqb xmm1, xmm0
+    pcmpeqb xmm2, xmm0
+    pmovmskb ecx, xmm1
+    pmovmskb edx, xmm2
+    shl edx, 16
+    or ecx, edx
+    je .L\bundle\().strnlen_sse2_more
+    tzcnt ecx, ecx
+.L\bundle\().strnlen_sse2_limit:
     mov rax, rsi
     cmp rcx, rsi
     cmovb rax, rcx
     ret
-.Lbase.strnlen_sse2_2:
+.L\bundle\().strnlen_sse2_empty:
     xor eax, eax
     ret
-.Lbase.strnlen_sse2_3:
-    pxor xmm1, xmm1
-    mov rax, rdi
-    and rax, -16
-    pcmpeqb xmm1, xmmword ptr [rax]
+.L\bundle\().strnlen_sse2_more:
+    cmp rsi, 32
+    ja .L\bundle\().strnlen_sse2_long
+.L\bundle\().strnlen_sse2_bound:
+    mov rax, rsi
+    ret
+.L\bundle\().strnlen_sse2_page:
+    mov rdx, rdi
+    and rdx, -16
+    movdqa xmm1, xmm0
+    pcmpeqb xmm1, xmmword ptr [rdx]
     pmovmskb eax, xmm1
     mov ecx, edi
     and ecx, 15
     shr eax, cl
+    tzcnt ecx, eax
     test eax, eax
-    jne .Lbase.strnlen_sse2_0
-    mov eax, 4096
-    sub rax, rdx
-    cmp rsi, rax
-    ja .Lbase.strnlen_sse2_5
-    mov rax, rsi
-    ret
-.Lbase.strnlen_sse2_4:
-    cmp rsi, 16
-    ja .Lbase.strnlen_sse2_5
-    mov rax, rsi
-    ret
-.Lbase.strnlen_sse2_5:
-    pxor xmm0, xmm0
-    mov rax, rdi
-    and rax, -16
-    lea rcx, [rax + 16]
-    pcmpeqb xmm0, xmmword ptr [rcx]
-    pmovmskb eax, xmm0
+    jne .L\bundle\().strnlen_sse2_limit
+    lea rcx, [rdx + 16]
     sub rcx, rdi
+    cmp rsi, rcx
+    jbe .L\bundle\().strnlen_sse2_bound
+    pcmpeqb xmm0, xmmword ptr [rdx + 16]
+    pmovmskb eax, xmm0
     test eax, eax
-    je .Lbase.strnlen_sse2_6
+    je .L\bundle\().strnlen_sse2_next
     tzcnt eax, eax
     lea rcx, [rcx + rax]
-    jmp .Lbase.strnlen_sse2_1
-.Lbase.strnlen_sse2_6:
+    jmp .L\bundle\().strnlen_sse2_limit
+.L\bundle\().strnlen_sse2_next:
     lea rax, [rcx + 16]
     cmp rax, rsi
-    jb .Lbase.strnlen_sse2_7
-    mov rax, rsi
-    ret
-.Lbase.strnlen_sse2_7:
+    jae .L\bundle\().strnlen_sse2_bound
+.L\bundle\().strnlen_sse2_long:
     mov rdx, rsi
     mov rsi, rdi
     jmp strnlen_large_sse2
-.size base.strnlen_sse2, . - base.strnlen_sse2
+.size \bundle\().strnlen_sse2, . - \bundle\().strnlen_sse2
+.endm
+
+.subsection 23
+.balign 64, 0xcc
+strnlen_entry_sse2 base
 
 .subsection 35
 .balign 64, 0xcc
-.space 32, 0xcc
-.type sse42.strnlen_sse2, @function
-sse42.strnlen_sse2:
-    test rsi, rsi
-    je .Lsse42.strnlen_sse2_2
-    mov edx, edi
-    and edx, 4095
-    cmp edx, 4080
-    ja .Lsse42.strnlen_sse2_3
-    pxor xmm2, xmm2
-    movdqu xmm1, xmmword ptr [rdi]
-    pcmpeqb xmm1, xmm2
-    pmovmskb eax, xmm1
-    test eax, eax
-    je .Lsse42.strnlen_sse2_4
-.Lsse42.strnlen_sse2_0:
-    tzcnt ecx, eax
-.Lsse42.strnlen_sse2_1:
-    mov rax, rsi
-    cmp rcx, rsi
-    cmovb rax, rcx
-    ret
-.Lsse42.strnlen_sse2_2:
-    xor eax, eax
-    ret
-.Lsse42.strnlen_sse2_3:
-    pxor xmm1, xmm1
-    mov rax, rdi
-    and rax, -16
-    pcmpeqb xmm1, xmmword ptr [rax]
-    pmovmskb eax, xmm1
-    mov ecx, edi
-    and ecx, 15
-    shr eax, cl
-    test eax, eax
-    jne .Lsse42.strnlen_sse2_0
-    mov eax, 4096
-    sub rax, rdx
-    cmp rsi, rax
-    ja .Lsse42.strnlen_sse2_5
-    mov rax, rsi
-    ret
-.Lsse42.strnlen_sse2_4:
-    cmp rsi, 16
-    ja .Lsse42.strnlen_sse2_5
-    mov rax, rsi
-    ret
-.Lsse42.strnlen_sse2_5:
-    pxor xmm0, xmm0
-    mov rax, rdi
-    and rax, -16
-    lea rcx, [rax + 16]
-    pcmpeqb xmm0, xmmword ptr [rcx]
-    pmovmskb eax, xmm0
-    sub rcx, rdi
-    test eax, eax
-    je .Lsse42.strnlen_sse2_6
-    tzcnt eax, eax
-    lea rcx, [rcx + rax]
-    jmp .Lsse42.strnlen_sse2_1
-.Lsse42.strnlen_sse2_6:
-    lea rax, [rcx + 16]
-    cmp rax, rsi
-    jb .Lsse42.strnlen_sse2_7
-    mov rax, rsi
-    ret
-.Lsse42.strnlen_sse2_7:
-    mov rdx, rsi
-    mov rsi, rdi
-    jmp strnlen_large_sse2
-.size sse42.strnlen_sse2, . - sse42.strnlen_sse2
+strnlen_entry_sse2 sse42
 
 .macro strnlen_entry_avx2 bundle, tail, jcc
 .type \bundle\().strnlen_\bundle, @function
 \bundle\().strnlen_\bundle:
     test rsi, rsi
     je .Lstrnlen_empty\@
-    mov rax, rdi
-    and rax, -64
     lea ecx, [rdi + 64]
-    test ecx, 4032
-    cmovnz rax, rdi
     vpxor xmm0, xmm0, xmm0
-    vpcmpeqb ymm1, ymm0, ymmword ptr [rax]
-    vpcmpeqb ymm2, ymm0, ymmword ptr [rax + 32]
-    xor eax, edi
+    test ecx, 4032
+    je .Lstrnlen_page\@
+    vpcmpeqb ymm1, ymm0, ymmword ptr [rdi]
+    vpcmpeqb ymm2, ymm0, ymmword ptr [rdi + 32]
     vpmovmskb ecx, ymm1
     vpmovmskb edx, ymm2
     shl rdx, 32
     or rcx, rdx
-    shrx rcx, rcx, rax
     tzcnt rcx, rcx
     jc .Lstrnlen_more\@
 .Lstrnlen_limit\@:
@@ -193,6 +117,21 @@ sse42.strnlen_sse2:
     tzcnt eax, ecx
     lea rcx, [r8 + rax]
     jmp .Lstrnlen_limit\@
+.Lstrnlen_page\@:
+    mov rax, rdi
+    and rax, -64
+    vpcmpeqb ymm1, ymm0, ymmword ptr [rax]
+    vpcmpeqb ymm2, ymm0, ymmword ptr [rax + 32]
+    vpmovmskb ecx, ymm1
+    vpmovmskb edx, ymm2
+    shl rdx, 32
+    or rcx, rdx
+    shrx rcx, rcx, rdi
+    .if \jcc
+        .balign 32
+    .endif
+    tzcnt rcx, rcx
+    jnc .Lstrnlen_limit\@
 .Lstrnlen_more\@:
     lea rax, [rdi + 64]
     and rax, -64

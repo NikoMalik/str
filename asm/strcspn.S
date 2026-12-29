@@ -302,6 +302,36 @@ sse42.strcspn_sse42:
 .space 16, 0xcc
 .type avx2.strcspn_avx2_flags, @function
 avx2.strcspn_avx2_flags:
+    mov eax, edi
+    mov ecx, esi
+    and eax, 4095
+    and ecx, 4095
+    cmp eax, ecx
+    cmovb eax, ecx
+    cmp eax, 4080
+    ja .Lavx2.strcspn_avx2_flags_page
+    vmovdqu xmm0, xmmword ptr [rsi]
+    vpxor xmm3, xmm3, xmm3
+    vpcmpeqb xmm1, xmm0, xmm3
+    vpmovmskb r8d, xmm1
+    test r8d, r8d
+    je .Lavx2.strcspn_avx2_flags_6
+    vmovdqu xmm1, xmmword ptr [rdi]
+    vpcmpistri xmm0, xmm1, 0
+    ja .Lavx2.strcspn_avx2_flags_next
+    vpcmpeqb xmm1, xmm1, xmm3
+    vpmovmskb eax, xmm1
+    tzcnt eax, eax
+    cmp ecx, eax
+    cmovb eax, ecx
+    ret
+.Lavx2.strcspn_avx2_flags_next:
+    test r8d, 1
+    jne .Lavx2.strcspn_avx2_flags_4
+    lea rax, [rdi + 16]
+    and rax, -16
+    jmp .Lavx2.strcspn_avx2_flags_13
+.Lavx2.strcspn_avx2_flags_page:
     cmp byte ptr [rsi], 0
     je .Lavx2.strcspn_avx2_flags_4
     mov eax, esi
@@ -647,6 +677,39 @@ avx2.strcspn_avx2_flags:
 .space 32, 0xcc
 .type avx2_jcc.strcspn_avx2_flags_jcc, @function
 avx2_jcc.strcspn_avx2_flags_jcc:
+    mov eax, edi
+    mov ecx, esi
+    and eax, 4095
+    and ecx, 4095
+    cmp eax, ecx
+    cmovb eax, ecx
+    cmp eax, 4080
+    ja .Lavx2_jcc.strcspn_avx2_flags_jcc_page
+    vmovdqu xmm0, xmmword ptr [rsi]
+    vpxor xmm3, xmm3, xmm3
+    vpcmpeqb xmm1, xmm0, xmm3
+    vpmovmskb r8d, xmm1
+    test r8d, r8d
+    je .Lavx2_jcc.strcspn_avx2_flags_jcc_6
+    vmovdqu xmm1, xmmword ptr [rdi]
+    vpcmpistri xmm0, xmm1, 0
+    .balign 32
+    ja .Lavx2_jcc.strcspn_avx2_flags_jcc_next
+    vpcmpeqb xmm1, xmm1, xmm3
+    vpmovmskb eax, xmm1
+    tzcnt eax, eax
+    cmp ecx, eax
+    cmovb eax, ecx
+    ret
+.Lavx2_jcc.strcspn_avx2_flags_jcc_next:
+    .balign 32
+    test r8d, 1
+    jne .Lavx2_jcc.strcspn_avx2_flags_jcc_4
+    lea rax, [rdi + 16]
+    and rax, -16
+    jmp .Lavx2_jcc.strcspn_avx2_flags_jcc_13
+    .balign 32
+.Lavx2_jcc.strcspn_avx2_flags_jcc_page:
     cmp byte ptr [rsi], 0
     je .Lavx2_jcc.strcspn_avx2_flags_jcc_4
     mov eax, esi

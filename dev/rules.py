@@ -1578,7 +1578,13 @@ def fit_model(src, hosts, wls, train_machines, group_only=GROUP_ONLY):
                 pred=('cache_ge', 'l2_log2', -3), yes=fill_mode['loop'], no=Node(
                     pred=('k_ge', 12), yes=fill_mode['rep'], no=class_trees['fill']))))
         fzrm = ('all', ('bit', 'ERMS'), ('bit', 'FZRM'))
-        fitted = Node(pred=fsrm, yes=class_trees['fill'], no=Node(pred=fzrm, yes=zero_fill, no=class_trees['fill']))
+        avx2_fill = simplify_tree(prune_known_bits(class_trees['fill'], on=fsrm_bits, off=frozenset({'AMD', 'AVX512', 'ZMM'})))
+        early_rep = Node(pred=('cache_ge', 'l2_log2', -6), yes=avx2_fill, no=Node(
+            pred=('k_ge', 12), yes=fill_mode['rep'], no=avx2_fill))
+        fsrm_fill = Node(pred=('bit', 'AMD'), yes=class_trees['fill'], no=Node(
+            pred=('bit', 'AVX512'), yes=class_trees['fill'], no=Node(
+                pred=n150, yes=avx2_fill, no=early_rep)))
+        fitted = Node(pred=fsrm, yes=fsrm_fill, no=Node(pred=fzrm, yes=zero_fill, no=class_trees['fill']))
         amd = (*fsrm, ('bit', 'AMD'), ('k_ge', 12))
         amd_fill = Node(pred=('all', ('bit', 'FAST_REP'), ('cache_ge', 'l2_log2', 0)), yes=fill_mode['rep'], no=fill_mode['loop'])
         class_trees['fill'] = Node(pred=large, yes=stream, no=Node(pred=amd, yes=amd_fill, no=fitted))

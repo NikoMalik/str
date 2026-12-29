@@ -512,6 +512,15 @@ class LabTest(unittest.TestCase):
         for flag in ('AMD', 'FSRM'):
             self.assertEqual(fill.predict(dict(host, bits=bits - {flag}), 12), 'fill_rep')
 
+    def test_intel_fill_rep_from_4k_except_n150(self):
+        root = DEV.parent
+        fill = rules.decide(root)[3]['class']['fill']
+        bits = frozenset({'SSE42', 'AVX2', 'ERMS', 'FSRM'})
+        intel = dict(bits=bits, l1_log2=15, l2_log2=20, l3_log2=24, l3_share_log2=21)
+        n150 = dict(intel, l2_log2=21, l3_log2=23)
+        self.assertEqual([fill.predict(intel, k) for k in (11, 12, 13, 14)], ['fill_loop_avx2'] + ['fill_rep'] * 3)
+        self.assertEqual([fill.predict(n150, k) for k in (11, 12, 14, 15)], ['fill_loop_avx2'] * 3 + ['fill_rep'])
+
     def test_rules_capability_and_fsrm_guards(self):
         hosts = {
             'amd': {'bits': frozenset({'SSE42', 'AVX2', 'AVX512', 'ZMM', 'ERMS', 'FSRM', 'AMD'}), 'l1_log2': 16, 'l2_log2': 19, 'l3_log2': 24},

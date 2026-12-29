@@ -155,316 +155,137 @@ sse42.strnlen_sse2:
     jmp strnlen_large_sse2
 .size sse42.strnlen_sse2, . - sse42.strnlen_sse2
 
-.subsection 47
-.type avx2.strnlen_avx2, @function
-avx2.strnlen_avx2:
+.macro strnlen_entry_avx2 bundle, tail, jcc
+.type \bundle\().strnlen_\bundle, @function
+\bundle\().strnlen_\bundle:
     test rsi, rsi
-    je .Lavx2.strnlen_avx2_0
-    mov eax, edi
-    and eax, 4095
-    cmp eax, 4064
-    ja .Lavx2.strnlen_avx2_1
-    vpxor xmm1, xmm1, xmm1
-    vpcmpeqb ymm1, ymm1, ymmword ptr [rdi]
-    vpmovmskb eax, ymm1
-    cmp rsi, 32
-    jae .Lavx2.strnlen_avx2_3
-    bts rax, rsi
-    tzcnt rax, rax
-    vzeroupper
-    ret
-.Lavx2.strnlen_avx2_0:
-    xor eax, eax
-    ret
-.Lavx2.strnlen_avx2_1:
-    vpxor xmm2, xmm2, xmm2
-    mov rcx, rdi
-    and rcx, -32
-    vpcmpeqb ymm1, ymm2, ymmword ptr [rcx]
+    je .Lstrnlen_empty\@
+    mov rax, rdi
+    and rax, -64
+    lea ecx, [rdi + 64]
+    test ecx, 4032
+    cmovnz rax, rdi
+    vpxor xmm0, xmm0, xmm0
+    vpcmpeqb ymm1, ymm0, ymmword ptr [rax]
+    vpcmpeqb ymm2, ymm0, ymmword ptr [rax + 32]
+    xor eax, edi
     vpmovmskb ecx, ymm1
-    shrx ecx, ecx, edi
-    test ecx, ecx
-    je .Lavx2.strnlen_avx2_4
-    tzcnt ecx, ecx
-.Lavx2.strnlen_avx2_2:
+    vpmovmskb edx, ymm2
+    shl rdx, 32
+    or rcx, rdx
+    shrx rcx, rcx, rax
+    tzcnt rcx, rcx
+    jc .Lstrnlen_more\@
+.Lstrnlen_limit\@:
     mov rax, rsi
     cmp rcx, rsi
     cmovb rax, rcx
     vzeroupper
     ret
-.Lavx2.strnlen_avx2_3:
-    test eax, eax
-    je .Lavx2.strnlen_avx2_6
-    tzcnt eax, eax
-    vzeroupper
+.Lstrnlen_empty\@:
+    xor eax, eax
     ret
-.Lavx2.strnlen_avx2_4:
-    mov r8d, 4096
-    sub r8, rax
-    cmp rsi, r8
-    ja .Lavx2.strnlen_avx2_7
-.Lavx2.strnlen_avx2_5:
+.Lstrnlen_bound\@:
     mov rax, rsi
     vzeroupper
     ret
-.Lavx2.strnlen_avx2_6:
-    cmp rsi, 32
-    jne .Lavx2.strnlen_avx2_9
-    mov eax, 32
-    vzeroupper
-    ret
-.Lavx2.strnlen_avx2_7:
-    vpcmpeqb ymm1, ymm2, ymmword ptr [rdi + r8]
-    vpmovmskb ecx, ymm1
-    test ecx, ecx
-    {disp32} je .Lavx2.strnlen_avx2_11
-.Lavx2.strnlen_avx2_8:
+.Lstrnlen_hit\@:
     tzcnt eax, ecx
     lea rcx, [r8 + rax]
-    jmp .Lavx2.strnlen_avx2_2
-.Lavx2.strnlen_avx2_9:
-    mov rax, rdi
-    and rax, -32
-    add rax, 32
-.Lavx2.strnlen_avx2_10:
-    vpxor xmm0, xmm0, xmm0
+    jmp .Lstrnlen_limit\@
+.Lstrnlen_more\@:
+    lea rax, [rdi + 64]
+    and rax, -64
     mov r8, rax
     sub r8, rdi
+    cmp rsi, r8
+    jbe .Lstrnlen_bound\@
     mov rdx, rsi
     sub rdx, r8
     vpcmpeqb ymm1, ymm0, ymmword ptr [rax]
     vpmovmskb ecx, ymm1
     cmp rdx, 128
-    jbe .Lavx2.strnlen_avx2_12
+    jbe .Lstrnlen_last\@
+    .if \jcc
+        .balign 32
+    .endif
     test ecx, ecx
-    jne .Lavx2.strnlen_avx2_13
+    jne .Lstrnlen_offset\@
     vpcmpeqb ymm1, ymm0, ymmword ptr [rax + 32]
     vpmovmskb ecx, ymm1
     test ecx, ecx
-    jne .Lavx2.strnlen_avx2_14
+    jne .Lstrnlen_plus32\@
     vpcmpeqb ymm1, ymm0, ymmword ptr [rax + 64]
     vpmovmskb ecx, ymm1
     test ecx, ecx
-    jne .Lavx2.strnlen_avx2_15
+    jne .Lstrnlen_plus64\@
     add rax, 96
     vpcmpeqb ymm0, ymm0, ymmword ptr [rax]
     vpmovmskb ecx, ymm0
     test ecx, ecx
-    jne .Lavx2.strnlen_avx2_13
+    jne .Lstrnlen_offset\@
     mov rdx, rsi
     mov rsi, rax
     vzeroupper
-    jmp strnlen_large_avx2
-.Lavx2.strnlen_avx2_11:
-    mov ecx, 0x1020
-    sub rcx, rax
-    lea rax, [rdi + r8 + 32]
-    cmp rsi, rcx
-    jbe .Lavx2.strnlen_avx2_5
-    {disp32} jmp .Lavx2.strnlen_avx2_10
-.Lavx2.strnlen_avx2_12:
+    jmp \tail
+.Lstrnlen_last\@:
     test ecx, ecx
-    jne .Lavx2.strnlen_avx2_8
+    jne .Lstrnlen_hit\@
     lea rcx, [r8 + 32]
+    .if \jcc
+        .balign 32
+    .endif
     cmp rcx, rsi
-    jae .Lavx2.strnlen_avx2_5
+    jae .Lstrnlen_bound\@
     lea r8, [rax + 32]
     vpcmpeqb ymm1, ymm0, ymmword ptr [r8]
     vpmovmskb ecx, ymm1
     sub r8, rdi
+    .if \jcc
+        .balign 32
+    .endif
     test ecx, ecx
-    jne .Lavx2.strnlen_avx2_8
+    jne .Lstrnlen_hit\@
     lea rcx, [r8 + 32]
     cmp rcx, rsi
-    jae .Lavx2.strnlen_avx2_5
+    jae .Lstrnlen_bound\@
     lea r8, [rax + 64]
     vpcmpeqb ymm1, ymm0, ymmword ptr [r8]
     vpmovmskb ecx, ymm1
     sub r8, rdi
     test ecx, ecx
-    jne .Lavx2.strnlen_avx2_8
+    jne .Lstrnlen_hit\@
     lea rcx, [r8 + 32]
     cmp rcx, rsi
-    jae .Lavx2.strnlen_avx2_5
+    jae .Lstrnlen_bound\@
     lea r8, [rax + 96]
     vpcmpeqb ymm0, ymm0, ymmword ptr [r8]
     vpmovmskb ecx, ymm0
     sub r8, rdi
     test ecx, ecx
-    je .Lavx2.strnlen_avx2_5
-    jmp .Lavx2.strnlen_avx2_8
-.Lavx2.strnlen_avx2_13:
+    je .Lstrnlen_bound\@
+    jmp .Lstrnlen_hit\@
+.Lstrnlen_offset\@:
     sub rax, rdi
     tzcnt ecx, ecx
     lea rax, [rax + rcx]
     vzeroupper
     ret
-.Lavx2.strnlen_avx2_14:
+.Lstrnlen_plus32\@:
     add rax, 32
-    jmp .Lavx2.strnlen_avx2_13
-.Lavx2.strnlen_avx2_15:
+    jmp .Lstrnlen_offset\@
+.Lstrnlen_plus64\@:
     add rax, 64
-    jmp .Lavx2.strnlen_avx2_13
-.size avx2.strnlen_avx2, . - avx2.strnlen_avx2
+    jmp .Lstrnlen_offset\@
+.size \bundle\().strnlen_\bundle, . - \bundle\().strnlen_\bundle
+.endm
+
+.subsection 47
+strnlen_entry_avx2 avx2, strnlen_large_avx2, 0
 
 .subsection 59
 .balign 64, 0xcc
-.type avx2_jcc.strnlen_avx2_jcc, @function
-avx2_jcc.strnlen_avx2_jcc:
-    test rsi, rsi
-    je .Lavx2_jcc.strnlen_avx2_jcc_0
-    mov eax, edi
-    and eax, 4095
-    cmp eax, 4064
-    ja .Lavx2_jcc.strnlen_avx2_jcc_1
-    vpxor xmm1, xmm1, xmm1
-    vpcmpeqb ymm1, ymm1, ymmword ptr [rdi]
-    vpmovmskb eax, ymm1
-    .balign 32
-    cmp rsi, 32
-    jae .Lavx2_jcc.strnlen_avx2_jcc_3
-    bts rax, rsi
-    tzcnt rax, rax
-    vzeroupper
-    ret
-.Lavx2_jcc.strnlen_avx2_jcc_0:
-    xor eax, eax
-    ret
-.Lavx2_jcc.strnlen_avx2_jcc_1:
-    vpxor xmm2, xmm2, xmm2
-    mov rcx, rdi
-    and rcx, -32
-    vpcmpeqb ymm1, ymm2, ymmword ptr [rcx]
-    vpmovmskb ecx, ymm1
-    shrx ecx, ecx, edi
-    test ecx, ecx
-    je .Lavx2_jcc.strnlen_avx2_jcc_4
-    tzcnt ecx, ecx
-.Lavx2_jcc.strnlen_avx2_jcc_2:
-    mov rax, rsi
-    cmp rcx, rsi
-    cmovb rax, rcx
-    vzeroupper
-    ret
-.Lavx2_jcc.strnlen_avx2_jcc_3:
-    test eax, eax
-    je .Lavx2_jcc.strnlen_avx2_jcc_6
-    tzcnt eax, eax
-    vzeroupper
-    ret
-.Lavx2_jcc.strnlen_avx2_jcc_4:
-    mov r8d, 4096
-    sub r8, rax
-    cmp rsi, r8
-    ja .Lavx2_jcc.strnlen_avx2_jcc_7
-.Lavx2_jcc.strnlen_avx2_jcc_5:
-    mov rax, rsi
-    vzeroupper
-    ret
-.Lavx2_jcc.strnlen_avx2_jcc_6:
-    cmp rsi, 32
-    jne .Lavx2_jcc.strnlen_avx2_jcc_9
-    mov eax, 32
-    vzeroupper
-    ret
-.Lavx2_jcc.strnlen_avx2_jcc_7:
-    vpcmpeqb ymm1, ymm2, ymmword ptr [rdi + r8]
-    vpmovmskb ecx, ymm1
-    .balign 32
-    test ecx, ecx
-    {disp32} je .Lavx2_jcc.strnlen_avx2_jcc_11
-.Lavx2_jcc.strnlen_avx2_jcc_8:
-    tzcnt eax, ecx
-    lea rcx, [r8 + rax]
-    jmp .Lavx2_jcc.strnlen_avx2_jcc_2
-.Lavx2_jcc.strnlen_avx2_jcc_9:
-    mov rax, rdi
-    and rax, -32
-    add rax, 32
-.Lavx2_jcc.strnlen_avx2_jcc_10:
-    vpxor xmm0, xmm0, xmm0
-    mov r8, rax
-    sub r8, rdi
-    mov rdx, rsi
-    sub rdx, r8
-    vpcmpeqb ymm1, ymm0, ymmword ptr [rax]
-    vpmovmskb ecx, ymm1
-    cmp rdx, 128
-    jbe .Lavx2_jcc.strnlen_avx2_jcc_12
-    .balign 32
-    test ecx, ecx
-    jne .Lavx2_jcc.strnlen_avx2_jcc_13
-    vpcmpeqb ymm1, ymm0, ymmword ptr [rax + 32]
-    vpmovmskb ecx, ymm1
-    test ecx, ecx
-    jne .Lavx2_jcc.strnlen_avx2_jcc_14
-    vpcmpeqb ymm1, ymm0, ymmword ptr [rax + 64]
-    vpmovmskb ecx, ymm1
-    test ecx, ecx
-    jne .Lavx2_jcc.strnlen_avx2_jcc_15
-    add rax, 96
-    vpcmpeqb ymm0, ymm0, ymmword ptr [rax]
-    vpmovmskb ecx, ymm0
-    test ecx, ecx
-    jne .Lavx2_jcc.strnlen_avx2_jcc_13
-    mov rdx, rsi
-    mov rsi, rax
-    vzeroupper
-    jmp jcc.strnlen_large_avx2
-.Lavx2_jcc.strnlen_avx2_jcc_11:
-    mov ecx, 0x1020
-    sub rcx, rax
-    lea rax, [rdi + r8 + 32]
-    .balign 32
-    cmp rsi, rcx
-    jbe .Lavx2_jcc.strnlen_avx2_jcc_5
-    {disp32} jmp .Lavx2_jcc.strnlen_avx2_jcc_10
-.Lavx2_jcc.strnlen_avx2_jcc_12:
-    test ecx, ecx
-    jne .Lavx2_jcc.strnlen_avx2_jcc_8
-    lea rcx, [r8 + 32]
-    .balign 32
-    cmp rcx, rsi
-    jae .Lavx2_jcc.strnlen_avx2_jcc_5
-    lea r8, [rax + 32]
-    vpcmpeqb ymm1, ymm0, ymmword ptr [r8]
-    vpmovmskb ecx, ymm1
-    sub r8, rdi
-    .balign 32
-    test ecx, ecx
-    jne .Lavx2_jcc.strnlen_avx2_jcc_8
-    lea rcx, [r8 + 32]
-    cmp rcx, rsi
-    jae .Lavx2_jcc.strnlen_avx2_jcc_5
-    lea r8, [rax + 64]
-    vpcmpeqb ymm1, ymm0, ymmword ptr [r8]
-    vpmovmskb ecx, ymm1
-    sub r8, rdi
-    test ecx, ecx
-    jne .Lavx2_jcc.strnlen_avx2_jcc_8
-    lea rcx, [r8 + 32]
-    cmp rcx, rsi
-    jae .Lavx2_jcc.strnlen_avx2_jcc_5
-    lea r8, [rax + 96]
-    vpcmpeqb ymm0, ymm0, ymmword ptr [r8]
-    vpmovmskb ecx, ymm0
-    sub r8, rdi
-    test ecx, ecx
-    je .Lavx2_jcc.strnlen_avx2_jcc_5
-    jmp .Lavx2_jcc.strnlen_avx2_jcc_8
-.Lavx2_jcc.strnlen_avx2_jcc_13:
-    sub rax, rdi
-    tzcnt ecx, ecx
-    lea rax, [rax + rcx]
-    vzeroupper
-    ret
-.Lavx2_jcc.strnlen_avx2_jcc_14:
-    add rax, 32
-    jmp .Lavx2_jcc.strnlen_avx2_jcc_13
-.Lavx2_jcc.strnlen_avx2_jcc_15:
-    add rax, 64
-    jmp .Lavx2_jcc.strnlen_avx2_jcc_13
-.size avx2_jcc.strnlen_avx2_jcc, . - avx2_jcc.strnlen_avx2_jcc
+strnlen_entry_avx2 avx2_jcc, jcc.strnlen_large_avx2, 1
 
 .subsection 71
 .balign 64, 0xcc

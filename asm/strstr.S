@@ -1648,6 +1648,27 @@ memmem_scan_avx2:
     lea r8, [rdi+r10]
     cmp r10, 0xf
     jae .Lmemmem_scan_avx2_6
+    lea eax, [rdi+rcx-0x1]
+    mov r9d, edi
+    and eax, 0xfff
+    and r9d, 0xfff
+    cmp eax, r9d
+    cmovb eax, r9d
+    cmp eax, 0xff0
+    ja .Lmemmem_scan_avx2_44
+    vpbroadcastb xmm3, byte ptr [rdx]
+    vpbroadcastb xmm2, byte ptr [rdx+rcx-0x1]
+    vpcmpeqb xmm1, xmm3, xmmword ptr [rdi]
+    vpcmpeqb xmm0, xmm2, xmmword ptr [rdi+rcx-0x1]
+    vpand xmm0, xmm1, xmm0
+    vpmovmskb r12d, xmm0
+    inc r10d
+    bzhi r12d, r12d, r10d
+    je .Lmemmem_scan_avx2_0
+    cmp rcx, 0x2
+    je .Lmemmem_scan_avx2_8
+    jmp .Lmemmem_scan_avx2_13
+.Lmemmem_scan_avx2_44:
     movzx r12d, byte ptr [rdx]
     movzx ebp, byte ptr [rdx+rcx-0x1]
     cmp rcx, 0x2
@@ -1838,6 +1859,9 @@ memmem_scan_avx2:
     pop rbx
     ret
 .Lmemmem_scan_avx2_24:
+    lea rax, [rdi+0xf]
+    cmp r8, rax
+    jb .Lmemmem_scan_avx2_0
     add r8, 0xfffffffffffffff1
     vpcmpeqb xmm0, xmm3, xmmword ptr [r8]
     vpcmpeqb xmm1, xmm2, xmmword ptr [r8+rcx-0x1]
@@ -2472,10 +2496,6 @@ strstr_scan_avx2:
     cmp byte ptr [rsi+0x2], 0x0
     jne .Lstrstr_scan_avx2_13
     vpxor xmm6, xmm6, xmm6
-    vmovd xmm4, edx
-    vpbroadcastb xmm4, xmm4
-    vmovd xmm3, ecx
-    vpbroadcastb xmm3, xmm3
     .balign 16
 .Lstrstr_scan_avx2_0:
     mov rbx, rdi
@@ -2531,8 +2551,8 @@ strstr_scan_avx2:
     .balign 64
 .Lstrstr_scan_avx2_5:
     vmovdqu xmm2, xmmword ptr [rdi]
-    vpcmpeqb xmm1, xmm2, xmm4
-    vpcmpeqb xmm0, xmm3, xmmword ptr [rdi+0x1]
+    vpcmpeqb xmm1, xmm2, xmm8
+    vpcmpeqb xmm0, xmm7, xmmword ptr [rdi+0x1]
     vpand xmm0, xmm1, xmm0
     vpcmpeqb xmm1, xmm2, xmm6
     vpor xmm0, xmm0, xmm1
@@ -2608,12 +2628,28 @@ strstr_scan_avx2:
     lea rax, [r11+rax]
     cmp byte ptr [rax], 0x0
     je .Lstrstr_scan_avx2_8
-    movzx r8d, byte ptr [rsi+0x2]
-    test r8b, r8b
-    je .Lstrstr_scan_avx2_33
-    cmp r8b, byte ptr [rax+0x2]
-    jne .Lstrstr_scan_avx2_19
-    mov r8d, 0x3
+    mov r8d, esi
+    mov r9d, eax
+    and r8d, 0xfff
+    and r9d, 0xfff
+    cmp r8d, r9d
+    cmovb r8d, r9d
+    cmp r8d, 0xfe0
+    ja .Lstrstr_scan_avx2_41
+    vmovdqu ymm2, ymmword ptr [rsi]
+    vpcmpeqb ymm1, ymm2, ymmword ptr [rax]
+    vpcmpeqb ymm0, ymm2, ymm3
+    vpandn ymm1, ymm0, ymm1
+    vpmovmskb r8d, ymm1
+    inc r8d
+    je .Lstrstr_scan_avx2_42
+    tzcnt r8d, r8d
+    jmp .Lstrstr_scan_avx2_18
+.Lstrstr_scan_avx2_41:
+    mov r8d, 0x2
+    jmp .Lstrstr_scan_avx2_17
+.Lstrstr_scan_avx2_42:
+    mov r8d, 0x20
     jmp .Lstrstr_scan_avx2_17
     .balign 16
 .Lstrstr_scan_avx2_16:

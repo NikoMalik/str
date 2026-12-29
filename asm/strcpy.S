@@ -137,137 +137,74 @@ sse42.strcpy_sse2:
 avx2.strcpy_avx2:
     mov eax, esi
     and eax, 4095
-    cmp eax, 4080
-    ja .Lavx2.strcpy_avx2_1
+    cmp eax, 4064
+    ja .Lavx2.strcpy_avx2_page
     vpxor xmm2, xmm2, xmm2
     vmovdqu xmm1, xmmword ptr [rsi]
-    vpcmpeqb xmm0, xmm1, xmm2
+    vpcmpeqb xmm0, xmm2, xmm1
+    vpcmpeqb xmm3, xmm2, xmmword ptr [rsi + 16]
     vpmovmskb ecx, xmm0
-    test ecx, ecx
-    je .Lavx2.strcpy_avx2_3
-    tzcnt eax, ecx
-    test ecx, 255
-    je .Lavx2.strcpy_avx2_4
-    test ecx, 7
-    je .Lavx2.strcpy_avx2_5
-    test eax, eax
-    je .Lavx2.strcpy_avx2_0
-    vmovd ecx, xmm1
-    mov word ptr [rdi], cx
-.Lavx2.strcpy_avx2_0:
-    mov byte ptr [rdi + rax], 0
+    vpmovmskb edx, xmm3
+    shl edx, 16
+    or ecx, edx
+    je .Lavx2.strcpy_avx2_wide
+    tzcnt ecx, ecx
+    cmp ecx, 15
+    jae .Lavx2.strcpy_avx2_16
+    cmp ecx, 3
+    jb .Lavx2.strcpy_avx2_1
+.Lavx2.strcpy_avx2_4:
+    lea eax, [rcx + 1]
+    and eax, 8
+    shr eax, 1
+    mov edx, dword ptr [rsi]
+    mov dword ptr [rdi], edx
+    mov edx, dword ptr [rsi + rax]
+    mov dword ptr [rdi + rax], edx
+    mov edx, dword ptr [rsi + rcx - 3]
+    mov dword ptr [rdi + rcx - 3], edx
+    sub rcx, rax
+    mov edx, dword ptr [rsi + rcx - 3]
+    mov dword ptr [rdi + rcx - 3], edx
     mov rax, rdi
     ret
 .Lavx2.strcpy_avx2_1:
-    vpxor xmm0, xmm0, xmm0
-    mov rax, rsi
-    and rax, -16
-    vpcmpeqb xmm0, xmm0, xmmword ptr [rax]
-    vpmovmskb ecx, xmm0
-    mov eax, esi
-    and eax, 15
-    shrx eax, ecx, eax
-    test eax, eax
-    je .Lavx2.strcpy_avx2_6
-    tzcnt eax, eax
-    lea rcx, [rax + 1]
-    cmp eax, 7
-    jb .Lavx2.strcpy_avx2_7
-    cmp eax, 15
-    {disp32} jb .Lavx2.strcpy_avx2_9
-.Lavx2.strcpy_avx2_2:
-    vmovdqu xmm1, xmmword ptr [rsi]
-    vmovdqu xmm0, xmmword ptr [rsi + rcx - 16]
-    vmovdqu xmmword ptr [rdi], xmm1
-    vmovdqu xmmword ptr [rdi + rcx - 16], xmm0
-    mov rax, rdi
-    ret
-.Lavx2.strcpy_avx2_3:
-    cmp eax, 4064
-    ja .Lavx2.strcpy_avx2_10
-    vpcmpeqb xmm0, xmm2, xmmword ptr [rsi + 16]
-    vpmovmskb eax, xmm0
-    test eax, eax
-    je .Lavx2.strcpy_avx2_6
-    tzcnt eax, eax
-    vmovdqu xmm0, xmmword ptr [rsi + rax + 1]
-    vmovdqu xmmword ptr [rdi], xmm1
-    vmovdqu xmmword ptr [rdi + rax + 1], xmm0
-    mov rax, rdi
-    ret
-.Lavx2.strcpy_avx2_4:
-    mov rcx, qword ptr [rsi + rax - 7]
-    vmovq qword ptr [rdi], xmm1
-    mov qword ptr [rdi + rax - 7], rcx
-    mov rax, rdi
-    ret
-.Lavx2.strcpy_avx2_5:
-    mov ecx, dword ptr [rsi + rax - 3]
-    vmovd dword ptr [rdi], xmm1
-    mov dword ptr [rdi + rax - 3], ecx
-    mov rax, rdi
-    ret
-.Lavx2.strcpy_avx2_6:
-    jmp avx2.strcpy_wide
-.Lavx2.strcpy_avx2_7:
-    cmp eax, 3
-    jb .Lavx2.strcpy_avx2_11
-.Lavx2.strcpy_avx2_8:
-    mov eax, dword ptr [rsi]
-    mov edx, dword ptr [rsi + rcx - 4]
-    mov dword ptr [rdi], eax
-    mov dword ptr [rdi + rcx - 4], edx
-    mov rax, rdi
-    ret
-.Lavx2.strcpy_avx2_9:
-    mov rax, qword ptr [rsi]
-    mov rdx, qword ptr [rsi + rcx - 8]
-    mov qword ptr [rdi], rax
-    mov qword ptr [rdi + rcx - 8], rdx
-    mov rax, rdi
-    ret
-.Lavx2.strcpy_avx2_10:
-    mov rax, rsi
-    and rax, -32
-    lea rcx, [rax + 16]
-    vpcmpeqb xmm0, xmm2, xmmword ptr [rcx]
-    vpmovmskb eax, xmm0
-    test eax, eax
-    je .Lavx2.strcpy_avx2_6
-    sub rcx, rsi
-    tzcnt eax, eax
-    lea rax, [rcx + rax]
-    lea rcx, [rax + 1]
-    cmp rcx, 8
-    jb .Lavx2.strcpy_avx2_13
-    cmp rcx, 16
-    jae .Lavx2.strcpy_avx2_2
-    jmp .Lavx2.strcpy_avx2_9
-.Lavx2.strcpy_avx2_11:
-    test eax, eax
-    je .Lavx2.strcpy_avx2_14
-.Lavx2.strcpy_avx2_12:
-    movzx ecx, word ptr [rsi]
+    lea eax, [rcx + 1]
+    shr eax, 1
+    movzx edx, byte ptr [rsi]
+    mov byte ptr [rdi], dl
     movzx edx, byte ptr [rsi + rax]
-    mov word ptr [rdi], cx
     mov byte ptr [rdi + rax], dl
+    mov byte ptr [rdi + rcx], 0
     mov rax, rdi
     ret
-.Lavx2.strcpy_avx2_13:
-    cmp rcx, 4
-    jae .Lavx2.strcpy_avx2_8
-    cmp rcx, 2
-    jae .Lavx2.strcpy_avx2_12
-    test rcx, rcx
-    je .Lavx2.strcpy_avx2_15
-.Lavx2.strcpy_avx2_14:
-    movzx eax, byte ptr [rsi]
-    mov byte ptr [rdi], al
+.Lavx2.strcpy_avx2_16:
+    vmovdqu xmm0, xmmword ptr [rsi + rcx - 15]
+    vmovdqu xmmword ptr [rdi], xmm1
+    vmovdqu xmmword ptr [rdi + rcx - 15], xmm0
     mov rax, rdi
     ret
-.Lavx2.strcpy_avx2_15:
-    mov rax, rdi
-    ret
+.Lavx2.strcpy_avx2_page:
+    mov ecx, esi
+    mov rdx, rsi
+    and ecx, 31
+    and rdx, -32
+    vpxor xmm2, xmm2, xmm2
+    vpcmpeqb ymm0, ymm2, ymmword ptr [rdx]
+    vpmovmskb eax, ymm0
+    vzeroupper
+    shrx eax, eax, ecx
+    test eax, eax
+    je .Lavx2.strcpy_avx2_wide
+    tzcnt ecx, eax
+    cmp ecx, 3
+    jb .Lavx2.strcpy_avx2_1
+    cmp ecx, 15
+    jb .Lavx2.strcpy_avx2_4
+    vmovdqu xmm1, xmmword ptr [rsi]
+    jmp .Lavx2.strcpy_avx2_16
+.Lavx2.strcpy_avx2_wide:
+    jmp avx2.strcpy_wide
 .size avx2.strcpy_avx2, . - avx2.strcpy_avx2
 
 .subsection 53
@@ -276,142 +213,77 @@ avx2.strcpy_avx2:
 avx2_jcc.strcpy_avx2_jcc:
     mov eax, esi
     and eax, 4095
-    cmp eax, 4080
-    ja .Lavx2_jcc.strcpy_avx2_jcc_1
+    cmp eax, 4064
+    ja .Lavx2_jcc.strcpy_avx2_jcc_page
     vpxor xmm2, xmm2, xmm2
     vmovdqu xmm1, xmmword ptr [rsi]
-    vpcmpeqb xmm0, xmm1, xmm2
+    vpcmpeqb xmm0, xmm2, xmm1
+    vpcmpeqb xmm3, xmm2, xmmword ptr [rsi + 16]
     vpmovmskb ecx, xmm0
+    vpmovmskb edx, xmm3
+    shl edx, 16
+    or ecx, edx
+    je .Lavx2_jcc.strcpy_avx2_jcc_wide
+    tzcnt ecx, ecx
+    cmp ecx, 15
+    jae .Lavx2_jcc.strcpy_avx2_jcc_16
     .balign 32
-    test ecx, ecx
-    {disp32} je .Lavx2_jcc.strcpy_avx2_jcc_3
-    tzcnt eax, ecx
-    test ecx, 255
-    je .Lavx2_jcc.strcpy_avx2_jcc_4
-    .balign 32
-    test ecx, 7
-    je .Lavx2_jcc.strcpy_avx2_jcc_5
-    test eax, eax
-    je .Lavx2_jcc.strcpy_avx2_jcc_0
-    vmovd ecx, xmm1
-    mov word ptr [rdi], cx
-.Lavx2_jcc.strcpy_avx2_jcc_0:
-    mov byte ptr [rdi + rax], 0
+    cmp ecx, 3
+    jb .Lavx2_jcc.strcpy_avx2_jcc_1
+.Lavx2_jcc.strcpy_avx2_jcc_4:
+    lea eax, [rcx + 1]
+    and eax, 8
+    shr eax, 1
+    mov edx, dword ptr [rsi]
+    mov dword ptr [rdi], edx
+    mov edx, dword ptr [rsi + rax]
+    mov dword ptr [rdi + rax], edx
+    mov edx, dword ptr [rsi + rcx - 3]
+    mov dword ptr [rdi + rcx - 3], edx
+    sub rcx, rax
+    mov edx, dword ptr [rsi + rcx - 3]
+    mov dword ptr [rdi + rcx - 3], edx
     mov rax, rdi
     ret
 .Lavx2_jcc.strcpy_avx2_jcc_1:
-    vpxor xmm0, xmm0, xmm0
-    mov rax, rsi
-    and rax, -16
-    vpcmpeqb xmm0, xmm0, xmmword ptr [rax]
-    vpmovmskb ecx, xmm0
-    mov eax, esi
-    and eax, 15
-    shrx eax, ecx, eax
-    .balign 32
-    test eax, eax
-    je .Lavx2_jcc.strcpy_avx2_jcc_6
-    tzcnt eax, eax
-    lea rcx, [rax + 1]
-    cmp eax, 7
-    jb .Lavx2_jcc.strcpy_avx2_jcc_7
-    cmp eax, 15
-    {disp32} jb .Lavx2_jcc.strcpy_avx2_jcc_9
-.Lavx2_jcc.strcpy_avx2_jcc_2:
-    vmovdqu xmm1, xmmword ptr [rsi]
-    vmovdqu xmm0, xmmword ptr [rsi + rcx - 16]
-    vmovdqu xmmword ptr [rdi], xmm1
-    vmovdqu xmmword ptr [rdi + rcx - 16], xmm0
-    mov rax, rdi
-    ret
-.Lavx2_jcc.strcpy_avx2_jcc_3:
-    cmp eax, 4064
-    ja .Lavx2_jcc.strcpy_avx2_jcc_10
-    vpcmpeqb xmm0, xmm2, xmmword ptr [rsi + 16]
-    vpmovmskb eax, xmm0
-    test eax, eax
-    je .Lavx2_jcc.strcpy_avx2_jcc_6
-    tzcnt eax, eax
-    vmovdqu xmm0, xmmword ptr [rsi + rax + 1]
-    vmovdqu xmmword ptr [rdi], xmm1
-    vmovdqu xmmword ptr [rdi + rax + 1], xmm0
-    mov rax, rdi
-    ret
-.Lavx2_jcc.strcpy_avx2_jcc_4:
-    mov rcx, qword ptr [rsi + rax - 7]
-    vmovq qword ptr [rdi], xmm1
-    mov qword ptr [rdi + rax - 7], rcx
-    mov rax, rdi
-    ret
-.Lavx2_jcc.strcpy_avx2_jcc_5:
-    mov ecx, dword ptr [rsi + rax - 3]
-    vmovd dword ptr [rdi], xmm1
-    mov dword ptr [rdi + rax - 3], ecx
-    mov rax, rdi
-    .balign 32
-    ret
-.Lavx2_jcc.strcpy_avx2_jcc_6:
-    jmp avx2_jcc.strcpy_wide_jcc
-.Lavx2_jcc.strcpy_avx2_jcc_7:
-    cmp eax, 3
-    jb .Lavx2_jcc.strcpy_avx2_jcc_11
-.Lavx2_jcc.strcpy_avx2_jcc_8:
-    mov eax, dword ptr [rsi]
-    mov edx, dword ptr [rsi + rcx - 4]
-    mov dword ptr [rdi], eax
-    mov dword ptr [rdi + rcx - 4], edx
-    mov rax, rdi
-    ret
-.Lavx2_jcc.strcpy_avx2_jcc_9:
-    mov rax, qword ptr [rsi]
-    mov rdx, qword ptr [rsi + rcx - 8]
-    mov qword ptr [rdi], rax
-    mov qword ptr [rdi + rcx - 8], rdx
-    mov rax, rdi
-    ret
-.Lavx2_jcc.strcpy_avx2_jcc_10:
-    mov rax, rsi
-    and rax, -32
-    lea rcx, [rax + 16]
-    vpcmpeqb xmm0, xmm2, xmmword ptr [rcx]
-    vpmovmskb eax, xmm0
-    test eax, eax
-    je .Lavx2_jcc.strcpy_avx2_jcc_6
-    sub rcx, rsi
-    tzcnt eax, eax
-    lea rax, [rcx + rax]
-    lea rcx, [rax + 1]
-    cmp rcx, 8
-    jb .Lavx2_jcc.strcpy_avx2_jcc_13
-    .balign 32
-    cmp rcx, 16
-    jae .Lavx2_jcc.strcpy_avx2_jcc_2
-    jmp .Lavx2_jcc.strcpy_avx2_jcc_9
-.Lavx2_jcc.strcpy_avx2_jcc_11:
-    test eax, eax
-    je .Lavx2_jcc.strcpy_avx2_jcc_14
-.Lavx2_jcc.strcpy_avx2_jcc_12:
-    movzx ecx, word ptr [rsi]
+    lea eax, [rcx + 1]
+    shr eax, 1
+    movzx edx, byte ptr [rsi]
+    mov byte ptr [rdi], dl
     movzx edx, byte ptr [rsi + rax]
-    mov word ptr [rdi], cx
     mov byte ptr [rdi + rax], dl
+    mov byte ptr [rdi + rcx], 0
+    mov rax, rdi
+    .balign 32
+    ret
+.Lavx2_jcc.strcpy_avx2_jcc_16:
+    vmovdqu xmm0, xmmword ptr [rsi + rcx - 15]
+    vmovdqu xmmword ptr [rdi], xmm1
+    vmovdqu xmmword ptr [rdi + rcx - 15], xmm0
     mov rax, rdi
     ret
-.Lavx2_jcc.strcpy_avx2_jcc_13:
-    cmp rcx, 4
-    jae .Lavx2_jcc.strcpy_avx2_jcc_8
-    cmp rcx, 2
-    jae .Lavx2_jcc.strcpy_avx2_jcc_12
-    test rcx, rcx
-    je .Lavx2_jcc.strcpy_avx2_jcc_15
-.Lavx2_jcc.strcpy_avx2_jcc_14:
-    movzx eax, byte ptr [rsi]
-    mov byte ptr [rdi], al
-    mov rax, rdi
-    ret
-.Lavx2_jcc.strcpy_avx2_jcc_15:
-    mov rax, rdi
-    ret
+.Lavx2_jcc.strcpy_avx2_jcc_page:
+    mov ecx, esi
+    mov rdx, rsi
+    and ecx, 31
+    and rdx, -32
+    vpxor xmm2, xmm2, xmm2
+    vpcmpeqb ymm0, ymm2, ymmword ptr [rdx]
+    vpmovmskb eax, ymm0
+    vzeroupper
+    shrx eax, eax, ecx
+    test eax, eax
+    je .Lavx2_jcc.strcpy_avx2_jcc_wide
+    tzcnt ecx, eax
+    .balign 32
+    cmp ecx, 3
+    jb .Lavx2_jcc.strcpy_avx2_jcc_1
+    cmp ecx, 15
+    jb .Lavx2_jcc.strcpy_avx2_jcc_4
+    vmovdqu xmm1, xmmword ptr [rsi]
+    jmp .Lavx2_jcc.strcpy_avx2_jcc_16
+.Lavx2_jcc.strcpy_avx2_jcc_wide:
+    jmp avx2_jcc.strcpy_wide_jcc
 .size avx2_jcc.strcpy_avx2_jcc, . - avx2_jcc.strcpy_avx2_jcc
 
 .subsection 65

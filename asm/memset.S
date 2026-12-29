@@ -254,46 +254,44 @@ sse42.memset_sse42:
 .type avx2.memset_avx2, @function
 avx2.memset_avx2:
     cmp rdx, 32
-    ja .Lavx2.memset_avx2_0
-    cmp rdx, 8
-    jb .Lavx2.memset_avx2_1
-    cmp rdx, 16
-    jb .Lavx2.memset_avx2_2
+    jae .Lavx2.memset_avx2_0
     vmovd xmm0, esi
     vpbroadcastb xmm0, xmm0
-    vmovdqu xmmword ptr [rdi], xmm0
-    vmovdqu xmmword ptr [rdi + rdx - 16], xmm0
+    cmp edx, 8
+    jb .Lavx2.memset_avx2_1
+    mov eax, edx
+    and eax, 16
+    shr eax, 1
+    lea rcx, [rdi + rdx - 8]
+    vmovq qword ptr [rdi], xmm0
+    vmovq qword ptr [rdi + rax], xmm0
+    vmovq qword ptr [rcx], xmm0
+    sub rcx, rax
+    vmovq qword ptr [rcx], xmm0
     mov rax, rdi
     ret
 .Lavx2.memset_avx2_0:
     cmp rdx, 128
-    ja .Lavx2.memset_avx2_3
+    jae .Lavx2.memset_avx2_3
     vmovd xmm0, esi
     vpbroadcastb ymm0, xmm0
+    mov eax, edx
+    and eax, 64
+    shr eax, 1
+    lea rcx, [rdi + rdx - 32]
     vmovdqu ymmword ptr [rdi], ymm0
-    vmovdqu ymmword ptr [rdi + rdx - 32], ymm0
-    cmp rdx, 64
-    {disp32} jbe .Lavx2.memset_avx2_4
-    vmovdqu ymmword ptr [rdi + 32], ymm0
-    vmovdqu ymmword ptr [rdi + rdx - 64], ymm0
+    vmovdqu ymmword ptr [rdi + rax], ymm0
+    vmovdqu ymmword ptr [rcx], ymm0
+    sub rcx, rax
+    vmovdqu ymmword ptr [rcx], ymm0
     mov rax, rdi
     vzeroupper
     ret
 .Lavx2.memset_avx2_1:
-    cmp rdx, 4
+    cmp edx, 4
     jb .Lavx2.memset_avx2_5
-    movzx eax, sil
-    imul eax, eax, 0x1010101
-    mov dword ptr [rdi], eax
-    mov dword ptr [rdi + rdx - 4], eax
-    mov rax, rdi
-    ret
-.Lavx2.memset_avx2_2:
-    movzx ecx, sil
-    mov rax, 0x101010101010101
-    imul rcx, rax
-    mov qword ptr [rdi], rcx
-    mov qword ptr [rdi + rdx - 8], rcx
+    vmovd dword ptr [rdi], xmm0
+    vmovd dword ptr [rdi + rdx - 4], xmm0
     mov rax, rdi
     ret
 .Lavx2.memset_avx2_3:
@@ -312,18 +310,13 @@ avx2.memset_avx2:
     mov rax, rdi
     vzeroupper
     ret
-.Lavx2.memset_avx2_4:
-    mov rax, rdi
-    vzeroupper
-    ret
 .Lavx2.memset_avx2_5:
-    test rdx, rdx
+    test edx, edx
     je .Lavx2.memset_avx2_7
     mov byte ptr [rdi], sil
-    mov rax, rdx
-    shr rax, 1
-    mov byte ptr [rdi + rax], sil
     mov byte ptr [rdi + rdx - 1], sil
+    shr edx, 1
+    mov byte ptr [rdi + rdx], sil
     mov rax, rdi
     ret
 .Lavx2.memset_avx2_6:
@@ -370,46 +363,45 @@ avx2.memset_avx2:
 .type avx2_jcc.memset_avx2_jcc, @function
 avx2_jcc.memset_avx2_jcc:
     cmp rdx, 32
-    ja .Lavx2_jcc.memset_avx2_jcc_0
-    cmp rdx, 8
-    jb .Lavx2_jcc.memset_avx2_jcc_1
-    cmp rdx, 16
-    jb .Lavx2_jcc.memset_avx2_jcc_2
+    jae .Lavx2_jcc.memset_avx2_jcc_0
     vmovd xmm0, esi
     vpbroadcastb xmm0, xmm0
-    vmovdqu xmmword ptr [rdi], xmm0
-    vmovdqu xmmword ptr [rdi + rdx - 16], xmm0
+    cmp edx, 8
+    jb .Lavx2_jcc.memset_avx2_jcc_1
+    mov eax, edx
+    and eax, 16
+    shr eax, 1
+    lea rcx, [rdi + rdx - 8]
+    vmovq qword ptr [rdi], xmm0
+    vmovq qword ptr [rdi + rax], xmm0
+    vmovq qword ptr [rcx], xmm0
+    sub rcx, rax
+    vmovq qword ptr [rcx], xmm0
     mov rax, rdi
     ret
 .Lavx2_jcc.memset_avx2_jcc_0:
+    .balign 32
     cmp rdx, 128
-    ja .Lavx2_jcc.memset_avx2_jcc_3
+    jae .Lavx2_jcc.memset_avx2_jcc_3
     vmovd xmm0, esi
     vpbroadcastb ymm0, xmm0
+    mov eax, edx
+    and eax, 64
+    shr eax, 1
+    lea rcx, [rdi + rdx - 32]
     vmovdqu ymmword ptr [rdi], ymm0
-    vmovdqu ymmword ptr [rdi + rdx - 32], ymm0
-    cmp rdx, 64
-    {disp32} jbe .Lavx2_jcc.memset_avx2_jcc_4
-    vmovdqu ymmword ptr [rdi + 32], ymm0
-    vmovdqu ymmword ptr [rdi + rdx - 64], ymm0
+    vmovdqu ymmword ptr [rdi + rax], ymm0
+    vmovdqu ymmword ptr [rcx], ymm0
+    sub rcx, rax
+    vmovdqu ymmword ptr [rcx], ymm0
     mov rax, rdi
     vzeroupper
     ret
 .Lavx2_jcc.memset_avx2_jcc_1:
-    cmp rdx, 4
-    {disp32} jb .Lavx2_jcc.memset_avx2_jcc_5
-    movzx eax, sil
-    imul eax, eax, 0x1010101
-    mov dword ptr [rdi], eax
-    mov dword ptr [rdi + rdx - 4], eax
-    mov rax, rdi
-    ret
-.Lavx2_jcc.memset_avx2_jcc_2:
-    movzx ecx, sil
-    mov rax, 0x101010101010101
-    imul rcx, rax
-    mov qword ptr [rdi], rcx
-    mov qword ptr [rdi + rdx - 8], rcx
+    cmp edx, 4
+    jb .Lavx2_jcc.memset_avx2_jcc_5
+    vmovd dword ptr [rdi], xmm0
+    vmovd dword ptr [rdi + rdx - 4], xmm0
     mov rax, rdi
     ret
 .Lavx2_jcc.memset_avx2_jcc_3:
@@ -429,21 +421,17 @@ avx2_jcc.memset_avx2_jcc:
     mov rax, rdi
     vzeroupper
     ret
-.Lavx2_jcc.memset_avx2_jcc_4:
-    mov rax, rdi
-    vzeroupper
-    ret
 .Lavx2_jcc.memset_avx2_jcc_5:
-    test rdx, rdx
+    test edx, edx
     je .Lavx2_jcc.memset_avx2_jcc_7
     mov byte ptr [rdi], sil
-    mov rax, rdx
-    shr rax, 1
-    mov byte ptr [rdi + rax], sil
     mov byte ptr [rdi + rdx - 1], sil
+    shr edx, 1
+    mov byte ptr [rdi + rdx], sil
     mov rax, rdi
     ret
 .Lavx2_jcc.memset_avx2_jcc_6:
+    .balign 32
     cmp rdx, 512
     {disp32} ja .Lavx2_jcc.memset_avx2_jcc_8
     vmovd xmm0, esi

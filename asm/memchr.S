@@ -159,264 +159,114 @@ sse42.memchr_sse42:
     jmp chr_loop_sse2
 .size sse42.memchr_sse42, . - sse42.memchr_sse42
 
-.subsection 44
-.balign 64, 0xcc
-.space 32, 0xcc
-.type avx2.memchr_avx2, @function
-avx2.memchr_avx2:
+.macro memchr_entry_avx2 bundle, tail
+.type \bundle\().memchr_\bundle, @function
+\bundle\().memchr_\bundle:
+    mov r8, rdi
+    and r8, -64
+    lea eax, [rdi + 64]
+    test eax, 4032
+    cmovnz r8, rdi
     test rdx, rdx
-    je .Lavx2.memchr_avx2_0
+    je .L\bundle\().chr_empty
     vmovd xmm1, esi
     vpbroadcastb ymm1, xmm1
-    mov eax, edi
-    and eax, 4095
-    cmp eax, 4064
-    ja .Lavx2.memchr_avx2_1
-    vpcmpeqb ymm0, ymm1, ymmword ptr [rdi]
+    vpcmpeqb ymm0, ymm1, ymmword ptr [r8]
+    vpcmpeqb ymm2, ymm1, ymmword ptr [r8 + 32]
+    xor r8d, edi
     vpmovmskb eax, ymm0
-    cmp rdx, 32
-    ja .Lavx2.memchr_avx2_4
-    bzhi ecx, eax, edx
-    tzcnt eax, ecx
-    lea rdx, [rdi + rax]
-    xor eax, eax
-    test ecx, ecx
-    cmovne rax, rdx
+    vpmovmskb ecx, ymm2
+    shl rcx, 32
+    or rax, rcx
+    shrx rax, rax, r8
+    mov ecx, 64
+    sub ecx, r8d
+    cmp rdx, rcx
+    ja .L\bundle\().chr_long
+    bzhi rcx, rax, rdx
+    tzcnt rax, rcx
+    lea rax, [rdi + rax]
+    cmovc rax, rcx
     vzeroupper
     ret
-.Lavx2.memchr_avx2_0:
-    xor eax, eax
-    ret
-.Lavx2.memchr_avx2_1:
-    mov rcx, rdi
-    and rcx, -32
-    vpcmpeqb ymm0, ymm1, ymmword ptr [rcx]
-    vpmovmskb ecx, ymm0
-    shrx ecx, ecx, edi
-    test ecx, ecx
-    je .Lavx2.memchr_avx2_5
-.Lavx2.memchr_avx2_2:
-    tzcnt ecx, ecx
-.Lavx2.memchr_avx2_3:
-    lea rsi, [rdi + rcx]
-    xor eax, eax
-    cmp rcx, rdx
-    cmovb rax, rsi
-    vzeroupper
-    ret
-.Lavx2.memchr_avx2_4:
-    test eax, eax
-    je .Lavx2.memchr_avx2_7
-    tzcnt eax, eax
+.L\bundle\().chr_long:
+    tzcnt rax, rax
+    jc .L\bundle\().chr_next
     lea rax, [rdi + rax]
     vzeroupper
     ret
-.Lavx2.memchr_avx2_5:
-    mov r8d, 4096
-    sub r8, rax
-    cmp rdx, r8
-    {disp32} ja .Lavx2.memchr_avx2_9
-.Lavx2.memchr_avx2_6:
+.L\bundle\().chr_empty:
+    xor eax, eax
+    ret
+.L\bundle\().chr_hit:
+    tzcnt ecx, ecx
+    lea r8, [rdi + rcx]
+    xor eax, eax
+    cmp rcx, rdx
+    cmovb rax, r8
+    vzeroupper
+    ret
+.L\bundle\().chr_miss:
     xor eax, eax
     vzeroupper
     ret
-.Lavx2.memchr_avx2_7:
-    mov rax, rdi
-    and rax, -32
-    lea r8, [rax + 32]
-.Lavx2.memchr_avx2_8:
-    mov rax, r8
-    sub rax, rdi
-    sub rdx, rax
+.L\bundle\().chr_next:
+    lea r8, [rdi + 64]
+    and r8, -64
+    sub rdi, r8
+    add rdx, rdi
     vpcmpeqb ymm0, ymm1, ymmword ptr [r8]
     vpmovmskb ecx, ymm0
     mov rdi, r8
     test ecx, ecx
-    jne .Lavx2.memchr_avx2_2
+    jne .L\bundle\().chr_hit
     cmp rdx, 32
-    jbe .Lavx2.memchr_avx2_6
-    lea rax, [rdx - 32]
+    jbe .L\bundle\().chr_miss
     vpcmpeqb ymm0, ymm1, ymmword ptr [r8 + 32]
     vpmovmskb ecx, ymm0
     test ecx, ecx
-    jne .Lavx2.memchr_avx2_10
-    cmp rax, 32
-    jbe .Lavx2.memchr_avx2_6
-    lea rax, [rdx - 64]
+    jne .L\bundle\().chr_hit32
+    cmp rdx, 64
+    jbe .L\bundle\().chr_miss
     vpcmpeqb ymm0, ymm1, ymmword ptr [r8 + 64]
     vpmovmskb ecx, ymm0
     test ecx, ecx
-    jne .Lavx2.memchr_avx2_11
-    cmp rax, 32
-    jbe .Lavx2.memchr_avx2_6
+    jne .L\bundle\().chr_hit64
+    cmp rdx, 96
+    jbe .L\bundle\().chr_miss
     lea rdi, [r8 + 96]
     add rdx, -96
     vpcmpeqb ymm0, ymm1, ymmword ptr [rdi]
     vpmovmskb ecx, ymm0
     test ecx, ecx
-    jne .Lavx2.memchr_avx2_2
+    jne .L\bundle\().chr_hit
     cmp rdx, 32
-    jbe .Lavx2.memchr_avx2_6
+    jbe .L\bundle\().chr_miss
     lea ecx, [rdi + 32]
-    and ecx, 127
+    and rcx, 127
     sub rdi, rcx
     add rdx, rcx
-    jmp chr_loop_avx2
-.Lavx2.memchr_avx2_9:
-    vpcmpeqb ymm0, ymm1, ymmword ptr [rdi + r8]
-    vpmovmskb ecx, ymm0
-    test ecx, ecx
-    je .Lavx2.memchr_avx2_12
-    tzcnt eax, ecx
-    lea rcx, [r8 + rax]
-    jmp .Lavx2.memchr_avx2_3
-.Lavx2.memchr_avx2_10:
+    jmp \tail
+.L\bundle\().chr_hit32:
     lea rdi, [r8 + 32]
-    mov rdx, rax
-    jmp .Lavx2.memchr_avx2_2
-.Lavx2.memchr_avx2_11:
+    sub rdx, 32
+    jmp .L\bundle\().chr_hit
+.L\bundle\().chr_hit64:
     lea rdi, [r8 + 64]
-    mov rdx, rax
-    jmp .Lavx2.memchr_avx2_2
-.Lavx2.memchr_avx2_12:
-    mov ecx, 0x1020
-    sub rcx, rax
-    lea r8, [rdi + r8 + 32]
-    cmp rdx, rcx
-    jbe .Lavx2.memchr_avx2_6
-    jmp .Lavx2.memchr_avx2_8
-.size avx2.memchr_avx2, . - avx2.memchr_avx2
+    sub rdx, 64
+    jmp .L\bundle\().chr_hit
+.size \bundle\().memchr_\bundle, . - \bundle\().memchr_\bundle
+.endm
+
+.subsection 44
+.balign 64, 0xcc
+.space 32, 0xcc
+memchr_entry_avx2 avx2, chr_loop_avx2
 
 .subsection 56
 .balign 64, 0xcc
 .space 32, 0xcc
-.type avx2_jcc.memchr_avx2_jcc, @function
-avx2_jcc.memchr_avx2_jcc:
-    test rdx, rdx
-    je .Lavx2_jcc.memchr_avx2_jcc_0
-    vmovd xmm1, esi
-    vpbroadcastb ymm1, xmm1
-    mov eax, edi
-    and eax, 4095
-    cmp eax, 4064
-    ja .Lavx2_jcc.memchr_avx2_jcc_1
-    vpcmpeqb ymm0, ymm1, ymmword ptr [rdi]
-    vpmovmskb eax, ymm0
-    cmp rdx, 32
-    ja .Lavx2_jcc.memchr_avx2_jcc_4
-    bzhi ecx, eax, edx
-    tzcnt eax, ecx
-    lea rdx, [rdi + rax]
-    xor eax, eax
-    test ecx, ecx
-    cmovne rax, rdx
-    vzeroupper
-    ret
-.Lavx2_jcc.memchr_avx2_jcc_0:
-    xor eax, eax
-    ret
-.Lavx2_jcc.memchr_avx2_jcc_1:
-    mov rcx, rdi
-    and rcx, -32
-    vpcmpeqb ymm0, ymm1, ymmword ptr [rcx]
-    vpmovmskb ecx, ymm0
-    shrx ecx, ecx, edi
-    test ecx, ecx
-    je .Lavx2_jcc.memchr_avx2_jcc_5
-.Lavx2_jcc.memchr_avx2_jcc_2:
-    tzcnt ecx, ecx
-.Lavx2_jcc.memchr_avx2_jcc_3:
-    lea rsi, [rdi + rcx]
-    xor eax, eax
-    cmp rcx, rdx
-    cmovb rax, rsi
-    vzeroupper
-    ret
-.Lavx2_jcc.memchr_avx2_jcc_4:
-    test eax, eax
-    je .Lavx2_jcc.memchr_avx2_jcc_7
-    tzcnt eax, eax
-    lea rax, [rdi + rax]
-    vzeroupper
-    ret
-.Lavx2_jcc.memchr_avx2_jcc_5:
-    mov r8d, 4096
-    sub r8, rax
-    cmp rdx, r8
-    {disp32} ja .Lavx2_jcc.memchr_avx2_jcc_9
-.Lavx2_jcc.memchr_avx2_jcc_6:
-    xor eax, eax
-    vzeroupper
-    ret
-.Lavx2_jcc.memchr_avx2_jcc_7:
-    mov rax, rdi
-    and rax, -32
-    lea r8, [rax + 32]
-.Lavx2_jcc.memchr_avx2_jcc_8:
-    mov rax, r8
-    sub rax, rdi
-    sub rdx, rax
-    vpcmpeqb ymm0, ymm1, ymmword ptr [r8]
-    vpmovmskb ecx, ymm0
-    mov rdi, r8
-    test ecx, ecx
-    jne .Lavx2_jcc.memchr_avx2_jcc_2
-    .balign 32
-    cmp rdx, 32
-    jbe .Lavx2_jcc.memchr_avx2_jcc_6
-    lea rax, [rdx - 32]
-    vpcmpeqb ymm0, ymm1, ymmword ptr [r8 + 32]
-    vpmovmskb ecx, ymm0
-    test ecx, ecx
-    jne .Lavx2_jcc.memchr_avx2_jcc_10
-    cmp rax, 32
-    jbe .Lavx2_jcc.memchr_avx2_jcc_6
-    lea rax, [rdx - 64]
-    vpcmpeqb ymm0, ymm1, ymmword ptr [r8 + 64]
-    vpmovmskb ecx, ymm0
-    test ecx, ecx
-    jne .Lavx2_jcc.memchr_avx2_jcc_11
-    cmp rax, 32
-    jbe .Lavx2_jcc.memchr_avx2_jcc_6
-    lea rdi, [r8 + 96]
-    add rdx, -96
-    vpcmpeqb ymm0, ymm1, ymmword ptr [rdi]
-    vpmovmskb ecx, ymm0
-    test ecx, ecx
-    jne .Lavx2_jcc.memchr_avx2_jcc_2
-    cmp rdx, 32
-    jbe .Lavx2_jcc.memchr_avx2_jcc_6
-    lea ecx, [rdi + 32]
-    and ecx, 127
-    sub rdi, rcx
-    add rdx, rcx
-    jmp chr_loop_avx2
-.Lavx2_jcc.memchr_avx2_jcc_9:
-    vpcmpeqb ymm0, ymm1, ymmword ptr [rdi + r8]
-    vpmovmskb ecx, ymm0
-    test ecx, ecx
-    je .Lavx2_jcc.memchr_avx2_jcc_12
-    tzcnt eax, ecx
-    lea rcx, [r8 + rax]
-    jmp .Lavx2_jcc.memchr_avx2_jcc_3
-.Lavx2_jcc.memchr_avx2_jcc_10:
-    lea rdi, [r8 + 32]
-    mov rdx, rax
-    .balign 32
-    jmp .Lavx2_jcc.memchr_avx2_jcc_2
-.Lavx2_jcc.memchr_avx2_jcc_11:
-    lea rdi, [r8 + 64]
-    mov rdx, rax
-    jmp .Lavx2_jcc.memchr_avx2_jcc_2
-.Lavx2_jcc.memchr_avx2_jcc_12:
-    mov ecx, 0x1020
-    sub rcx, rax
-    lea r8, [rdi + r8 + 32]
-    .balign 32
-    cmp rdx, rcx
-    jbe .Lavx2_jcc.memchr_avx2_jcc_6
-    jmp .Lavx2_jcc.memchr_avx2_jcc_8
-.size avx2_jcc.memchr_avx2_jcc, . - avx2_jcc.memchr_avx2_jcc
+memchr_entry_avx2 avx2_jcc, jcc.chr_loop_avx2
 
 .subsection 68
 .balign 64, 0xcc

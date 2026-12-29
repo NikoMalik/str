@@ -15,22 +15,24 @@ base.memcmp_sse2:
     cmp r9, 32
     jae .Lbase.memcmp_sse2_4
     mov eax, edi
-    or eax, esi
+    mov ecx, esi
     and eax, 4095
+    and ecx, 4095
+    cmp eax, ecx
+    cmovb eax, ecx
     cmp eax, 4064
     ja .Lbase.memcmp_sse2_6
     movdqu xmm1, xmmword ptr [rdi]
     movdqu xmm0, xmmword ptr [rsi]
     pcmpeqb xmm1, xmm0
     pmovmskb ecx, xmm1
-    xor ecx, 0xffff
     movdqu xmm1, xmmword ptr [rdi + 16]
     movdqu xmm0, xmmword ptr [rsi + 16]
     pcmpeqb xmm1, xmm0
     pmovmskb eax, xmm1
-    xor eax, 0xffff
-    shl rax, 16
-    lea rax, [rcx + rax]
+    shl eax, 16
+    or eax, ecx
+    not eax
 .Lbase.memcmp_sse2_0:
     bts rax, r9
 .Lbase.memcmp_sse2_1:
@@ -189,22 +191,24 @@ sse42.memcmp_sse2:
     cmp r9, 32
     jae .Lsse42.memcmp_sse2_4
     mov eax, edi
-    or eax, esi
+    mov ecx, esi
     and eax, 4095
+    and ecx, 4095
+    cmp eax, ecx
+    cmovb eax, ecx
     cmp eax, 4064
     ja .Lsse42.memcmp_sse2_6
     movdqu xmm1, xmmword ptr [rdi]
     movdqu xmm0, xmmword ptr [rsi]
     pcmpeqb xmm1, xmm0
     pmovmskb ecx, xmm1
-    xor ecx, 0xffff
     movdqu xmm1, xmmword ptr [rdi + 16]
     movdqu xmm0, xmmword ptr [rsi + 16]
     pcmpeqb xmm1, xmm0
     pmovmskb eax, xmm1
-    xor eax, 0xffff
-    shl rax, 16
-    lea rax, [rcx + rax]
+    shl eax, 16
+    or eax, ecx
+    not eax
 .Lsse42.memcmp_sse2_0:
     bts rax, r9
 .Lsse42.memcmp_sse2_1:
@@ -364,16 +368,18 @@ avx2.memcmp_avx2:
     cmp r8, 32
     jae .Lavx2.memcmp_avx2_3
     mov eax, edi
-    or eax, esi
+    mov ecx, esi
     and eax, 4095
+    and ecx, 4095
+    cmp eax, ecx
+    cmovb eax, ecx
     cmp eax, 4064
     ja .Lavx2.memcmp_avx2_5
-    vmovdqu ymm0, ymmword ptr [rdi]
-    vpcmpeqb ymm0, ymm0, ymmword ptr [rsi]
+    vmovdqu ymm0, ymmword ptr [rsi]
+    vpcmpeqb ymm0, ymm0, ymmword ptr [rdi]
     vpmovmskb eax, ymm0
-    not eax
-.Lavx2.memcmp_avx2_0:
-    bts rax, r8
+    bzhi eax, eax, r8d
+    inc eax
 .Lavx2.memcmp_avx2_1:
     tzcnt rcx, rax
 .Lavx2.memcmp_avx2_2:
@@ -399,7 +405,8 @@ avx2.memcmp_avx2:
 .Lavx2.memcmp_avx2_4:
     shlx rcx, rcx, rdx
     or rax, rcx
-    jmp .Lavx2.memcmp_avx2_0
+    bts rax, r8
+    jmp .Lavx2.memcmp_avx2_1
 .Lavx2.memcmp_avx2_5:
     cmp rdx, 16
     ja .Lavx2.memcmp_avx2_9
@@ -490,16 +497,19 @@ avx2_jcc.memcmp_avx2_jcc:
     cmp r8, 32
     jae .Lavx2_jcc.memcmp_avx2_jcc_3
     mov eax, edi
-    or eax, esi
+    mov ecx, esi
     and eax, 4095
+    and ecx, 4095
+    cmp eax, ecx
+    cmovb eax, ecx
+    .balign 32
     cmp eax, 4064
     ja .Lavx2_jcc.memcmp_avx2_jcc_5
-    vmovdqu ymm0, ymmword ptr [rdi]
-    vpcmpeqb ymm0, ymm0, ymmword ptr [rsi]
+    vmovdqu ymm0, ymmword ptr [rsi]
+    vpcmpeqb ymm0, ymm0, ymmword ptr [rdi]
     vpmovmskb eax, ymm0
-    not eax
-.Lavx2_jcc.memcmp_avx2_jcc_0:
-    bts rax, r8
+    bzhi eax, eax, r8d
+    inc eax
 .Lavx2_jcc.memcmp_avx2_jcc_1:
     tzcnt rcx, rax
 .Lavx2_jcc.memcmp_avx2_jcc_2:
@@ -526,7 +536,8 @@ avx2_jcc.memcmp_avx2_jcc:
 .Lavx2_jcc.memcmp_avx2_jcc_4:
     shlx rcx, rcx, rdx
     or rax, rcx
-    jmp .Lavx2_jcc.memcmp_avx2_jcc_0
+    bts rax, r8
+    jmp .Lavx2_jcc.memcmp_avx2_jcc_1
 .Lavx2_jcc.memcmp_avx2_jcc_5:
     .balign 32
     cmp rdx, 16

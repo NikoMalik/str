@@ -40,8 +40,11 @@ sse42.strcat_sse2:
 .type avx2.strcat_avx2, @function
 avx2.strcat_avx2:
     mov eax, edi
-    or eax, esi
+    mov ecx, esi
     and eax, 4095
+    and ecx, 4095
+    cmp eax, ecx
+    cmovb eax, ecx
     cmp eax, 4064
     ja .Lavx2.strcat_avx2_2
     vpxor xmm2, xmm2, xmm2
@@ -59,17 +62,31 @@ avx2.strcat_avx2:
     test edx, edx
     je .Lavx2.strcat_avx2_4
     tzcnt ecx, edx
-    test edx, 0xffff
-    je .Lavx2.strcat_avx2_5
-    test edx, 255
-    je .Lavx2.strcat_avx2_6
-    test edx, 7
-    je .Lavx2.strcat_avx2_7
-    test ecx, ecx
-    je .Lavx2.strcat_avx2_1
-    vmovd edx, xmm1
-    mov word ptr [rax], dx
+    cmp ecx, 15
+    jae .Lavx2.strcat_avx2_5
+    cmp ecx, 3
+    jb .Lavx2.strcat_avx2_1
+    lea edx, [rcx + 1]
+    and edx, 8
+    shr edx, 1
+    mov r8d, dword ptr [rsi + rdx]
+    mov r9d, dword ptr [rsi + rcx - 3]
+    vmovd dword ptr [rax], xmm1
+    mov dword ptr [rax + rdx], r8d
+    mov dword ptr [rax + rcx - 3], r9d
+    sub rcx, rdx
+    mov r8d, dword ptr [rsi + rcx - 3]
+    mov dword ptr [rax + rcx - 3], r8d
+    mov rax, rdi
+    vzeroupper
+    ret
 .Lavx2.strcat_avx2_1:
+    lea edx, [rcx + 1]
+    shr edx, 1
+    movzx r8d, byte ptr [rsi]
+    movzx r9d, byte ptr [rsi + rdx]
+    mov byte ptr [rax], r8b
+    mov byte ptr [rax + rdx], r9b
     mov byte ptr [rax + rcx], 0
     mov rax, rdi
     vzeroupper
@@ -138,20 +155,6 @@ avx2.strcat_avx2:
     mov rax, rdi
     vzeroupper
     ret
-.Lavx2.strcat_avx2_6:
-    mov rdx, qword ptr [rsi + rcx - 7]
-    vmovq qword ptr [rax], xmm1
-    mov qword ptr [rax + rcx - 7], rdx
-    mov rax, rdi
-    vzeroupper
-    ret
-.Lavx2.strcat_avx2_7:
-    mov edx, dword ptr [rsi + rcx - 3]
-    vmovd dword ptr [rax], xmm1
-    mov dword ptr [rax + rcx - 3], edx
-    mov rax, rdi
-    vzeroupper
-    ret
 .Lavx2.strcat_avx2_8:
     add rax, 32
     jmp .Lavx2.strcat_avx2_0
@@ -181,8 +184,11 @@ avx2.strcat_avx2:
 .type avx2_jcc.strcat_avx2_jcc, @function
 avx2_jcc.strcat_avx2_jcc:
     mov eax, edi
-    or eax, esi
+    mov ecx, esi
     and eax, 4095
+    and ecx, 4095
+    cmp eax, ecx
+    cmovb eax, ecx
     cmp eax, 4064
     ja .Lavx2_jcc.strcat_avx2_jcc_2
     vpxor xmm2, xmm2, xmm2
@@ -200,18 +206,32 @@ avx2_jcc.strcat_avx2_jcc:
     test edx, edx
     je .Lavx2_jcc.strcat_avx2_jcc_4
     tzcnt ecx, edx
-    test edx, 0xffff
-    je .Lavx2_jcc.strcat_avx2_jcc_5
-    test edx, 255
-    je .Lavx2_jcc.strcat_avx2_jcc_6
+    cmp ecx, 15
+    jae .Lavx2_jcc.strcat_avx2_jcc_5
     .balign 32
-    test edx, 7
-    je .Lavx2_jcc.strcat_avx2_jcc_7
-    test ecx, ecx
-    je .Lavx2_jcc.strcat_avx2_jcc_1
-    vmovd edx, xmm1
-    mov word ptr [rax], dx
+    cmp ecx, 3
+    jb .Lavx2_jcc.strcat_avx2_jcc_1
+    lea edx, [rcx + 1]
+    and edx, 8
+    shr edx, 1
+    mov r8d, dword ptr [rsi + rdx]
+    mov r9d, dword ptr [rsi + rcx - 3]
+    vmovd dword ptr [rax], xmm1
+    mov dword ptr [rax + rdx], r8d
+    mov dword ptr [rax + rcx - 3], r9d
+    sub rcx, rdx
+    mov r8d, dword ptr [rsi + rcx - 3]
+    mov dword ptr [rax + rcx - 3], r8d
+    mov rax, rdi
+    vzeroupper
+    ret
 .Lavx2_jcc.strcat_avx2_jcc_1:
+    lea edx, [rcx + 1]
+    shr edx, 1
+    movzx r8d, byte ptr [rsi]
+    movzx r9d, byte ptr [rsi + rdx]
+    mov byte ptr [rax], r8b
+    mov byte ptr [rax + rdx], r9b
     mov byte ptr [rax + rcx], 0
     mov rax, rdi
     vzeroupper
@@ -222,6 +242,7 @@ avx2_jcc.strcat_avx2_jcc:
     and rax, -32
     vpcmpeqb ymm0, ymm2, ymmword ptr [rax + 32]
     vpmovmskb ecx, ymm0
+    .balign 32
     test ecx, ecx
     jne .Lavx2_jcc.strcat_avx2_jcc_8
     vpcmpeqb ymm0, ymm2, ymmword ptr [rax + 64]
@@ -282,20 +303,6 @@ avx2_jcc.strcat_avx2_jcc:
     mov rax, rdi
     vzeroupper
     ret
-.Lavx2_jcc.strcat_avx2_jcc_6:
-    mov rdx, qword ptr [rsi + rcx - 7]
-    vmovq qword ptr [rax], xmm1
-    mov qword ptr [rax + rcx - 7], rdx
-    mov rax, rdi
-    vzeroupper
-    ret
-.Lavx2_jcc.strcat_avx2_jcc_7:
-    mov edx, dword ptr [rsi + rcx - 3]
-    vmovd dword ptr [rax], xmm1
-    mov dword ptr [rax + rcx - 3], edx
-    mov rax, rdi
-    vzeroupper
-    ret
 .Lavx2_jcc.strcat_avx2_jcc_8:
     add rax, 32
     jmp .Lavx2_jcc.strcat_avx2_jcc_0
@@ -305,6 +312,7 @@ avx2_jcc.strcat_avx2_jcc:
 .Lavx2_jcc.strcat_avx2_jcc_10:
     add rax, 96
     jmp .Lavx2_jcc.strcat_avx2_jcc_0
+    .balign 32
 .Lavx2_jcc.strcat_avx2_jcc_11:
     sub rax, -128
     jmp .Lavx2_jcc.strcat_avx2_jcc_0

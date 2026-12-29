@@ -1511,6 +1511,10 @@ def fit_model(src, hosts, wls, train_machines, group_only=GROUP_ONLY):
         jcc_evex = Node(pred=('all', ('bit', 'AVX512'), ('bit', 'JCC')), yes=Node(
             pred=('cache_ge', 'l3_share_log2', 0), yes=no_mode['nt2'], no=Node(
                 pred=('cache_ge', 'l2_log2', -3), yes=no_mode['rep'], no=no_loop)), no=class_trees['copy_no'])
+        intel_copy = Node(pred=('cache_ge', 'l3_share_log2', 1), yes=compose_mode_and_isa(
+            Node(choice='ntb'), isa_by_fam['copy_no'], known_bits=fsrm_bits), no=Node(
+                pred=('k_ge', 12), yes=no_mode['rep'], no=no_loop))
+        other_copy = Node(pred=('bit', 'AVX512'), yes=other_copy, no=Node(pred=n150, yes=other_copy, no=intel_copy))
         # On the N150 all three families switch to streaming above the L3 share.
         # Keep the existing loop/rep split for disjoint cached copies.
         other_copy = Node(pred=fsrm, yes=other_copy, no=jcc_evex)
@@ -1536,7 +1540,11 @@ def fit_model(src, hosts, wls, train_machines, group_only=GROUP_ONLY):
         large_forward = Node(pred=('cache_ge', 'l2_log2', -9), yes=rep, no=loop)
         stream = Node(choice='copy_of_nt_evex512', known_bits={'ZMM'})
         wide_forward = Node(pred=('cache_ge', 'l3_log2', -1), yes=stream, no=forward_ranges(-3, 1))
-        forward = Node(pred=fsrm, yes=forward_ranges(-4, 3), no=class_trees['copy_of'])
+        intel_forward = Node(pred=('cache_ge', 'l3_share_log2', 2), yes=compose_mode_and_isa(
+            Node(choice='nt'), isa_by_fam['copy_of'], known_bits=fsrm_bits), no=Node(
+                pred=('cache_ge', 'l2_log2', 0), yes=loop, no=Node(pred=('k_ge', 12), yes=rep, no=loop)))
+        forward = Node(pred=fsrm, yes=Node(pred=('bit', 'AVX512'), yes=forward_ranges(-4, 3), no=intel_forward),
+                       no=class_trees['copy_of'])
         forward = Node(pred=wide, yes=wide_forward, no=Node(pred=wide_l3, yes=large_forward, no=Node(
             pred=n150, yes=n150_move('copy_of'), no=forward)))
         amd_forward = Node(pred=('cache_ge', 'l2_log2', -5), yes=rep, no=loop)
@@ -1567,7 +1575,11 @@ def fit_model(src, hosts, wls, train_machines, group_only=GROUP_ONLY):
             pred=('all', ('bit', 'FAST_REP'), ('bit', 'ZMM')), yes=backward, no=class_trees['copy_ob']), no=Node(
             pred=(*wide, ('cache_ge', 'l3_log2', -2)), yes=Node(choice='copy_ob_nt_evex512', known_bits={'ZMM'}), no=Node(
                 pred=n150, yes=n150_move('copy_ob'), no=Node(
-                    pred=('bit', 'ZMM'), yes=backward, no=class_trees['copy_ob']))))
+                    pred=('bit', 'ZMM'), yes=backward, no=Node(
+                        pred=fsrm, yes=Node(pred=('bit', 'AVX512'), yes=class_trees['copy_ob'], no=Node(
+                            pred=('cache_ge', 'l3_share_log2', 2), yes=compose_mode_and_isa(
+                                Node(choice='nt'), isa_by_fam['copy_ob'], known_bits=fsrm_bits),
+                            no=class_trees['copy_ob'])), no=class_trees['copy_ob'])))))
     if 'fill_nt_evex512' in src.base_needs:
         stream = Node(choice='fill_nt_evex512', known_bits={'ZMM'})
         large = (*wide, ('cache_ge', 'l3_log2', -2))

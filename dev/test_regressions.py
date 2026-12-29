@@ -495,6 +495,19 @@ class LabTest(unittest.TestCase):
                 for fam in ('copy_of', 'copy_ob'):
                     self.assertNotEqual(trees[fam].predict(other, l2), fam + '_nt_avx2')
 
+    def test_intel_copy_thresholds_without_avx512(self):
+        trees = rules.fit_model(rules.Sources(DEV.parent), {}, {}, [])['class']
+        bits = frozenset({'SSE42', 'AVX2', 'ERMS', 'FSRM'})
+        host = dict(bits=bits, l1_log2=15, l2_log2=20, l3_log2=24, l3_share_log2=21)
+        want = {
+            'copy_no': {11: 'loop', 12: 'rep', 21: 'rep', 22: 'ntb'},
+            'copy_of': {11: 'loop', 12: 'rep', 19: 'rep', 20: 'loop', 22: 'loop', 23: 'nt'},
+            'copy_ob': {12: 'loop', 22: 'loop', 23: 'nt'},
+        }
+        for fam, modes in want.items():
+            for k, mode in modes.items():
+                self.assertEqual(rules.kernel_mode(fam, trees[fam].predict(host, k)), mode, (fam, k))
+
     def test_amd_fill_until_l2(self):
         bits = frozenset({'SSE42', 'AVX2', 'AMD', 'ERMS', 'FSRM'})
         host = dict(bits=bits, l1_log2=15, l2_log2=19, l3_log2=24, l3_share_log2=21)

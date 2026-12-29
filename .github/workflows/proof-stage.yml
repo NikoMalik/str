@@ -53,8 +53,24 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           pattern: proof-cache-*
-          path: ${{ env.BUILD_CACHE_DIR }}
-          merge-multiple: true
+          path: ${{ runner.temp }}/stages
+
+      - name: Merge the proofs and drop broken certificates
+        run: |
+          mkdir -p "$BUILD_CACHE_DIR/certs"
+          for d in "$RUNNER_TEMP"/stages/*/; do
+            if [ -d "$d" ]; then cp -r "$d." "$BUILD_CACHE_DIR/"; fi
+          done
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          for path in Path(os.environ['STR_PROOF_CERTS']).glob('*/*.json'):
+              try:
+                  json.loads(path.read_text())
+              except ValueError:
+                  print('drop', path.name)
+                  path.unlink()
+          PY
 
       - name: Prove
         timeout-minutes: 340

@@ -108,8 +108,14 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           pattern: proof-cache-*
-          path: ${{ github.workspace }}/.proof-cache
-          merge-multiple: true
+          path: ${{ runner.temp }}/stages
+
+      - name: Merge the proofs
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/.proof-cache"
+          for d in "$RUNNER_TEMP"/stages/*/; do
+            if [ -d "$d" ]; then cp -r "$d." "$GITHUB_WORKSPACE/.proof-cache/"; fi
+          done
 
       - name: Merge the solver answers
         run: |
